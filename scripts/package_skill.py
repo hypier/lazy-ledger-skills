@@ -135,7 +135,9 @@ def validate(skill_dir: Path) -> tuple[str, list[str]]:
                 "scripts/ledger_core/adapters/commands.py", "scripts/ledger_core/storage/documents.py", "scripts/ledger_core/services/generative_ui.py",
                 "assets/openui/catalog.json", "assets/openui/renderer.js", "assets/openui/renderer.css",
                 "assets/openui/build.json", "assets/openui/THIRD_PARTY_LICENSES.txt",
-                "assets/openui/validate.cjs", "assets/openui/generation.json", "scripts/ledger_core/services/ui_generation.py", "scripts/ledger_core/services/preview.py"}
+                "assets/openui/validate.cjs", "assets/openui/generation.json", "scripts/ledger_core/services/ui_generation.py", "scripts/ledger_core/services/preview.py",
+                "scripts/ledger_app.py", "scripts/ledger_server.py", "scripts/ledger_core/services/web_app.py",
+                "assets/app/index.html", "assets/app/app.js", "assets/app/app.css"}
     missing_packaged = sorted(required - set(included))
     if missing_packaged:
         raise ValidationError("Required runtime files filtered from package: " + ", ".join(missing_packaged))

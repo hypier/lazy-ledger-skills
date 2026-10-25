@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>懒人账本 · 记账与查账</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#entry">跳到记账</a>
+  <header class="topbar">
+    <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true">账</span><span>懒人账本<small>LAZY LEDGER</small></span></a>
+    <nav aria-label="主导航"><a href="#overview">概览</a><a href="#transactions">查账</a><a href="#entry">记一笔</a></nav>
+    <span class="local-label">本机账本</span>
+  </header>
+  <main>
+    <div class="page-heading"><div><p class="eyebrow" id="book-name">日常收支</p><h1>收支一览<span class="heading-dot">.</span></h1></div><div class="connection"><span id="connection">正在连接…</span><button id="refresh" type="button" class="quiet">刷新账本 ↻</button></div></div>
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <div id="pending-banner" class="notice" hidden>上次提交的结果尚未确认，输入已保留。<button id="retry" type="button">重试上次提交</button></div>
+    <section id="overview" aria-label="收支概览">
+      <form id="period-form" class="period-form"><div><label for="start">开始日期</label><input type="date" id="start" required></div><span class="date-dash" aria-hidden="true">—</span><div><label for="end">结束日期</label><input type="date" id="end" required></div><button type="submit" class="secondary">查看</button><button type="button" id="this-month" class="quiet">本月</button><span id="currency" class="period-currency"></span></form>
+      <div class="metrics">
+        <article class="metric primary-metric"><span>已记录支出</span><strong id="expense">—</strong><small>所选日期范围</small></article>
+        <article class="metric"><span>已记录收入</span><strong id="income">—</strong><small>按账本收入口径</small></article>
+        <article class="metric"><span>已记录退款</span><strong id="refund">—</strong><small>单独列示</small></article>
+        <article class="metric"><span>已记录净额</span><strong id="net">—</strong><small>收入 − 支出 ＋ 退款</small></article>
+      </div>
+      <p id="coverage" class="coverage">正在读取账目…</p><p id="income-basis" class="coverage" hidden></p>
+    </section>
+    <div class="workspace">
+      <section id="transactions" class="ledger-panel" aria-labelledby="transactions-title">
+        <div class="section-heading"><div><p class="eyebrow">TRANSACTIONS</p><h2 id="transactions-title">每一笔记录</h2></div><span id="row-count" class="count">0 笔</span></div>
+        <form id="filters" class="filters"><label class="search-label"><span class="sr-only">搜索账目</span><input id="search" type="search" placeholder="搜索商户、备注、分类…" maxlength="200"></label><label><span class="sr-only">筛选类型</span><select id="filter-type"><option value="">全部类型</option><option value="expense">支出</option><option value="income">收入</option><option value="transfer">转账</option><option value="refund">退款</option></select></label><label><span class="sr-only">筛选分类</span><select id="filter-category"><option value="">全部分类</option></select></label><label><span class="sr-only">筛选账户</span><select id="filter-account"><option value="">全部账户</option></select></label><button type="submit" class="secondary">筛选</button><button type="button" id="clear-filters" class="quiet">清除</button></form>
+        <p class="scope-note">筛选仅影响下方明细；上方概览始终对应所选日期。</p>
+        <div id="rows" class="rows" aria-live="polite"></div>
+        <div class="pagination"><button id="previous" class="quiet" type="button">← 上一页</button><span id="page-label">第 1 / 1 页</span><button id="next" class="quiet" type="button">下一页 →</button></div>
+      </section>
+      <aside class="entry-panel" id="entry" aria-labelledby="entry-title">
+        <div class="section-heading"><div><p class="eyebrow">A LITTLE EVERY DAY</p><h2 id="entry-title">记一笔</h2></div><button id="cancel-edit" type="button" class="quiet" hidden>取消编辑</button></div>
+        <form id="entry-form"><fieldset id="entry-fields" disabled>
+          <div class="type-tabs" role="group" aria-label="记账类型"><label><input type="radio" name="type" value="expense" checked><span>支出</span></label><label><input type="radio" name="type" value="income"><span>收入</span></label><label><input type="radio" name="type" value="transfer"><span>转账</span></label></div>
+          <label class="amount-label" for="amount">金额 <span id="amount-currency"></span></label><input id="amount" class="amount-input" name="amount" inputmode="decimal" type="number" min="0.01" step="0.01" placeholder="0.00" required>
+          <div class="form-grid"><label>分类<select id="category" name="category" required></select></label><label>日期<input id="date" name="date" type="date" required></label></div>
+          <label><span id="account-label">付款账户</span><select id="account" name="account"><option value="">暂未指定</option></select></label>
+          <label id="destination-label" hidden>转入账户<select id="to-account" name="to_account"><option value="">请选择</option></select></label>
+          <label>商户 / 对方<input id="merchant" name="merchant" placeholder="例如：楼下早餐店" maxlength="200"></label>
+          <label>备注 <span class="optional">选填</span><textarea id="note" name="note" rows="2" placeholder="留下一点细节，方便以后查找" maxlength="2000"></textarea></label>
+          <button id="save" class="save-button" type="submit">保存，继续记账 <span aria-hidden="true">↗</span></button>
+        </fieldset></form>
+        <p class="entry-footnote">直接保存到当前账本。退款、垫付与报销结算，可继续交给聊天中的记账管家。</p>
+        <div id="undo-area" hidden><button id="undo" class="quiet" type="button">撤销上次操作</button></div>
+      </aside>
+    </div>
+    <section class="details-grid" aria-label="分类和账户"><div><div class="section-heading"><h2>支出去向</h2><span class="scope-note">所选日期 · 前 6 类</span></div><div id="breakdown"></div></div><div><div class="section-heading"><h2>账户情况</h2><span class="scope-note">当前全部流水</span></div><div id="accounts"></div></div></section>
+    <footer><span>一份账本，聊天与网页共同记录。</span><span>数据保存在本机 · <button type="button" id="stop" class="quiet">关闭网站服务</button></span></footer>
+  </main>
+  <dialog id="detail"><div class="section-heading"><h2>记录详情</h2><button type="button" id="close-detail" class="quiet">关闭</button></div><dl id="detail-fields"></dl><p id="detail-help" class="coverage"></p><div class="detail-actions"><button type="button" id="edit-row" class="secondary">编辑记录</button><button type="button" id="delete-row" class="danger">删除记录</button></div></dialog>
+  <noscript>此应用需要浏览器启用 JavaScript。也可以回到聊天，继续用 Markdown 记账与查账。</noscript>
+</body>
+</html>

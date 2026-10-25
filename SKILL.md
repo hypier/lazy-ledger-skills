@@ -2,7 +2,7 @@
 name: lazy-ledger
 description: Maintain local personal ledgers as an intelligent financial butler. Use for 记账、账单导入与对账、预算、收支分析、月报、往来款和记账习惯, including discussing how to classify transactions and remembering confirmed preferences.
 metadata:
-  version: 3.2.1
+  version: 3.3.0
 ---
 
 # Lazy Ledger
@@ -23,6 +23,7 @@ The host chooses this skill; you choose its procedures and script commands.
 | Set or change a budget | `budget`; [budget.md](references/budget.md) | Apply the specified amount and period |
 | Explain spending, income, balances or how an event should be booked | `analyze`; [analysis.md](references/analysis.md), [bookkeeping-rules.md](references/bookkeeping-rules.md) | Explain with evidence; a question alone does not authorize editing rows |
 | Produce a report, chart or interactive view | `report`; [present.md](references/present.md) | Use consistent report data; generate a view only when useful |
+| Open a full bookkeeping website, inspect its status or close it | Current task; [web-app.md](references/web-app.md) | Run the optional local application against the same ledger |
 | Resolve pending items or inspect data quality | `audit`; [proactive-review.md](references/proactive-review.md) | Inspect first; apply only supported, authorized repairs |
 | Discuss a recurring practice, remember a preference or revoke a rule | Current task, or `record` for a standalone rule request; [habits.md](references/habits.md) | Separate one-time facts, candidate habits and confirmed rules |
 | Configure history, backup, sync or restore | `audit`; [history.md](references/history.md) | Follow the selected history mode and upload authorization |
@@ -125,12 +126,23 @@ Data and charts support those conclusions; a list of totals is not an analysis.
 For monthly reviews, use [analysis.md](references/analysis.md) together with
 [present.md](references/present.md), including when updating an existing view.
 
-Conversation is the default output. Use the same core metrics for a brief,
+Respect an explicit format choice first. Otherwise prefer a compact webpage for
+recording receipts and queries when the host can display it; use Markdown in
+text-only hosts or when a preview is unavailable. A single recorded fact needs
+only a small receipt, not a dashboard. Determine display support from available
+host tools; skill capabilities do not prove host support. Web display alone does
+not enable writes: generated reports remain read-only and recording stays in chat.
+Launch the full local application only when the user chooses it; see
+[web-app.md](references/web-app.md). A presentation failure never repeats a write.
+
+Use the same core metrics for a brief,
 CSV, chart, or report. `report build --start ... --end ...` returns a traceable
 Markdown report; `--format json` exposes the same data and `--archive` saves its
 immutable snapshot. `bill save` retains the legacy narrative-only workflow.
 `render` and `bill render` now use this report service; optional `serve` exposes
-read-only reports and a compatibility API. The three fixed HTML assets are removed. See [present.md](references/present.md).
+read-only reports and a compatibility API. The three old report templates are
+removed; the optional application has its own maintained operating interface.
+See [present.md](references/present.md).
 
 For interactive views, the host agent authors OpenUI Lang or self-contained HTML
 for the current question; do not follow fixed page templates. Freeze a report,

@@ -1,10 +1,12 @@
-# Lazy Ledger 3.2.1
+# Lazy Ledger 3.3.0
 
 以智能管家为主的本地记账 skill。用户提供事实和目标，管家负责记账、导入对账、预算、分析、复核与报告；专业角色按任务加载，普通记账不需要启动多个 agent。
 
 本次重构在 `codex/ledger-butler-refactor` 完成。CLI 已缩为参数与分发入口，CLI 和 HTTP 共用业务服务。实施与验收见 [执行计划](product-design-audit/execution-plan-2026-10.md) 和 [验收记录](product-design-audit/release-3.0.md)。
 
 ## 已实现
+
+- 三种使用入口：按宿主能力优先展示聊天内只读网页，文字环境回退 Markdown；用户选择完整网站时，`app` 按需启动本机记账应用，支持快速录入、筛选查账、编辑删除、撤销、当前概览及跨入口更新提示。无需额外模型 API 或 npm 安装，三种入口共用账本与核心账务口径。
 
 - 共享账务内核：十进制金额、统一收支/余额/预算口径，明确转账、退款、垫付、部分结算与当期核销。
 - 独立用户习惯文档：每次任务加载 `user-profile.md`；明确规则、历史观察和单次选择分开。未知付款账户保持未分配。
@@ -13,11 +15,13 @@
 - 导入对账：微信/支付宝 CSV、已声明布局的银行和信用卡 CSV、规范化 CSV/TSV、macOS 截图 OCR。来源去重、跨来源关联、总额核验；截图确认前不入账，退款不反推原支出。
 - 可选 Git：建账时询问，不启用/仅本地/私有远程三种模式；私有 GitHub 建仓与核验、手动或已授权的写后同步、离线重试、三方合并、同来源身份统一、冲突计划、历史差异与新设备恢复。
 - 主动复核：写后维护发现事项，支持待补充、忽略、暂缓、解决和按新证据重开；通知回执去重。
-- 按需展示：三个固定 HTML 模板已移除。对话优先；Markdown、JSON、可选只读 HTML 共用报告数据，归档保存不可变快照。旧展示入口已转向新报告服务。
+- 按需展示：三个固定 HTML 报告模板已移除。按用户选择与宿主能力使用网页或 Markdown；各格式共用报告数据，归档保存不可变快照。旧展示入口已转向新报告服务。
 - AI 自主展示：由 IDE 中的 AI 按问题直接生成 OpenUI Lang，支持嵌套布局、说明、分栏、标签页和折叠依据；也可生成独立 HTML/CSS/JS/SVG。组件能力与提示词从实际代码导出，脚本负责数据投影、校验、预览和归档，无需额外模型 API 或 MCP。
 - 收支展示：收入来源、每日收入与支出趋势、独立收入/支出明细均可按需组合；全部交易支持类型筛选。收入指标、图表和独立明细使用同一账务口径，排除还款、垫付回收及不计入总额的记录。
 
 ## 使用
+
+完整核心流程需要 Python 3.9 或更新版本。若系统默认 Python 较旧，可用 `LAZY_PYTHON` 指定已有的新版本解释器。
 
 ```sh
 export LAZY_LEDGER_FILE=/path/to/personal/ledger.json
@@ -25,9 +29,13 @@ scripts/ledger init --git-mode undecided
 scripts/ledger context --task record
 scripts/ledger record --text "午饭28" --operation-id unique-request-id
 scripts/ledger show --range this-month
+scripts/ledger app --open
+# 另一个终端可查看状态或关闭：scripts/ledger app status / scripts/ledger app stop
 scripts/ledger report build --start 2026-10-01 --end 2026-10-31 --archive
 scripts/ledger report build --start 2026-10-01 --end 2026-10-31 --format openui --archive
 ```
+
+完整网站的使用边界、启动复用与关闭方式见 [网站应用](references/web-app.md)。网页支持本机单用户使用；聊天内生成报告仍然只读，不自动获得写入能力。
 
 账本使用 `<文件名主体>-runtime/` 隔离画像、能力、报告和本机设置；建议放在 skill 安装目录之外。未决定 Git 模式时照常记账，不初始化历史或上传。
 
@@ -74,6 +82,8 @@ npm run build
 npm test
 ```
 
-浏览器测试使用隔离的无头 Chrome 和合成账本，检查金额、只读交互、注入防护、无网络请求、移动布局和错误降级。构建时更新资源摘要及第三方许可证；修改组件契约需同步更新 catalog 的 renderer 版本。不要直接修改打包 JS。
+浏览器测试使用隔离的无头 Chrome 和合成账本，检查金额、只读交互、注入防护、无网络请求、移动布局和错误降级。构建时更新资源摘要及第三方许可证；修改组件契约需同步更新 catalog 的 renderer 版本。不要直接修改 OpenUI 的打包 JS。
+
+本地网站是独立的无构建页面，维护源码在 `assets/app/`。`frontend/openui/test/app.test.mjs` 复用现有浏览器测试依赖，验证网站记账、编辑、删除撤销、冲突保护、丢失响应后的重试及窄屏布局；`tests/test_web_app.py` 验证核心口径、鉴权、来源限制与服务生命周期。
 
 2026-10-18 已使用应用内浏览器和临时合成账本实际验收：收入/支出图表、独立收入明细、类型筛选、搜索与分页、日期选择、文本快照、无效源码保留旧版及修正后自动更新、自定义 HTML/SVG 交互、导入状态筛选。验收前后账本文件摘要一致。该记录不代表其他浏览器或全部移动设备均已覆盖。

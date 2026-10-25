@@ -8,6 +8,8 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from urllib.request import build_opener, ProxyHandler
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -21,7 +23,7 @@ class InstalledSkillTest(unittest.TestCase):
             archive, included = package(ROOT, folder / "dist")
             self.assertNotIn("scripts/ledger_db.py", included)
             self.assertNotIn("scripts/ledger_core/adapters/api.py", included)
-            self.assertTrue(all(not item.startswith("assets/") or item.startswith("assets/openui/") for item in included))
+            self.assertTrue(all(not item.startswith("assets/") or item.startswith(("assets/openui/", "assets/app/")) for item in included))
             self.assertFalse(any("-runtime/" in item or item.startswith("tests/") for item in included))
             with zipfile.ZipFile(archive) as bundle:
                 bundle.extractall(folder / "installed")
@@ -48,6 +50,24 @@ assert classify_event_detailed('工资到账100')['type'] == 'income'
                 self.assertEqual(result.returncode, 0, result.stderr)
                 return result.stdout
             run("init", "--git-mode", "off")
+            # The installed app serves its bundled assets with no checkout/npm.
+            process = subprocess.Popen([sys.executable, str(installed / "scripts/ledger_tool.py"), "app", "--ledger", str(ledger)],
+                                       cwd=folder, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                ready = json.loads(process.stdout.readline())
+                parsed = urlsplit(ready["url"])
+                with build_opener(ProxyHandler({})).open(f"{parsed.scheme}://{parsed.netloc}/app.js", timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIn(b"/api/", response.read())
+                self.assertEqual(json.loads(run("app", "status"))["state"], "running")
+                self.assertTrue(json.loads(run("app"))["reused"])
+                run("app", "stop")
+                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertEqual(json.loads(run("app", "status"))["state"], "stopped")
+            finally:
+                if process.poll() is None:
+                    process.terminate(); process.wait(timeout=5)
+                process.stdout.close(); process.stderr.close()
             run("add", "--text", "午饭28", "--date", "2026-10-01")
             # Optional legacy renderer is usable in the complete distribution.
             report = folder / "snapshot.html"

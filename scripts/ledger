@@ -38,7 +38,8 @@ Usage: ledger <command> [options]
 Commands are forwarded to the matching script:
   <any ledger_tool subcommand>   add parse update delete show summary bill list
                                  recent find prefer habit account budget doctor
-                                 import-tsv export backup render serve init
+                                 import-tsv export backup render serve app init
+  app [start|status|stop]        optional local bookkeeping website (--open)
   open [options]                 serve --open (localhost UI + browser)
   audit [options]                ledger_audit.py (needs the ledger)
   shot <prepare|...> [options]   bill_screenshot.py (does not use the ledger)

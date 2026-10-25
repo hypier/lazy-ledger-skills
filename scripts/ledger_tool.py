@@ -366,13 +366,20 @@ def build_parser():
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--open", action="store_true")
     p_serve.set_defaults(func=commands.serve_command)
+    from ledger_app import dispatch as app_dispatch
+    p_app = sub.add_parser("app", help="Open the optional local bookkeeping application")
+    p_app.add_argument("action", nargs="?", default="start", choices=["start", "status", "stop"])
+    p_app.add_argument("--ledger", required=True)
+    p_app.add_argument("--port", type=int, default=0, help="0 chooses a free loopback port")
+    p_app.add_argument("--open", action="store_true", help="Open the local application in a browser")
+    p_app.set_defaults(func=app_dispatch)
     return parser
 
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     args.func(args)
-    if getattr(args, "ledger", None) and args.command not in {"context", "serve", "history"}:
+    if getattr(args, "ledger", None) and args.command not in {"context", "serve", "history", "app"}:
         from ledger_core.services.history import flush_auto_sync
         result = flush_auto_sync(args.ledger)
         if result:

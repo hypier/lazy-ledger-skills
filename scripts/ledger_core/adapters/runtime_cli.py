@@ -12,13 +12,15 @@ def context(path, task):
     ledger = repository.load(path, create=False)
     from ..services.observations import get
     from ..services.generative_ui import capabilities as presentation_capabilities
+    from ..services.web_app import capabilities as app_capabilities
     observations = get(path)
     return {"ledger_id": ledger.get("ledger_id"), "revision": ledger["revision"],
             "schema_version": ledger["schema_version"], "task": task,
             "profile": ledger.profile, "profile_path": str(profile.profile_path(path).resolve()),
             "profile_present": ledger.profile_token is not None, "profile_token": ledger.profile_token,
             "capabilities": {**ledger.runtime,
-                "presentation": {**ledger.runtime.get("presentation", {}), "openui": presentation_capabilities()},
+                "presentation": {**ledger.runtime.get("presentation", {}), "openui": presentation_capabilities(),
+                                 "web_app": app_capabilities()},
                 "extensions": [
                 {**{k:v for k,v in item.items() if k != "bundle"},
                  "permissions": item["bundle"]["permissions"], "core_schema": item["bundle"]["core_schema"]}

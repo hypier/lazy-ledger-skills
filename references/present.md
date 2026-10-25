@@ -1,8 +1,16 @@
 # Presentation and reports
 
 Load `context --task report` and the user's profile. The purpose of presentation
-is comprehension, not filling a fixed set of pages. Start with a concise answer
-in chat. A single fact needs no dashboard.
+is comprehension, not filling a fixed set of pages. Honor an explicit format
+choice. Otherwise use a compact webpage when the host can display it, with a
+brief answer in chat; use Markdown when it cannot. A single fact needs only a
+receipt, not a dashboard. If rendering fails, reuse the same data in Markdown;
+do not repeat a successful write to obtain a different presentation.
+
+Check display support independently of write support. Generated HTML/OpenUI is
+read-only even when it has local interactions. Continue accepting recording and
+corrections in chat. For a user-requested full application, use
+[web-app.md](web-app.md); do not start a server for ordinary textual answers.
 
 - `show` / `brief`: current facts and actionable items in dialogue.
 - `summary --json` / `show --json`: shared metric input for a chart or report.
@@ -40,7 +48,8 @@ core rules. An unlabelled expense is not implicitly owned by a specific member.
 
 The `render`, `bill render` and `serve` compatibility entries now use the shared
 report service, documented in [html-report.md](html-report.md). All three old
-HTML assets were removed. The runtime manifest legitimately lists zero templates.
+HTML report templates were removed. The runtime manifest legitimately lists zero templates;
+the optional application assets are a separate operating interface.
 `profile.presentation.density` accepts `compact`, `normal` or `detailed`; compact
 output retains metrics/evidence and omits the row listing. Graph and format
 preferences in user prose guide the host's output choice.
