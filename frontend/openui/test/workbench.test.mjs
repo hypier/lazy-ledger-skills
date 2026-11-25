@@ -1,0 +1,397 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { chromium, expect } from '@playwright/test';
+
+const root = fileURLToPath(new URL('../../../', import.meta.url));
+let folder, browser, server, origin;
+
+before(async () => {
+  folder = await mkdtemp(path.join(os.tmpdir(), 'ledger-workbench-'));
+  execFileSync('python3', [path.join(root, 'tests/workbench_fixture.py'), folder]);
+  server = spawn('python3', [
+    path.join(root, 'scripts/ledger_tool.py'), 'serve', '--ledger', path.join(folder, 'fixture.json'),
+    '--host', '127.0.0.1', '--port', '0',
+  ], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const stdout = createInterface({ input: server.stdout });
+  try {
+    const line = await Promise.race([
+      once(stdout, 'line', { signal: AbortSignal.timeout(10000) }).then(([value]) => value),
+      once(server, 'exit').then(([code]) => { throw Error('Workbench server exited: ' + code); }),
+    ]);
+    origin = new URL(JSON.parse(line).url).origin;
+  } finally {
+    stdout.close();
+  }
+  browser = await chromium.launch({ channel: process.env.OPENUI_TEST_BROWSER || 'chrome', headless: true });
+});
+
+after(async () => {
+  await browser?.close();
+  if (server && server.exitCode === null && server.signalCode === null) {
+    const exited = once(server, 'exit');
+    server.kill();
+    await exited;
+  }
+  if (folder) await rm(folder, { recursive: true, force: true });
+});
+
+const button = (page, name) => page.getByRole('button', { name, exact: true });
+const dimension = (page, name) => page.getByRole('tablist', { name: '统计维度' })
+  .getByRole('tab', { name, exact: true });
+const field = (page, name) => page.getByRole('combobox', { name, exact: true })
+  .or(page.getByRole('textbox', { name, exact: true })).or(page.getByLabel(name, { exact: true }));
+const ledger = async () => JSON.parse(await readFile(path.join(folder, 'fixture.json'), 'utf8'));
+const flow = page => page.getByRole('table', { name: '流水明细', exact: true });
+const responseFor = (page, method, route) => page.waitForResponse(response => {
+  const url = new URL(response.url());
+  return url.origin === origin && url.pathname === '/api/workbench/' + route &&
+    response.request().method() === method;
+});
+
+async function openMonth(page, month) {
+  await page.goto(origin + '/app');
+  await field(page, '月份').selectOption(month);
+}
+
+test('live workbench links charts to filtered transactions and keeps balance reconciliation on demand', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await openMonth(page, '2026-11');
+  await button(page, '总览').click();
+  await expect(page.getByText('¥35.00', { exact: true }).first()).toBeVisible();
+  await field(page, '月份').selectOption('2026-10');
+  await button(page, '流水').click();
+  await expect(flow(page).getByText('午餐商户 60')).toBeVisible();
+  await field(page, '来源').selectOption('wechat');
+  await field(page, '搜索').fill('午餐商户');
+  await expect(flow(page).getByText('午餐商户 55')).toBeVisible();
+  await expect(flow(page).getByText('午餐商户 60')).toHaveCount(0);
+  await button(page, '下一页').click();
+  await expect(flow(page).getByText('午餐商户 55')).toHaveCount(0);
+  await expect(button(page, '上一页')).toBeEnabled();
+  await field(page, '搜索').fill('wechat-fixture-01');
+  const row = flow(page).getByRole('row').filter({ hasText: '午餐商户 01' });
+  await expect(row).toBeVisible();
+  await expect(flow(page).locator('tbody tr')).toHaveCount(1);
+  await row.getByText('查看来源', { exact: true }).click();
+  await expect(row.getByText('微信 · wechat-fixture-01', { exact: true })).toBeVisible();
+  await button(page, '月度报表').click();
+  await dimension(page, '按分类').click();
+  await button(page, '查看餐饮流水').click();
+  await expect(flow(page)).toBeVisible();
+  await expect(flow(page).getByText('午餐商户 60')).toBeVisible();
+  await button(page, '账户').click();
+  const balances = page.getByRole('table', { name: '账户余额', exact: true });
+  const primaryAccounts = balances.getByRole('rowgroup', { name: '主账户', exact: true });
+  const separateAccounts = balances.getByRole('rowgroup', { name: '单列账户', exact: true });
+  const account = primaryAccounts.getByRole('row').filter({ hasText: '测试储蓄卡' });
+  const matchedAccount = primaryAccounts.getByRole('row').filter({ hasText: '测试信用卡' });
+  const reconciliation = button(page, '核对详情');
+  const balanceColumns = ['账户', '账面余额', '最近确认'];
+  const confirmationScope = account.getByText('2026-11-04 · 测试银行确认余额', { exact: true });
+  const confirmedBalance = account.getByText('¥87.65', { exact: true });
+  const matchedConfirmation = matchedAccount.getByRole('cell').nth(1);
+  await expect(reconciliation).toHaveAttribute('aria-expanded', 'false');
+  await expect(balances.getByRole('columnheader')).toHaveText(balanceColumns);
+  await expect(account.getByRole('cell')).toHaveText(['¥1,301.55', '¥87.65']);
+  await expect(matchedAccount.getByRole('cell')).toHaveText(['-¥20.01', '']);
+  await expect(confirmationScope).toBeHidden();
+  await expect(account.getByText('¥1,248.90', { exact: true })).toBeHidden();
+  await expect(balances.getByText('历史期初未确认')).toBeHidden();
+  await expect(primaryAccounts.getByText('¥1,308.99', { exact: true })).toBeVisible();
+  await expect(primaryAccounts.getByRole('button', { name: '查看测试信用卡流水' })).toBeVisible();
+  await expect(primaryAccounts).not.toContainText(/测试工作账户|测试家庭账户/);
+  await expect(separateAccounts.getByRole('button')).toHaveCount(2);
+  await expect(separateAccounts.getByRole('button', { name: '查看测试工作账户流水' })).toBeVisible();
+  await expect(separateAccounts.getByRole('button', { name: '查看测试家庭账户流水' })).toBeVisible();
+  await expect(separateAccounts.getByRole('cell', { name: '—', exact: true })).toHaveCount(2);
+  await reconciliation.click();
+  await expect(reconciliation).toHaveAttribute('aria-expanded', 'true');
+  await expect(balances.getByRole('columnheader')).toHaveText([...balanceColumns, '差额']);
+  await expect(confirmedBalance).toBeVisible();
+  await expect(confirmationScope).toBeVisible();
+  await expect(account).toContainText('¥1,248.90');
+  await expect(matchedConfirmation.getByText('-¥20.01', { exact: true })).toBeVisible();
+  await expect(matchedConfirmation).toContainText('测试信用卡确认余额');
+  await expect(matchedAccount.getByRole('cell', { name: '¥2.00', exact: true })).toBeVisible();
+  await reconciliation.click();
+  await expect(reconciliation).toHaveAttribute('aria-expanded', 'false');
+  await expect(balances.getByRole('columnheader')).toHaveText(balanceColumns);
+  await expect(confirmedBalance).toBeVisible();
+  await expect(matchedConfirmation).toBeEmpty();
+  await expect(confirmationScope).toBeHidden();
+  await expect(account.getByText('¥1,248.90', { exact: true })).toBeHidden();
+
+  await page.setViewportSize({ width: 390, height: 850 });
+  await expect(primaryAccounts.getByText('¥1,308.99', { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(confirmedBalance).toBeInViewport({ ratio: 1 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await button(page, '对账').click();
+  await expect(page.getByText(/2026-10-28/).first()).toBeVisible();
+  assert.deepEqual(errors, []);
+});
+
+test('monthly report compares the selected month and drills down by date, category, type and account', async t => {
+  const page = await browser.newPage({ viewport: { width: 811, height: 1017 } });
+  t.after(() => page.close());
+  await openMonth(page, '2026-11');
+  const report = async name => {
+    await button(page, '月度报表').click();
+    if (name) await dimension(page, name).click();
+  };
+  const rows = flow(page).locator('tbody tr');
+  await report();
+  await expect(page.getByRole('heading', { name: '月度报表', exact: true })).toBeVisible();
+  for (const amount of ['¥100.00', '¥35.00', '¥5.00', '¥70.00']) {
+    await expect(page.getByText(amount, { exact: true }).first()).toBeVisible();
+  }
+  const summary = page.getByRole('region', { name: '本月收支摘要', exact: true });
+  await expect(summary).toContainText('已记录 5 笔');
+  for (const [label, count] of [['家庭收入', 1], ['支出', 2], ['退款', 1]]) {
+    const card = summary.getByRole('article').filter({ has: button(page, `查看本月${label}流水`) });
+    await expect(card).toContainText(`${count} 笔`);
+  }
+  await expect(dimension(page, '按日期')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('heading', { name: '每日收支', exact: true })).toBeVisible();
+  for (const heading of ['支出占比', '收支类型', '账户收支', '月度账单']) {
+    await expect(page.getByRole('heading', { name: heading, exact: true })).toBeHidden();
+  }
+
+  const daily = page.getByRole('region', { name: '每日收支', exact: true });
+  const dailyAxes = daily.locator('.wb-month-axis');
+  await expect(dailyAxes).toHaveCount(3);
+  const upperTicks = [];
+  for (const [id, label] of [['income', '家庭收入'], ['expense', '支出'], ['refund', '退款']]) {
+    const axis = dailyAxes.and(page.locator(`[data-series="${id}"]`));
+    const ticks = axis.locator('.wb-month-axis-tick');
+    await expect(axis.getByText(label, { exact: true })).toBeVisible();
+    await expect(ticks.filter({ hasText: /^¥0(?:\.00)?$/ })).toBeVisible();
+    upperTicks.push(await ticks.first().innerText());
+  }
+  assert.equal(new Set(upperTicks).size, 3);
+  const dateSelect = field(daily, '查看日期');
+  await dateSelect.selectOption('2026-11-04');
+  await expect(button(daily, '查看2026-11-04支出流水')).toContainText('¥22.45');
+  await expect(daily.locator('.wb-month-day-details')).toContainText('2 笔');
+  for (const [label, count] of [['家庭收入', 1], ['支出', 1], ['退款', 0]]) {
+    await expect(button(daily, `查看2026-11-04${label}流水`)).toContainText(`${count} 笔`);
+  }
+  await button(daily, '查看2026-11-05流水').hover();
+  await expect(dateSelect).toHaveValue('2026-11-05');
+  await expect(daily.locator('.wb-month-day-details')).toContainText('3 笔');
+  const novemberFourth = button(page, '查看2026-11-04流水');
+  await expect(novemberFourth.locator('.wb-month-income')).toBeVisible();
+  await expect(novemberFourth.locator('.wb-month-expense')).toBeVisible();
+  await novemberFourth.click();
+  await expect(rows).toHaveCount(2);
+  await expect(flow(page)).toContainText('十一月收入');
+  await expect(flow(page)).toContainText('十一月交通');
+  await expect(flow(page)).not.toContainText('十一月餐饮');
+
+  await report('按分类');
+  await expect(page.getByRole('heading', { name: '每日收支', exact: true })).toBeHidden();
+  await expect(page.getByRole('heading', { name: '支出占比', exact: true })).toBeVisible();
+  await expect(page.getByRole('img', { name: '本月支出分类环形图' })).toHaveCSS('background-image', /conic-gradient\(/);
+  const foodSlice = button(page, '查看餐饮支出构成流水');
+  await expect(foodSlice).toContainText('1 笔');
+  for (const [title, category, date] of [
+    ['家庭收入明细', '工资收入', '2026-11-04'],
+    ['支出明细', '餐饮', '2026-11-05'],
+  ]) {
+    const section = page.locator('section').filter({ has: page.getByRole('heading', { name: title, exact: true }) });
+    await expect(button(section, `查看${category}流水`)).toContainText('1 笔');
+    await field(section, '统计方式').selectOption('date');
+    await expect(button(section, `查看${date}流水`)).toContainText('1 笔');
+  }
+  await foodSlice.click();
+  await expect(rows).toHaveCount(1);
+  await expect(flow(page)).toContainText('十一月餐饮');
+
+  await report('按类型');
+  const types = page.getByRole('region', { name: '收支类型', exact: true });
+  await expect(types.locator('.wb-month-type-track')).toHaveCount(5);
+  await expect(types.getByText(/满条代表 ¥100\.00/)).toBeVisible();
+  for (const [label, width, count] of [['家庭收入', 100, 1], ['支出', 35, 2], ['退款', 5, 1], ['账户转账', 40, 1]]) {
+    const row = button(types, `查看${label}流水`);
+    await expect(row).toContainText(`${count} 笔`);
+    const bar = row.locator('.wb-month-type-bar');
+    assert.equal(await bar.evaluate(element => parseFloat(element.style.width)), width);
+  }
+  await expect(button(types, '查看余额调整流水')).toContainText('0 笔');
+  await expect(button(types, '查看余额调整流水').locator('.wb-month-type-bar')).toHaveCount(0);
+  await expect(button(page, '查看账户调拨流水')).toContainText('1 笔');
+  await button(types, '查看账户转账流水').click();
+  await expect(rows).toHaveCount(1);
+  await expect(flow(page)).toContainText('十一月调拨');
+
+  await report('按账户');
+  const accounts = page.getByRole('region', { name: '账户收支', exact: true });
+  const bank = accounts.locator('.wb-month-account-row').filter({ hasText: '测试储蓄卡' });
+  const bankIncome = button(bank, '查看测试储蓄卡家庭收入流水');
+  const bankNetExpense = button(bank, '查看测试储蓄卡净支出流水');
+  await expect(bankIncome).toContainText('¥100.00');
+  await expect(bankIncome).toContainText('1 笔');
+  await expect(bankNetExpense).toContainText('¥17.45');
+  await expect(bankNetExpense).toContainText('2 笔');
+  await expect(bank).toContainText('含退款 ¥5.00');
+  await expect(field(accounts, '账户统计指标')).toHaveCount(0);
+  const accountScales = accounts.locator('.wb-month-account-scale');
+  await expect(accountScales).toHaveCount(2);
+  await expect(accountScales.first()).toContainText('¥0');
+  assert.equal(await accountScales.first().innerText(), await accountScales.last().innerText());
+  const incomeBar = await bankIncome.locator('.wb-month-account-bar').boundingBox();
+  const expenseBar = await bankNetExpense.locator('.wb-month-account-bar').boundingBox();
+  assert.ok(Math.abs(expenseBar.width - incomeBar.width * .1745) < 1);
+
+  await bankIncome.click();
+  await expect(rows).toHaveCount(1);
+  await expect(flow(page)).toContainText('十一月收入');
+
+  await report();
+  await expect(dimension(page, '按账户')).toHaveAttribute('aria-selected', 'true');
+  await bankNetExpense.click();
+  await expect(rows).toHaveCount(2);
+  await expect(flow(page)).toContainText('十一月交通');
+  await expect(flow(page)).toContainText('十一月退款');
+  await expect(flow(page)).not.toContainText('十一月餐饮');
+  await expect(flow(page)).not.toContainText('十一月调拨');
+
+  await report();
+  await page.setViewportSize({ width: 390, height: 850 });
+  await expect(bankIncome).toBeVisible();
+  await expect(bankNetExpense).toBeVisible();
+  for (const name of ['按账户', '按日期', '按类型', '按分类']) {
+    await dimension(page, name).click();
+    const panel = page.getByRole('tabpanel', { name, exact: true });
+    await expect(panel).toBeVisible();
+    assert.equal(await panel.evaluate(element =>
+      element.scrollWidth <= element.clientWidth && document.documentElement.scrollWidth <= innerWidth), true, name);
+  }
+
+  await dimension(page, '账单与对比').click();
+  await expect(page.getByRole('heading', { name: '月度账单', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '月度收支比较', exact: true })).toBeVisible();
+  await expect(accounts).toBeHidden();
+
+  await button(page, '总览').click();
+  await field(page, '月份').selectOption('all');
+  await report();
+  await expect(field(page, '月份')).toHaveValue('2026-11');
+  await expect(page.getByText('¥70.00', { exact: true }).first()).toBeVisible();
+  await field(page, '月份').selectOption('2026-10');
+  await expect(page.getByText('¥741.00', { exact: true }).first()).toBeVisible();
+  await dimension(page, '按分类').click();
+  await expect(page.getByRole('heading', { name: '支出占比', exact: true })).toBeVisible();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await expect(foodSlice).toContainText('60 笔');
+  await foodSlice.click();
+  await expect(page.getByRole('region', { name: '流水筛选' })).toContainText('60 笔');
+  await expect(rows).toHaveCount(25);
+});
+
+test('transaction nature and category have separate columns at desktop and narrow widths', async t => {
+  const page = await browser.newPage({ viewport: { width: 964, height: 1098 } });
+  t.after(() => page.close());
+  await openMonth(page, '2026-10');
+  await button(page, '流水').click();
+  const table = flow(page);
+  const row = table.locator('tbody tr').first();
+  const amount = row.getByText('¥12.35', { exact: true });
+  const nature = row.getByRole('cell', { name: '支出', exact: true });
+  const category = row.getByRole('cell', { name: '餐饮', exact: true });
+  const natureHeader = table.getByRole('columnheader', { name: '性质', exact: true });
+  const categoryHeader = table.getByRole('columnheader', { name: '分类', exact: true });
+  await expect(table.getByRole('columnheader', { name: '性质 / 分类' })).toHaveCount(0);
+  assert.ok((await row.boundingBox()).height < 115);
+
+  for (const viewport of [{ width: 964, height: 1098 }, { width: 390, height: 850 }]) {
+    await page.setViewportSize(viewport);
+    for (const cell of [natureHeader, categoryHeader, nature, category]) await expect(cell).toBeInViewport({ ratio: 1 });
+    await expect(category.locator('.category-icon')).toHaveCSS('width', '16px');
+    await expect(amount).toBeInViewport({ ratio: 1 });
+    await expect(button(row, '编辑')).toBeInViewport({ ratio: 1 });
+    assert.equal(await table.evaluate(element => {
+      const wrapper = element.parentElement;
+      return wrapper.scrollWidth <= wrapper.clientWidth && document.documentElement.scrollWidth <= innerWidth;
+    }), true, `${viewport.width}px`);
+  }
+  await expect(row.getByText('测试储蓄卡', { exact: true }).filter({ visible: true })).toBeVisible();
+});
+
+test('live workbench records a row, preserves edit fields, rejects stale edits and updates a budget', async t => {
+  const page = await browser.newPage();
+  const stale = await browser.newPage();
+  const frozen = await browser.newPage();
+  t.after(() => Promise.all([page.close(), stale.close(), frozen.close()]));
+  await openMonth(page, '2026-10');
+  await page.getByRole('button', { name: /记一笔/ }).click();
+  const add = page.getByRole('form', { name: '新增流水' });
+  await field(add, '性质').selectOption('expense');
+  await field(add, '金额').fill('19.50');
+  await field(add, '账户').selectOption('acc_fixture_cash');
+  await field(add, '分类').selectOption('餐饮');
+  await field(add, '对方').fill('测试新流水');
+  await field(add, '日期').fill('2026-10-25');
+  const added = responseFor(page, 'POST', 'transactions');
+  await button(add, '保存流水').click();
+  assert.ok((await added).ok());
+  assert.equal((await ledger()).transactions.find(row => row.merchant === '测试新流水')?.amount, 19.5);
+
+  await openMonth(stale, '2026-10');
+  async function editNote(tab, note) {
+    await button(tab, '流水').click();
+    await field(tab, '搜索').fill('午餐商户 01');
+    await button(flow(tab).getByRole('row', { name: /午餐商户 01/ }), '编辑').click();
+    const edit = tab.getByRole('form', { name: '编辑流水' });
+    await expect(field(edit, '备注')).toHaveValue('<strong>合成备注</strong>');
+    await field(edit, '备注').fill(note);
+    return button(edit, '保存流水');
+  }
+  const saveStale = await editNote(stale, '过期修改');
+  const save = await editNote(page, '<strong>已补备注</strong>');
+  const edited = responseFor(page, 'PATCH', 'transactions/tx_fixture_01');
+  await save.click();
+  const reply = await edited;
+  assert.ok(reply.ok());
+  assert.deepEqual(Object.keys(reply.request().postDataJSON()).sort(), ['expected_revision', 'note']);
+  const row = (await ledger()).transactions.find(item => item.id === 'tx_fixture_01');
+  assert.equal(row.note, '<strong>已补备注</strong>');
+  assert.equal(row.occurred_at, '2026-10-01T12:34:56+08:00');
+  assert.equal(row.amount, 12.35);
+  assert.equal(row.account_id, 'acc_fixture_cash');
+  assert.equal(row.sources[0].transaction_id, 'wechat-fixture-01');
+  const editedRow = flow(page).getByRole('row').filter({ hasText: '午餐商户 01' });
+  await editedRow.getByText('查看来源', { exact: true }).click();
+  await expect(editedRow.getByText('<strong>已补备注</strong>', { exact: true })).toBeVisible();
+  await expect(editedRow.locator('strong', { hasText: '已补备注' })).toHaveCount(0);
+  const conflict = responseFor(stale, 'PATCH', 'transactions/tx_fixture_01');
+  await saveStale.click();
+  assert.equal((await conflict).status(), 409);
+  await expect(stale.getByRole('alert')).toContainText('账本已更新');
+  assert.equal((await ledger()).transactions.find(item => item.id === row.id).note, row.note);
+
+  await button(page, '账户').click();
+  await button(page, '设置预算').click();
+  const budget = page.getByRole('form', { name: '设置预算' });
+  await field(budget, '预算月份').selectOption('2026-10');
+  await field(budget, '预算分类').selectOption('餐饮');
+  await field(budget, '预算金额').fill('1200');
+  const saved = responseFor(page, 'POST', 'budgets');
+  await button(budget, '保存预算').click();
+  assert.ok((await saved).ok());
+  const updated = (await ledger()).budgets.filter(item => item.month === '2026-10' && item.category === '餐饮');
+  assert.deepEqual(updated.map(item => item.amount), [1200]);
+
+  await frozen.goto(pathToFileURL(path.join(folder, 'frozen.html')).href);
+  await expect(frozen.locator('[data-metric="expense"] .amount')).toContainText('741.00');
+  await expect(frozen.getByRole('button', { name: /记一笔/ })).toHaveCount(0);
+});

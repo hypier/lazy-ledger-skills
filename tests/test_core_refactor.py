@@ -212,6 +212,51 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(recovered.profile["goals"], ["check recovery"])
         self.assertFalse((profile.runtime_dir(self.path) / "pending.json").exists())
 
+    def test_split_local_history_survives_writes_and_has_portable_snapshots(self):
+        self.run_cmd("history", "configure", "--mode", "local")
+        first_row = self.add("--amount", "32")["id"]
+        before = repository.load(self.path)
+        commit = history.git(self.path, "rev-parse", "HEAD").stdout.strip()
+        original = self.path.read_bytes()
+
+        result = self.run_cmd("history", "split-local")
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["files"], len(before["changes"]))
+        self.assertEqual(repository.load(self.path).read_token, before.read_token)
+        self.assertFalse(self.run_cmd("history", "split-local")["applied"])
+        self.assertEqual(self.run_cmd("history", "save")["commit"], commit)
+
+        self.add("--amount", "45")
+        updated = repository.load(self.path)
+        self.assertEqual(updated["changes"][:-1], before["changes"])
+        self.assertIsInstance(json.loads(self.path.read_text())["changes"], dict)
+        self.assertEqual(history.snapshot(self.path, history.git(self.path, "rev-parse", "HEAD").stdout.strip())[0], updated)
+        backup = self.root / "backup.json"
+        self.run_cmd("backup", "--output", str(backup))
+        self.assertEqual(repository.load(backup), updated)
+
+        self.run_cmd("history", "restore", "--commit", commit, "--apply")
+        restored = repository.load(self.path)
+        self.assertEqual([row["id"] for row in restored["transactions"]], [first_row])
+        self.assertEqual(restored["changes"][:-1], json.loads(original)["changes"])
+        self.assertIsInstance(json.loads(self.path.read_text())["changes"], dict)
+
+    def test_split_history_recovers_interrupted_write_and_refuses_missing_parts(self):
+        self.run_cmd("history", "split-local")
+        ledger = repository.load(self.path)
+        ledger["x_marker"] = "after recovery"
+        with patch.object(transaction, "write_text_secure", side_effect=OSError("simulated interruption")):
+            with self.assertRaises(OSError):
+                repository.save(self.path, ledger)
+
+        self.assertEqual(repository.load(self.path)["x_marker"], "after recovery")
+        raw = json.loads(self.path.read_text())
+        part = raw["changes"]["files"][-1]
+        shard = profile.runtime_dir(self.path) / "change-history" / (part + ".json")
+        shard.unlink()
+        with self.assertRaisesRegex(ValueError, "Missing local change history file"):
+            repository.load(self.path)
+
     def test_unknown_versions_or_malformed_collections_are_not_erased(self):
         original = self.path.read_text()
         for change in ({"schema_version": 99}, {"transactions": {}}, {"preferences": []}):

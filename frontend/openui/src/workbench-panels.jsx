@@ -1,0 +1,560 @@
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { Icon } from './charts.jsx';
+import { CategoryLabel } from './category-icons.jsx';
+import { displayMoney } from './money-display.mjs';
+
+export const WorkbenchContext = createContext(null);
+const useWorkbench = () => useContext(WorkbenchContext);
+const types = { expense: '支出', income: '收入', refund: '退款', transfer: '转账', balance_adjustment: '余额调整' };
+const fallbackMethods = [
+  { id: 'wechat', label: '微信' }, { id: 'alipay', label: '支付宝' }, { id: 'card', label: '信用卡' },
+  { id: 'bank', label: '银行卡' }, { id: 'cash', label: '现金' }, { id: 'other', label: '其他' },
+];
+const numberFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function money(value, currency) {
+  return displayMoney(value == null ? null : numberFormat.format(value), currency);
+}
+const positiveMoney = value => /^\d+(\.\d{1,2})?$/.test(value) && Number(value) > 0;
+const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
+
+function Section({ title, children, action, className = '' }) {
+  return <section className={'wb-card ' + className}><div className="wb-section-head"><h2>{title}</h2>{action}</div>{children}</section>;
+}
+
+function Empty({ children = '当前范围没有记录。' }) {
+  return <p className="wb-empty">{children}</p>;
+}
+
+function LinkButton({ children, onClick, label }) {
+  return <button type="button" className="wb-link" onClick={onClick} aria-label={label}>{children}</button>;
+}
+
+export function Overview({ children }) {
+  return <div className="wb-overview">{children}</div>;
+}
+
+export function Reports({ children }) {
+  return <div className="wb-stack">{children}</div>;
+}
+
+export function AccountPage({ children }) {
+  return <div className="wb-stack">{children}</div>;
+}
+
+export function ReconcilePage({ children }) {
+  return <div className="wb-stack">{children}</div>;
+}
+
+export function Summary() {
+  const { data, drilldown } = useWorkbench();
+  const metrics = [['income', '家庭收入'], ['expense', '支出'], ['refund', '退款'], ['net', '结余']];
+  return <div className="wb-metrics" aria-label="收支汇总">
+    {metrics.map(([key, label]) => <article key={key} className={'wb-metric wb-metric-' + key}>
+      <div><span>{label}</span><Icon name={key} /></div>
+      <strong>{money(data.totals[key], data.currency)}</strong>
+      {key === 'net' ? <small>家庭收入 ＋ 退款 − 支出</small>
+        : <LinkButton onClick={() => drilldown({ basis: key })} label={'查看' + label + '流水'}>查看流水 <span aria-hidden="true">↗</span></LinkButton>}
+    </article>)}
+  </div>;
+}
+
+export function MemberIncome() {
+  const { data, drilldown } = useWorkbench();
+  return <Section title="成员收入">
+    <ul className="wb-pairs">
+      {Object.entries(data.by_income_member).map(([member, value]) => <li key={member}>
+        <LinkButton label={'查看' + member + '的收入流水'} onClick={() => drilldown({ basis: 'income', member })}>{member}</LinkButton>
+        <strong>{money(value, data.currency)}</strong>
+      </li>)}
+      {!Object.keys(data.by_income_member).length && <li>该期间没有可列示的成员收入。</li>}
+    </ul>
+    <p className="wb-note">家庭收入包含工作走账调整。原流水收入 {money(data.raw_income, data.currency)}。</p>
+  </Section>;
+}
+
+export function TransferSummary() {
+  const { data, drilldown } = useWorkbench();
+  const t = data.transfers;
+  return <Section title="转账概况" action={<LinkButton onClick={() => drilldown({ basis: 'transfer' })}>查看转账流水</LinkButton>}>
+    <ul className="wb-pairs">
+      <li><span>转账 {t.count} 笔</span><strong>{money(t.total, data.currency)}</strong></li>
+      {t.account && <>
+        <li><span>转入 {t.account.name}</span><strong>{money(t.inflow, data.currency)}</strong></li>
+        <li><span>转出 {t.account.name}</span><strong>{money(t.outflow, data.currency)}</strong></li>
+        <li><span>净转入</span><strong>{money(t.net, data.currency)}</strong></li>
+      </>}
+    </ul>
+  </Section>;
+}
+
+export function MonthlyReport() {
+  const { data, drilldown } = useWorkbench();
+  return <Section title="月度收支比较">
+    {data.monthly.length ? <div className="wb-table-wrap"><table aria-label="月度收支比较">
+      <thead><tr><th>月份</th><th className="wb-number">家庭收入</th><th className="wb-number">支出</th><th className="wb-number">退款</th><th className="wb-number">结余</th><th className="wb-number">笔数</th></tr></thead>
+      <tbody>{data.monthly.map(row => <tr key={row.month}>
+        <th scope="row"><LinkButton onClick={() => drilldown({}, row.month)} label={'查看' + row.month + '流水'}>{row.month}</LinkButton></th>
+        {['income','expense','refund','net'].map(key => <td className="wb-number" key={key}>
+          {key === 'net' ? money(row.totals[key], data.currency)
+            : <LinkButton onClick={() => drilldown({ basis: key }, row.month)} label={`查看${row.month}${key === 'income' ? '家庭收入' : types[key]}流水`}>{money(row.totals[key], data.currency)}</LinkButton>}
+        </td>)}
+        <td className="wb-number">{row.count}</td>
+      </tr>)}</tbody>
+    </table></div> : <Empty />}
+  </Section>;
+}
+
+export function MonthlyBill() {
+  const { data, drilldown } = useWorkbench();
+  const [expanded, setExpanded] = useState(false);
+  const [bill, setBill] = useState(null);
+  const [error, setError] = useState('');
+  const { month, by_type: reportTypes } = data.monthly_report;
+  const counts = Object.fromEntries(reportTypes.map(({ id, count }) => [id, count]));
+
+  useEffect(() => {
+    if (!expanded || !month) return;
+    const controller = new AbortController();
+    setBill(null);
+    setError('');
+    fetch('/api/bill?' + new URLSearchParams({ month }), { signal: controller.signal })
+      .then(response => {
+        if (!response.ok) throw new Error('月度账单暂时无法载入。');
+        return response.json();
+      })
+      .then(result => { if (!controller.signal.aborted) setBill(result); })
+      .catch(err => { if (!controller.signal.aborted) setError(err.message); });
+    return () => controller.abort();
+  }, [expanded, month, data.revision]);
+
+  return <Section title="月度账单">
+    <details className="wb-monthly-bill" onToggle={event => setExpanded(event.currentTarget.open)}>
+      <summary>展开月度账单</summary>
+      {!month && <Empty>暂无可查看的月份。</Empty>}
+      {error && <p role="alert" className="wb-status wb-error">{error}</p>}
+      {expanded && month && !bill && !error && <p role="status">正在载入月度账单…</p>}
+      {bill && bill.month === month && <>
+        <ul className="wb-pairs">
+          {[['income','家庭收入'],['expense','支出'],['refund','退款'],['net','结余']].map(([key,label]) => <li key={key}>
+            <span>{label}</span>
+            <span className="wb-number wb-report-value">
+              <strong>{money(bill.facts.totals[key], bill.currency)}</strong>
+              {key !== 'net' && <small>{counts[key]} 笔</small>}
+            </span>
+          </li>)}
+        </ul>
+        <LinkButton onClick={() => drilldown({}, month)}>查看该月流水 ↗</LinkButton>
+        {bill.bill?.body ? <article className="wb-saved-bill">
+          <h3>{bill.bill.title || '已保存的月报'}</h3>
+          <p>{bill.bill.body}</p>
+        </article> : <Empty>该月尚无已保存的文字月报。</Empty>}
+      </>}
+    </details>
+  </Section>;
+}
+
+function Bars({ rows, onSelect, currency, onColor, showIcon = false }) {
+  const max = Math.max(1, ...rows.map(([, value]) => Math.abs(Number(value))));
+  if (!rows.length) return <Empty />;
+  return <div className="wb-bars">
+    {rows.map(([label, value, count]) => {
+      const amount = money(value, currency);
+      return <button aria-label={'查看' + label + '流水'} aria-description={`${amount} · ${count} 笔`}
+        type="button" className="wb-bar-row" key={label} onClick={() => onSelect(label)}>
+        <span>{showIcon ? <CategoryLabel category={label} /> : label}</span>
+        <span className="wb-track" aria-hidden="true"><span style={{ width: Math.abs(Number(value)) / max * 100 + '%', backgroundColor: onColor || (value < 0 ? 'var(--wb-red)' : undefined) }} /></span>
+        <span className="wb-number wb-report-value"><span>{amount}</span><small>{count} 笔</small></span>
+      </button>;
+    })}
+  </div>;
+}
+
+export function CategoryReport({ kind }) {
+  const { data, drilldown } = useWorkbench();
+  const report = data.monthly_report;
+  const [view, setView] = useState('category');
+  const expense = kind === 'expense';
+  const counts = expense ? report.by_category_counts : report.by_income_category_counts;
+  const pairs = view === 'date'
+    ? report.by_day.map(row => [row.date, row[kind], row.counts[kind]]).filter(([, , count]) => count > 0)
+    : Object.entries(expense ? report.by_category : report.by_income_category).map(([label, value]) => [label, value, counts[label]]);
+  if (view === 'category') pairs.sort((a,b) => Math.abs(b[1]) - Math.abs(a[1]));
+  return <Section title={expense ? '支出明细' : '家庭收入明细'} action={<label>统计方式<select aria-label="统计方式" className="wb-compact" value={view} onChange={e => setView(e.target.value)}>
+    <option value="category">按分类</option><option value="date">按日期</option></select></label>}>
+    <Bars rows={pairs} currency={data.currency} showIcon={view === 'category'} onColor={expense ? 'var(--wb-orange)' : undefined}
+      onSelect={label => {
+        const detail = view === 'date' ? { basis: kind, day: label }
+          : expense ? { basis: kind, category: label } : { basis: kind, income_group: label };
+        drilldown(detail, report.month);
+      }} />
+  </Section>;
+}
+
+export function TransferReport() {
+  const { data, drilldown, setTransferAccount } = useWorkbench();
+  const report = data.monthly_report;
+  const { account: selected, inflow, outflow, net, by_category: categories } = report.transfers;
+  return <Section title="转账分类" action={<label>方向参考账户<select aria-label="方向参考账户" className="wb-compact" value={selected?.id || ''} onChange={event => setTransferAccount(event.target.value)}>
+    <option value="">默认账户</option>
+    {data.options.accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
+  </select></label>}>
+    {selected && <p className="wb-note">流入 {money(inflow, data.currency)} · 流出 {money(outflow, data.currency)} · 净流入 {money(net, data.currency)}</p>}
+    <Bars rows={categories.map(r => [r.category, r.total, r.count])} currency={data.currency} showIcon
+      onSelect={category => drilldown({ basis: 'transfer', category }, report.month)} />
+  </Section>;
+}
+
+function basisText(filters, accounts) {
+  if (filters.income_group) return filters.income_group;
+  if (filters.member) return filters.member + '的家庭收入';
+  if (filters.day) return filters.day + (types[filters.basis] || '');
+  if (filters.account_scope) {
+    const name = accounts.find(account => account.id === filters.account_scope)?.name || '未指定账户';
+    if (filters.basis === 'net_expense') return name + ' · 净支出（支出减退款）';
+    return name + ' · ' + (filters.basis === 'income' ? '家庭收入' : types[filters.basis]);
+  }
+  if (filters.id) return '指定流水';
+  if (filters.basis === 'work') return '工作结算依据';
+  return filters.basis === 'income' ? '家庭收入依据' : types[filters.basis];
+}
+
+function FilterSelect({ label, name, options }) {
+  const { filters, chooseFilter } = useWorkbench();
+  return <label>{label}<select aria-label={label} value={filters[name]} onChange={e => chooseFilter(name, e.target.value)}>
+    <option value="">全部</option>{options.map(({ id, label: optionLabel }) => <option key={id} value={id}>{optionLabel}</option>)}
+  </select></label>;
+}
+const named = values => values.map(value => ({ id: value, label: value }));
+
+export function TransactionPage() {
+  const { data, loading, filters, chooseFilter, resetFilters, setPage, setEditor } = useWorkbench();
+  const { total, page, pages, rows } = data.transactions;
+  const { accounts, categories, sources, methods = fallbackMethods } = data.options;
+  const scope = basisText(filters, accounts);
+  return <div aria-busy={loading || undefined}>
+    <section className="wb-card wb-filter-card" aria-label="流水筛选">
+      <div className="wb-filters">
+        <FilterSelect label="账户" name="account" options={accounts.map(a => ({ id: a.id, label: a.name }))} />
+        <FilterSelect label="分类" name="category" options={named(categories)} />
+        <FilterSelect label="性质" name="type" options={Object.entries(types).map(([id, label]) => ({ id, label }))} />
+        <FilterSelect label="来源" name="source" options={sources} />
+        <FilterSelect label="方式" name="method" options={methods} />
+        <label className="wb-search">搜索<input type="search" placeholder="编号、商户、备注、来源" value={filters.query} onChange={e => chooseFilter('query', e.target.value)} /></label>
+      </div>
+      <div className="wb-toolbar-line">
+        <span>{total} 笔 {scope && <span className="wb-chip">{scope}</span>}</span>
+        <LinkButton onClick={resetFilters}>清除筛选</LinkButton>
+      </div>
+    </section>
+    <div className="wb-card wb-ledger-table">
+      {rows.length ? <div className="wb-table-wrap"><table aria-label="流水明细">
+        <thead><tr>
+          <th scope="col">日期 / 对方</th>
+          <th scope="col" className="wb-nature-col">性质</th>
+          <th scope="col" className="wb-category-col">分类</th>
+          <th scope="col" className="wb-desktop-only">账户</th>
+          <th scope="col" className="wb-number">金额</th>
+          <th scope="col" className="wb-desktop-only wb-action-col">操作</th>
+        </tr></thead>
+        <tbody>{rows.map(row => {
+          const kind = row.type === 'balance_adjustment' || row.category === '余额调整' ? 'balance_adjustment' : row.type;
+          const account = [row.account || '—', row.to_account].filter(Boolean).join(' → ');
+          const edit = () => setEditor({ kind: 'edit', row });
+          return <tr key={row.id}>
+            <td><strong>{row.merchant || '—'}</strong><div className="wb-subtext">{dateLabel(row.occurred_at)}</div>
+              {row.account && <div className="wb-narrow-only wb-subtext">{account}</div>}
+              <details className="wb-source-details"><summary>查看来源</summary>
+                {row.note && <p>{row.note}</p>}<p>流水编号 {row.id}</p>
+                {row.sources?.map((source, i) => <p key={source.id + i}>{source.label}{source.ref && ' · ' + source.ref}</p>)}
+              </details>
+            </td>
+            <td><span className={'wb-chip wb-chip-' + kind}>{types[kind] || kind}</span></td>
+            <td className="wb-category-col"><CategoryLabel category={row.category} />
+              {['income','work'].includes(filters.basis) && row.income_effect != null && <small className="wb-subtext">{row.income_label} {money(row.income_effect, data.currency)}</small>}
+            </td>
+            <td className="wb-desktop-only">{account}</td>
+            <td className="wb-number">
+              <strong>{money(row.amount, data.currency)}</strong>{row.excluded_from_totals && <span className="wb-subtext">排除在收支之外</span>}
+              <button type="button" className="wb-narrow-only wb-button" onClick={edit}>编辑</button>
+            </td>
+            <td className="wb-desktop-only"><button type="button" className="wb-button" onClick={edit}>编辑</button></td>
+          </tr>;
+        })}</tbody>
+      </table></div> : <Empty>当前筛选没有流水。</Empty>}
+      <div className="wb-pager">
+        <button type="button" className="wb-button" disabled={page <= 1 || loading} onClick={() => setPage(page - 1)}>上一页</button>
+        <span>第 {page} 页，共 {pages} 页</span>
+        <button type="button" className="wb-button" disabled={page >= pages || loading} onClick={() => setPage(page + 1)}>下一页</button>
+      </div>
+    </div>
+  </div>;
+}
+
+export function WorkSummary() {
+  const { data, drilldown } = useWorkbench();
+  if (!data.work) return null;
+  const { inflow, outflow, net, count } = data.work;
+  return <Section title="工作结算" className="wb-work" action={<LinkButton onClick={() => drilldown({ basis: 'work' })}>查看结算依据</LinkButton>}>
+    <ul className="wb-pairs">
+      <li><span>工作收款</span><strong>{money(inflow, data.currency)}</strong></li>
+      <li><span>净走账扣减</span><strong>{money(outflow, data.currency)}</strong></li>
+      <li><span>工作净所得 · {count} 笔依据</span><strong>{money(net, data.currency)}</strong></li>
+    </ul>
+  </Section>;
+}
+
+function BalanceEvidence({ observation, currency }) {
+  const evidence = observation.evidence || {};
+  const intervals = evidence.bank_coverage_start ? [
+    <p key="bank">银行流水 {dateLabel(evidence.bank_coverage_start)} 至 {dateLabel(evidence.bank_coverage_end)} · {evidence.matched_statement_rows} 笔已匹配</p>,
+    <p key="balance">银行期初 {money(evidence.bank_opening_balance, currency)} · 期末 {money(evidence.bank_closing_balance, currency)} · 净变动 {money(evidence.statement_net_movement, currency)}</p>,
+  ] : [];
+  if (evidence.gap_precedes_statement_period) intervals.push(<p key="gap">{evidence.previous_observed_on} 确认余额 {money(evidence.previous_observed_balance, currency)}。差额已在本期银行流水开始前出现。</p>);
+  if (evidence.statement_coverage_start) intervals.push(<p key="platform">账单 {dateLabel(evidence.statement_coverage_start)} 至 {dateLabel(evidence.statement_exported_at)} · {evidence.statement_rows} 条 · 合并现金净变动 {money(evidence.statement_combined_cash_net_movement, currency)}</p>);
+  if (evidence.yuebao_cash_repayment != null) intervals.push(<p key="repayment">历史账面口径差 {money(evidence.prior_book_minus_cash, currency)}。{evidence.repayment_date} 余额宝还款 {money(evidence.yuebao_cash_repayment, currency)}。</p>);
+  return intervals.length ? <details className="wb-source-details"><summary>核对依据</summary>{intervals}</details> : null;
+}
+
+export function Balances() {
+  const { data, drilldown } = useWorkbench();
+  const [showDetails, setShowDetails] = useState(false);
+  const accounts = new Map(data.accounts.map(account => [account.id, account]));
+  const hasCashBalance = data.accounts.some(account => account.cash_balance != null);
+  const columnCount = showDetails ? 4 : 3;
+  const confirmedAlignment = showDetails ? undefined : 'wb-number';
+  return <Section title="账户余额" action={accounts.size > 0 && <button className="wb-button" type="button"
+    aria-expanded={showDetails} aria-controls="wb-account-balances" onClick={() => setShowDetails(!showDetails)}>
+    核对详情 <span aria-hidden="true">{showDetails ? '▴' : '▾'}</span>
+  </button>}>
+    {showDetails && <p className="wb-note">差额为确认当日同口径的余额减去确认值。</p>}
+    {accounts.size ? <div id="wb-account-balances" className="wb-table-wrap"><table aria-label="账户余额">
+      <thead><tr>
+        <th scope="col">账户</th><th scope="col" className="wb-number">{hasCashBalance ? '余额' : '账面余额'}</th>
+        <th scope="col" className={confirmedAlignment}>最近确认</th>
+        {showDetails && <th scope="col" className="wb-number">差额</th>}
+      </tr></thead>
+      {data.account_balance_groups.filter(group => group.account_ids.length > 0).map(group =>
+        <tbody aria-label={group.label} key={group.id}>
+          <tr className="wb-balance-group">
+            <th scope="rowgroup" colSpan={group.book_total == null ? columnCount : 1}>{group.label}</th>
+            {group.book_total != null && <>
+              <td className="wb-number"><span className="wb-balance-total-label">合计</span><strong>{money(group.display_total ?? group.book_total, data.currency)}</strong></td>
+              <td colSpan={columnCount - 2} />
+            </>}
+          </tr>
+          {group.account_ids.map(id => {
+            const account = accounts.get(id);
+            const observed = account.observed;
+            const hasCash = account.cash_balance != null;
+            const balance = account.cash_balance ?? account.balance;
+            const hasDifferentConfirmation = observed != null && observed.amount !== balance;
+            const cashDifference = observed?.reported_minus_estimated == null ? null : 0 - observed.reported_minus_estimated;
+            return <tr key={id}>
+              <th scope="row"><LinkButton onClick={() => drilldown({ account: id }, 'all')} label={'查看' + account.name + '流水'}>{account.name}</LinkButton>
+                {account.archived && <span className="wb-subtext">已归档</span>}</th>
+              <td className="wb-number">
+                <strong>{money(balance, data.currency)}</strong>
+                {hasCash && <span className="wb-subtext">{observed.scope || '现金余额'}</span>}
+                {showDetails && <>
+                  {hasCash && <span className="wb-subtext">合并账面 {money(account.balance, data.currency)}</span>}
+                  {!hasCash && !account.opening_confirmed && <span className="wb-subtext">历史期初未确认</span>}
+                </>}
+              </td>
+              <td className={confirmedAlignment}>
+                {!observed && '—'}
+                {observed && (showDetails || hasDifferentConfirmation) && <>
+                  {(!hasCash || hasDifferentConfirmation) && <strong>{money(observed.amount, data.currency)}</strong>}
+                  {showDetails && <>
+                    <span className="wb-subtext">{observed.date}{!hasCash && ` · ${observed.scope || '账户余额'}`}</span>
+                    {!observed.scope_confirmed && <span className="wb-subtext">余额范围待核对</span>}
+                    {observed.estimated_cash != null && <span className="wb-subtext">同口径估算 {money(observed.estimated_cash, data.currency)} · 确认值减估算 {money(observed.reported_minus_estimated, data.currency)}</span>}
+                    <BalanceEvidence observation={observed} currency={data.currency} />
+                  </>}
+                </>}
+              </td>
+              {showDetails && <td className="wb-number">{money(hasCash ? cashDifference : observed?.book_difference, data.currency)}</td>}
+            </tr>;
+          })}
+        </tbody>
+      )}
+    </table></div> : <Empty>账本没有账户记录。</Empty>}
+  </Section>;
+}
+
+export function Budgets() {
+  const { data, setEditor } = useWorkbench();
+  return <Section title="预算" action={<button className="wb-button" type="button" onClick={() => setEditor({ kind: 'budget' })}>设置预算</button>}>
+    {data.month === 'all' ? <Empty>请选择月份查看该月预算。</Empty> : !data.budgets.length ? <Empty>该月尚未设置预算。</Empty> : <ul className="wb-budgets">
+      {data.budgets.map(row => <li key={row.id}>
+        <div><span>{row.category || '总支出'}<small>{row.month || '通用预算'}</small></span><span>{money(row.spent,data.currency)} / {money(row.limit,data.currency)}</span>
+          <button type="button" className="wb-button" onClick={() => setEditor({ kind: 'budget', row })} aria-label={'编辑' + (row.category || '总支出') + '预算'}>编辑</button></div>
+        {row.pct != null && <progress max="100" value={Math.min(100, Math.max(0, row.pct))} aria-label={(row.category || '总支出') + '预算使用率'} />}
+      </li>)}
+    </ul>}
+  </Section>;
+}
+
+function dateLabel(value) {
+  return value ? value.slice(0, 10) + (value.slice(11, 19) && value.slice(11, 19) !== '00:00:00' && value.slice(11, 19) !== '23:59:59' ? ' ' + value.slice(11, 19) : '') : '—';
+}
+const reconciliationLabels = { new: '新增', linked: '关联', existing: '已有', source_only: '仅留凭据', excluded: '排除', group_match: '成组核对', review: '待核对' };
+
+export function ImportCoverage() {
+  const { data, drilldown } = useWorkbench();
+  const [provider, selectProvider] = useState('');
+  const sources = data.coverage.sources;
+  const providers = [...new Map(sources.map(row => [row.provider, row.label]))];
+  const visible = provider ? sources.filter(row => row.provider === provider) : sources;
+  return <Section title="账单覆盖与关联" action={<label>账单来源<select aria-label="账单来源" className="wb-compact" value={provider} onChange={e => selectProvider(e.target.value)}>
+    <option value="">全部来源</option>{providers.map(([id,label]) => <option key={id} value={id}>{label}</option>)}
+  </select></label>}>
+    <p className="wb-note">已记录 {data.coverage.total} 笔流水，日期 {data.coverage.first || '—'} 至 {data.coverage.last || '—'}。</p>
+    {visible.length ? <div className="wb-table-wrap"><table aria-label="账单覆盖与关联">
+      <thead><tr><th>来源</th><th>覆盖日期</th><th className="wb-number">原件条数</th><th>核对情况</th></tr></thead>
+      <tbody>{visible.map(row => <tr key={row.id}>
+        <th scope="row"><LinkButton onClick={() => drilldown({ source: row.provider }, 'all')} label={'查看' + row.label + '来源流水'}>{row.label}</LinkButton></th>
+        <td>{dateLabel(row.start)} 至 {dateLabel(row.end)}</td><td className="wb-number">{row.count ?? '—'}</td>
+        <td>{Object.entries(row.reconciliation || {}).map(([state,count]) => (reconciliationLabels[state] || state) + ' ' + count).join(' · ') || '—'}</td>
+      </tr>)}</tbody>
+    </table></div> : <Empty>暂无导入账单。</Empty>}
+  </Section>;
+}
+
+const reviewLabels = { low_confidence: '分类待确认', category_type_mismatch: '分类与性质需核对', unmatched_refund: '退款待匹配', duplicate: '疑似重复' };
+export function ReviewQueue() {
+  const { data, drilldown } = useWorkbench();
+  return <Section title="待核对" action={<span className="wb-chip">{data.issues.length} 项</span>}>
+    {data.issues.length ? <ul className="wb-review">
+      {data.issues.map((item, i) => <li key={item.id || item.code + ':' + item.transaction_id + ':' + i}>
+        <div><strong>{item.merchant || reviewLabels[item.code] || '待核对事项'}</strong>
+          <span className="wb-subtext">{[dateLabel(item.occurred_at), item.amount != null ? money(item.amount, data.currency) : '', reviewLabels[item.code]].filter(Boolean).join(' · ')}</span>
+          <p>{item.detail}</p>
+        </div>
+        {item.transaction_id && <LinkButton onClick={() => drilldown({ id: item.transaction_id }, item.occurred_at?.slice(0,7) || 'all')}>查看流水 ↗</LinkButton>}
+      </li>)}
+    </ul> : <Empty>当前范围没有待核对事项。</Empty>}
+  </Section>;
+}
+
+function Modal({ title, children }) {
+  const ref = useRef(null);
+  const { setEditor } = useWorkbench();
+  useEffect(() => {
+    ref.current.showModal();
+  }, []);
+  return <dialog className="wb-dialog" ref={ref} onCancel={() => setEditor(null)}>
+    <div className="wb-section-head"><h2>{title}</h2><button className="wb-button" type="button" onClick={() => setEditor(null)} aria-label="关闭">×</button></div>
+    {children}
+  </dialog>;
+}
+
+function FormSelect({ label, value, onChange, options, blank = '请选择', required = false }) {
+  const entries = value && !options.some(item => item.id === value) ? [...options,{ id: value, label: value }] : options;
+  return <label>{label}<select aria-label={label} value={value} onChange={event => onChange(event.target.value)} required={required}>
+    <option value="">{blank}</option>
+    {entries.map(({ id, label: name }) => <option key={id} value={id}>{name}</option>)}
+  </select></label>;
+}
+
+export function TransactionEditor() {
+  const { data, edit, setEditor, submit } = useWorkbench();
+  const row = edit.row;
+  const [initial] = useState(() => ({
+    date: row?.occurred_at?.slice(0,10) || today(), type: row?.type || 'expense',
+    amount: row?.amount == null ? '' : String(row.amount),
+    account: row?.account_id || row?.account || '', to_account: row?.to_account_id || row?.to_account || '',
+    method: row?.method || '', category: row?.category || '',
+    merchant: row?.merchant || '', note: row?.note || '',
+  }));
+  const [draft, setDraft] = useState(initial);
+  const [revision] = useState(data.revision);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const operation = useRef(null);
+  const change = key => value => setDraft(current => ({
+    ...current, [key]: value, ...(key === 'type' && value !== 'transfer' ? { to_account: '' } : {}),
+  }));
+  const accountOptions = data.options.accounts.filter(a => !a.archived || a.id === initial.account || a.id === initial.to_account).map(a => ({ id: a.id, label: a.name }));
+  const additions = Object.fromEntries(Object.entries(draft).filter(([,value]) => value !== ''));
+  const differences = Object.fromEntries(Object.entries(draft).filter(([key,value]) => value !== initial[key]));
+  const valid = draft.date && positiveMoney(draft.amount) && (draft.type !== 'transfer' || (draft.account && draft.to_account && draft.account !== draft.to_account));
+  const ready = valid && !busy && revision === data.revision && (!row || Object.keys(differences).length > 0);
+  async function save(event) {
+    event.preventDefault();
+    if (!ready) return;
+    setBusy(true);
+    setError('');
+    const fields = row ? differences : additions;
+    const payload = { ...fields, expected_revision: revision };
+    if (row && payload.date && row.occurred_at?.length > 10) {
+      payload.occurred_at = payload.date + row.occurred_at.slice(10);
+      delete payload.date;
+    }
+    if (!row) {
+      const key = JSON.stringify(fields);
+      if (operation.current?.key !== key) operation.current = { key, id: crypto.randomUUID() };
+      payload.operation_id = operation.current.id;
+    }
+    try {
+      await submit(row ? '/api/workbench/transactions/' + encodeURIComponent(row.id) : '/api/workbench/transactions', row ? 'PATCH' : 'POST', payload);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const title = row ? '编辑流水' : '新增流水';
+  return <Modal title={title}>
+    <form aria-label={title} onSubmit={save}>
+      <div className="wb-form-grid">
+        <label>日期<input type="date" required value={draft.date} onChange={e => change('date')(e.target.value)} /></label>
+        <FormSelect label="性质" value={draft.type} onChange={change('type')} required options={Object.entries(types).filter(([id]) => id !== 'balance_adjustment').map(([id,label]) => ({ id, label }))} />
+        <label>金额<input type="number" min="0.01" step="0.01" inputMode="decimal" required value={draft.amount} onChange={e => change('amount')(e.target.value)} /></label>
+        <FormSelect label="账户" value={draft.account} onChange={change('account')} options={accountOptions} blank="未指定" required={draft.type === 'transfer'} />
+        {draft.type === 'transfer' && <FormSelect label="转入账户" value={draft.to_account} onChange={change('to_account')} required options={accountOptions.filter(a => a.id !== draft.account)} />}
+        <FormSelect label="方式" value={draft.method} onChange={change('method')} options={fallbackMethods} blank="未指定" />
+        <FormSelect label="分类" value={draft.category} onChange={change('category')} options={named(data.options.entry_categories || data.options.categories)} blank="未指定" />
+        <label>对方<input value={draft.merchant} onChange={e => change('merchant')(e.target.value)} /></label>
+        <label className="wb-form-wide">备注<textarea rows={3} value={draft.note} onChange={e => change('note')(e.target.value)} /></label>
+      </div>
+      {(error || revision !== data.revision) && <p role="alert" className="wb-status wb-error">{error || '账本已更新。请重新打开记录后再保存。'}</p>}
+      <div className="wb-dialog-actions"><button type="button" className="wb-button" onClick={() => setEditor(null)}>取消</button>
+        <button type="submit" className="wb-primary" disabled={!ready}>{busy ? '保存中…' : '保存流水'}</button></div>
+    </form>
+  </Modal>;
+}
+
+export function BudgetEditor() {
+  const { data, edit, submit, setEditor } = useWorkbench();
+  const [month, setMonth] = useState(edit.row ? edit.row.month || '' : data.month === 'all' ? data.months[0] || today().slice(0,7) : data.month);
+  const [category, setCategory] = useState(edit.row?.category || '');
+  const [amount, setAmount] = useState(edit.row ? String(edit.row.limit) : '');
+  const [revision] = useState(data.revision);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function save(event) {
+    event.preventDefault();
+    if (!positiveMoney(amount) || busy || revision !== data.revision) return;
+    setBusy(true);
+    setError('');
+    try {
+      await submit('/api/workbench/budgets', 'POST', { amount, month: month || null, category: category || null, expected_revision: revision });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Modal title="设置预算">
+    <form aria-label="设置预算" onSubmit={save}>
+      <div className="wb-form-grid">
+        <FormSelect label="预算月份" value={month} onChange={setMonth} options={named([...new Set([today().slice(0,7), ...data.months])])} blank="通用预算" />
+        <FormSelect label="预算分类" value={category} onChange={setCategory} options={named(data.options.entry_categories || data.options.categories)} blank="总支出" />
+        <label>预算金额<input type="number" min="0.01" step="0.01" inputMode="decimal" required value={amount} onChange={e => setAmount(e.target.value)} /></label>
+      </div>
+      {(error || revision !== data.revision) && <p role="alert" className="wb-status wb-error">{error || '账本已更新。请重新打开记录后再保存。'}</p>}
+      <div className="wb-dialog-actions"><button type="button" className="wb-button" onClick={() => setEditor(null)}>取消</button>
+        <button type="submit" className="wb-primary" disabled={!positiveMoney(amount) || busy || revision !== data.revision}>{busy ? '保存中…' : '保存预算'}</button></div>
+    </form>
+  </Modal>;
+}

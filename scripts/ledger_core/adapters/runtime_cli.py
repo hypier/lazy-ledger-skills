@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 from ..services import profile, runtime, history
-from ..storage import repository
+from ..storage import change_history, repository, transaction
 from ..storage.documents import ledger_lock
 
 
@@ -93,6 +93,9 @@ def dispatch(args):
                     result["history"] = getattr(ledger, "history_status", None)
                 elif action == "list":
                     result = history.list_history(args.ledger)
+                elif action == "split-local":
+                    transaction.recover(args.ledger)
+                    result = change_history.split(args.ledger)
                 elif action == "save":
                     result = history.record(args.ledger)
                 elif action in {"restore", "diff"}:
@@ -144,6 +147,7 @@ def add_commands(sub):
     p.add_argument("--sync-mode", choices=["manual", "after-write"], default="manual")
     p.add_argument("--private-remote-confirmed", action="store_true")
     leaf(group, "list", "List recent snapshots")
+    leaf(group, "split-local", "Store local operation history in separate JSON files")
     leaf(group, "save", "Retry recording the current saved state")
     p = leaf(group, "sync", "Merge independent records; stop on conflicting edits")
     p.add_argument("--resolution", help="Conflict plan with explicit local/remote choices")

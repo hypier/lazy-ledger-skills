@@ -7,7 +7,7 @@ from pathlib import Path
 from ..domain.model import SCHEMA_VERSION
 from ..domain.metrics import summarize, account_balances
 from ..domain.validation import validate
-from ..storage import repository
+from ..storage import change_history, repository
 from ..storage.documents import ledger_lock, atomic_write_json, write_text_secure
 from . import profile, runtime, proposals
 
@@ -99,7 +99,9 @@ def apply(path, plan):
         if financial_snapshot(after) != plan['before']: raise ValueError('Financial validation differs from preview')
         backup=profile.runtime_dir(path)/'backups'/plan['id']
         for name,source in {'ledger.json':Path(path),'user-profile.md':profile.profile_path(path),'runtime.json':profile.runtime_dir(path)/'runtime.json'}.items():
-            if source.exists(): write_text_secure(backup/name,source.read_text())
+            if source.exists():
+                text = change_history.portable_text(source) if name == "ledger.json" else source.read_text()
+                write_text_secure(backup/name, text)
         receipt={'applied':True,'operation_id':plan['id'],'revision':ledger['revision']+1,'backup':str(backup)}
         after.setdefault('operations',{})[plan['id']]={'request_hash':plan['digest'],'result':receipt}
         after.operation={'id':plan['id'],'reason':plan['request']['reason'],'kind':'metadata_migration'}
@@ -129,7 +131,8 @@ def migrate_core(path, apply=False):
         for name, source in {"ledger.json": Path(path), "user-profile.md": profile.profile_path(path),
                              "runtime.json": profile.runtime_dir(path) / "runtime.json"}.items():
             if source.exists():
-                write_text_secure(backup / name, source.read_text(encoding="utf-8"))
+                text = change_history.portable_text(source) if name == "ledger.json" else source.read_text(encoding="utf-8")
+                write_text_secure(backup / name, text)
         if ledger.profile_token is None:
             rules = profile.empty_profile()
             fields = profile.confirmed_fields(ledger)

@@ -33,6 +33,12 @@ State this recovery scope to the user; excluded artifacts need separate backup.
 
 ## Saving and sync
 
+A ledger with a large local change log can use `ledger history split-local`.
+The working ledger references one JSON file per operation under
+`<stem>-runtime/change-history/`. Keep that directory with the working file.
+`ledger backup` and Git snapshots include the complete change log in the portable
+ledger JSON. Keep the profile and runtime manifest for full restoration.
+
 A successful core write attempts a local snapshot. Git failure leaves the
 financial write saved and reports pending; retry `history save`, not the original
 transaction. `history list` lists snapshots. The core operation log retains row

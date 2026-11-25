@@ -1,10 +1,9 @@
 """Additional ledger workflows; outputs are returned to adapters."""
-import os
-import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
-from ledger_core.storage.documents import write_text_secure
+from ledger_core.storage import change_history, transaction
+from ledger_core.storage.documents import ledger_lock, write_text_secure
 from ledger_core.domain.model import now_iso, empty_ledger, ledger_preferences
 from ledger_core.domain.metrics import compact_candidate
 from ledger_core.domain.semantics import remaining_amount
@@ -169,7 +168,9 @@ def backup_command(args):
     if not src.is_file():
         raise SystemExit(f"Ledger not found: {src}")
     try:
-        text = src.read_text(encoding="utf-8")
+        with ledger_lock(src):
+            transaction.recover(src)
+            text = change_history.portable_text(src)
     except OSError as exc:
         raise SystemExit(f"Could not read ledger {src}: {exc}") from exc
     if args.output:
@@ -199,8 +200,8 @@ def init_command(args):
         while backup.exists():
             backup = backup.with_name(f"{path.stem}-preinit-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{counter}{path.suffix or '.json'}")
             counter += 1
-        shutil.copy2(path, backup)
-        os.chmod(backup, 0o600)
+        transaction.recover(path)
+        write_text_secure(backup, change_history.portable_text(path))
     from ledger_core.services import profile, runtime, history
     if path.exists():
         fresh = load_ledger(path)

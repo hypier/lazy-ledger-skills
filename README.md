@@ -13,7 +13,8 @@
 - 导入对账：微信/支付宝 CSV、已声明布局的银行和信用卡 CSV、规范化 CSV/TSV、macOS 截图 OCR。来源去重、跨来源关联、总额核验；截图确认前不入账，退款不反推原支出。
 - 可选 Git：建账时询问，不启用/仅本地/私有远程三种模式；私有 GitHub 建仓与核验、手动或已授权的写后同步、离线重试、三方合并、同来源身份统一、冲突计划、历史差异与新设备恢复。
 - 主动复核：写后维护发现事项，支持待补充、忽略、暂缓、解决和按新证据重开；通知回执去重。
-- 按需展示：三个固定 HTML 模板已移除。对话优先；Markdown、JSON、可选只读 HTML 共用报告数据，归档保存不可变快照。旧展示入口已转向新报告服务。
+- 本地账本：`scripts/ledger open` 打开固定 OpenUI 界面，提供总览、流水、月度报表、账户和对账。月度报表支持按日期、收支类型、分类和账户查看图表及对应流水。
+- 按需展示：Markdown、JSON 和只读 HTML 共用报告数据，归档保存不可变快照。
 - AI 自主展示：由 IDE 中的 AI 按问题直接生成 OpenUI Lang，支持嵌套布局、说明、分栏、标签页和折叠依据；也可生成独立 HTML/CSS/JS/SVG。组件能力与提示词从实际代码导出，脚本负责数据投影、校验、预览和归档，无需额外模型 API 或 MCP。
 - 收支展示：收入来源、每日收入与支出趋势、独立收入/支出明细均可按需组合；全部交易支持类型筛选。收入指标、图表和独立明细使用同一账务口径，排除还款、垫付回收及不计入总额的记录。
 
@@ -24,6 +25,7 @@ export LAZY_LEDGER_FILE=/path/to/personal/ledger.json
 scripts/ledger init --git-mode undecided
 scripts/ledger context --task record
 scripts/ledger record --text "午饭28" --operation-id unique-request-id
+scripts/ledger open
 scripts/ledger show --range this-month
 scripts/ledger report build --start 2026-10-01 --end 2026-10-31 --archive
 scripts/ledger report build --start 2026-10-01 --end 2026-10-31 --format openui --archive

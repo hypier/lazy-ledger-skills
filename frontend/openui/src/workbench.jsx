@@ -1,0 +1,223 @@
+import React, { useContext, useEffect, useMemo, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { createLibrary, defineComponent, Renderer } from '@openuidev/react-lang';
+import { z } from 'zod/v4';
+import layout from './workbench.openui';
+import { MonthlyDashboard } from './workbench-monthly.jsx';
+import {
+  WorkbenchContext, AccountPage, Balances, Budgets, CategoryReport, ImportCoverage,
+  MemberIncome, MonthlyReport, MonthlyBill, Overview, ReconcilePage, Reports, ReviewQueue, Summary,
+  TransactionPage, TransferReport, TransferSummary, TransactionEditor, BudgetEditor, WorkSummary,
+} from './workbench-panels.jsx';
+
+const tabs = [
+  ['overview', '总览', '总览'],
+  ['transactions', '流水', '流水明细'],
+  ['reports', '月度报表', '月度报表'],
+  ['accounts', '账户', '资金账户'],
+  ['reconcile', '对账', '账单与核对'],
+];
+const legacyTabs = { ledger: 'transactions', charts: 'reports', bill: 'reports', book: 'accounts' };
+const listFilters = { id: '', account: '', account_scope: '', category: '', type: '', source: '', method: '', query: '', basis: '', income_group: '', member: '', day: '' };
+
+function currentTab() {
+  const hash = window.location.hash.slice(1);
+  return legacyTabs[hash] || tabs.find(([key]) => key === hash)?.[0] || 'overview';
+}
+
+function Workbench({ pages, renderNode }) {
+  const { data, loading, error, month, chooseMonth, tab, navigate, edit, setEditor, refresh, status } = useContext(WorkbenchContext);
+  const active = tabs.findIndex(([key]) => key === tab);
+  const reportPage = tab === 'reports';
+  const currentMonth = month || data?.month || 'all';
+  const selectedMonth = reportPage && currentMonth === 'all' ? data?.monthly_report?.month || 'all' : currentMonth;
+  const reportMatches = !reportPage || data?.monthly_report?.month === selectedMonth;
+  const monthOptions = [...new Set([...(data?.months || []), selectedMonth])].filter(value => value !== 'all');
+  return <div className="wb-shell">
+    <header className="wb-header">
+      <div className="wb-toolbar">
+        <a className="wb-brand" href="#overview" onClick={event => { event.preventDefault(); navigate('overview'); }}>
+          <span className="wb-brand-mark" aria-hidden="true">¥</span><span>懒人记账</span>
+        </a>
+        <label className="wb-month">月份<select aria-label="月份" value={selectedMonth} onChange={e => chooseMonth(e.target.value)} disabled={!data}>
+          {(!reportPage || !data) && <option value="all">全部月份</option>}
+          {monthOptions.map(value => <option key={value} value={value}>{value}</option>)}
+        </select></label>
+        <button className="wb-primary" type="button" onClick={() => setEditor({ kind: 'new' })} disabled={!data || loading}><span aria-hidden="true">＋ </span><span>记一笔</span></button>
+      </div>
+      <nav className="wb-nav" aria-label="账本导航">
+        {tabs.map(([key, label]) => <button key={key} type="button" aria-current={tab === key ? 'page' : undefined} onClick={() => navigate(key)}>{label}</button>)}
+      </nav>
+    </header>
+    <main className="wb-main">
+      <div className="wb-page-title"><h1>{tabs[active][2]}</h1>{data?.coverage.last && <span>流水截至 {data.coverage.last} <button type="button" aria-label="刷新账本" className="wb-refresh" onClick={refresh} disabled={loading}>↻</button></span>}</div>
+      {loading && <p className="wb-status" role="status">正在载入账本…</p>}
+      {status && <p className="wb-status wb-success" role="status">{status}</p>}
+      {error && <p className="wb-status wb-error" role="alert">{error} <button type="button" className="wb-link" onClick={refresh}>重新载入</button></p>}
+      {data && reportMatches && renderNode(pages[active])}
+    </main>
+    {edit?.kind === 'budget' ? <BudgetEditor key={edit.row?.id || 'budget'} />
+      : edit && <TransactionEditor key={edit.row?.id || 'new'} />}
+  </div>;
+}
+
+let components;
+const child = z.lazy(() => z.union(components.slice(1).map(component => component.ref)));
+
+function page(name, Component) {
+  return defineComponent({
+    name, description: name, props: z.object({ children: z.array(child) }),
+    component: ({ props, renderNode }) => <Component>{renderNode(props.children)}</Component>,
+  });
+}
+
+function section(name, Component) {
+  return defineComponent({ name, description: name, props: z.object({}), component: Component });
+}
+
+components = [
+    defineComponent({ name: 'Workbench', description: 'Fixed ledger navigation', props: z.object({ pages: z.array(child).length(5) }), component: ({ props, renderNode }) => <Workbench pages={props.pages} renderNode={renderNode} /> }),
+    page('Overview', Overview), section('TransactionPage', TransactionPage), page('Reports', Reports),
+    page('AccountPage', AccountPage), page('ReconcilePage', ReconcilePage),
+    section('Summary', Summary), section('MemberIncome', MemberIncome), section('TransferSummary', TransferSummary),
+    defineComponent({
+      name: 'MonthlyDashboard', description: 'Monthly report dimensions',
+      props: z.object({ categoryDetails: z.array(child), typeDetails: z.array(child), periodDetails: z.array(child) }),
+      component: ({ props, renderNode }) => <MonthlyDashboard categoryDetails={renderNode(props.categoryDetails)}
+        typeDetails={renderNode(props.typeDetails)} periodDetails={renderNode(props.periodDetails)} />,
+    }),
+    section('MonthlyReport', MonthlyReport), section('MonthlyBill', MonthlyBill), defineComponent({ name: 'CategoryReport', description: 'Income or expense categories', props: z.object({ kind: z.enum(['income', 'expense']) }), component: ({ props }) => <CategoryReport kind={props.kind} /> }),
+    section('TransferReport', TransferReport), section('Balances', Balances), section('Budgets', Budgets),
+    section('ImportCoverage', ImportCoverage), section('ReviewQueue', ReviewQueue), section('WorkSummary', WorkSummary),
+];
+const library = createLibrary({ root: 'Workbench', components });
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const payload = await response.json();
+  if (response.ok) return payload;
+  const message = response.status === 409 ? '账本已更新。请重新打开记录后再保存。' : payload.error || '操作失败，请重试。';
+  throw Object.assign(new Error(message), { status: response.status });
+}
+
+function App() {
+  const [tab, setTab] = useState(currentTab);
+  const [month, setMonth] = useState('');
+  const [reportDimension, setReportDimension] = useState('date');
+  const [filters, setFilters] = useState(listFilters);
+  const [keywordDraft, setKeywordDraft] = useState('');
+  const [transferAccount, setTransferAccount] = useState('');
+  const [pageNumber, setPage] = useState(1);
+  const [version, setVersion] = useState(0);
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [edit, setEditor] = useState(null);
+  const [status, setStatus] = useState('');
+
+  const search = useMemo(() => {
+    const params = new URLSearchParams({ page: String(pageNumber) });
+    if (month) params.set('month', month);
+    if (transferAccount) params.set('transfer_account', transferAccount);
+    for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value);
+    return params.toString();
+  }, [filters, month, pageNumber, transferAccount]);
+
+  useEffect(() => {
+    const listener = () => setTab(currentTab());
+    window.addEventListener('hashchange', listener);
+    return () => window.removeEventListener('hashchange', listener);
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError('');
+    api('/api/workbench?' + search, { signal: controller.signal })
+      .then(result => {
+        if (!controller.signal.aborted) {
+          setData(result);
+          setLoading(false);
+        }
+      })
+      .catch(err => {
+        if (!controller.signal.aborted) {
+          setError(err.message);
+          setLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [search, version]);
+
+  useEffect(() => {
+    if (keywordDraft === filters.query) return;
+    const delay = setTimeout(() => {
+      setFilters(previous => ({ ...previous, query: keywordDraft }));
+      setPage(1);
+    }, 275);
+    return () => clearTimeout(delay);
+  }, [keywordDraft, filters.query]);
+
+  function refresh() {
+    setVersion(v => v + 1);
+  }
+
+  function navigate(destination) {
+    setTab(destination);
+    if (window.location.hash !== '#' + destination) window.location.hash = destination;
+    window.scrollTo(0, 0);
+  }
+
+  function chooseMonth(value) {
+    setMonth(value);
+    setPage(1);
+    setFilters(previous => ({ ...previous, day: '' }));
+  }
+
+  function chooseFilter(key, value) {
+    if (key === 'query') { setKeywordDraft(value); return; }
+    setFilters(previous => ({ ...previous, ...(key === 'account' ? { account_scope: '' } : {}), [key]: value }));
+    setPage(1);
+  }
+
+  function drilldown(detail = {}, nextMonth = '') {
+    if (nextMonth) setMonth(nextMonth);
+    setFilters({ ...listFilters, ...detail });
+    setKeywordDraft(detail.query || '');
+    setPage(1);
+    navigate('transactions');
+  }
+
+  function resetFilters() {
+    setFilters(listFilters);
+    setKeywordDraft('');
+    setPage(1);
+  }
+
+  async function submit(path, method, payload) {
+    try {
+      await api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      setEditor(null);
+      setStatus(method === 'PATCH' ? '流水已更新。' : edit.kind === 'budget' ? '预算已保存。' : '流水已保存。');
+      if (edit.kind === 'new') {
+        resetFilters();
+        chooseMonth(payload.date.slice(0, 7));
+        navigate('transactions');
+      }
+      refresh();
+    } catch (err) {
+      if (err.status === 409) refresh();
+      throw err;
+    }
+  }
+
+  const context = { data, loading, error, tab, month, navigate, chooseMonth, filters: { ...filters, query: keywordDraft }, chooseFilter, drilldown, resetFilters, setPage, setTransferAccount, reportDimension, setReportDimension,
+    edit, setEditor, status, refresh, submit };
+  return <WorkbenchContext.Provider value={context}>
+    <Renderer library={library} response={layout} isStreaming={false} publishObservability={false}
+      onError={errors => { if (errors.length) setError('界面载入失败，请重新打开账本。'); }} />
+  </WorkbenchContext.Provider>;
+}
+
+const root = document.getElementById('ledger-workbench');
+if (root) createRoot(root).render(<App />);

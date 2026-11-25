@@ -6,10 +6,10 @@ import copy
 import subprocess
 from pathlib import Path
 
-from .documents import ledger_lock, read_json
+from .documents import ledger_lock
 from ..domain.model import empty_ledger, normalize_ledger, now_iso
 from ..services import profile, runtime
-from . import transaction
+from . import change_history, transaction
 
 
 class ConflictError(ValueError):
@@ -29,7 +29,7 @@ def load(path, currency="CNY", create=True):
     if not path.exists() and not create and not (profile.runtime_dir(path) / "pending.json").exists():
         raise FileNotFoundError(path)
     def read():
-        raw = read_json(path) if path.exists() else None
+        raw = change_history.read(path) if path.exists() else None
         ledger = Ledger(normalize_ledger(copy.deepcopy(raw), currency) if raw is not None else empty_ledger(currency))
         ledger.read_token = fingerprint(raw) if raw is not None else None
         profile.attach(ledger, path)
@@ -47,7 +47,7 @@ def save(path, ledger):
     path = Path(path)
     with ledger_lock(path):
         transaction.recover(path)
-        current = read_json(path) if path.exists() else None
+        current = change_history.read(path) if path.exists() else None
         if hasattr(ledger, "read_token"):
             actual = fingerprint(current) if current is not None else None
             if actual != ledger.read_token:

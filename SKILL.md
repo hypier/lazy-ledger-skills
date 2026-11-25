@@ -22,6 +22,7 @@ The host chooses this skill; you choose its procedures and script commands.
 | Import a statement or reconcile multiple sources | `import`; [reconcile-imports.md](references/reconcile-imports.md) | Extract, deduplicate and reconcile before applying |
 | Set or change a budget | `budget`; [budget.md](references/budget.md) | Apply the specified amount and period |
 | Explain spending, income, balances or how an event should be booked | `analyze`; [analysis.md](references/analysis.md), [bookkeeping-rules.md](references/bookkeeping-rules.md) | Explain with evidence; a question alone does not authorize editing rows |
+| Open the ledger for day-to-day use | `report`; `ledger open`; [html-report.md](references/html-report.md) | Open the live OpenUI ledger with Overview, Transactions, Reports, Accounts, and Reconciliation |
 | Produce a report, chart or interactive view | `report`; [present.md](references/present.md) | Use consistent report data; generate a view only when useful |
 | Resolve pending items or inspect data quality | `audit`; [proactive-review.md](references/proactive-review.md) | Inspect first; apply only supported, authorized repairs |
 | Discuss a recurring practice, remember a preference or revoke a rule | Current task, or `record` for a standalone rule request; [habits.md](references/habits.md) | Separate one-time facts, candidate habits and confirmed rules |
@@ -129,11 +130,12 @@ Conversation is the default output. Use the same core metrics for a brief,
 CSV, chart, or report. `report build --start ... --end ...` returns a traceable
 Markdown report; `--format json` exposes the same data and `--archive` saves its
 immutable snapshot. `bill save` retains the legacy narrative-only workflow.
-`render` and `bill render` now use this report service; optional `serve` exposes
-read-only reports and a compatibility API. The three fixed HTML assets are removed. See [present.md](references/present.md).
+`ledger open` opens the local OpenUI ledger. The five main tabs use a versioned
+layout and load the current data from the accounting core. `render` and
+`bill render` use the snapshot report service. See [html-report.md](references/html-report.md).
 
-For interactive views, the host agent authors OpenUI Lang or self-contained HTML
-for the current question; do not follow fixed page templates. Freeze a report,
+For one-off interactive reports, the host agent authors OpenUI Lang or self-contained HTML
+for the current question. Freeze a report,
 read `report ui-spec` and the selected `report data`, then validate and compose the
 authored source. For iterative design, `report watch` publishes validated changes
 to a local preview; read its status file after edits and stop it when finished.

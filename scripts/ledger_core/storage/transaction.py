@@ -3,7 +3,9 @@
 The fixed target allowlist prevents a tampered journal from choosing write paths.
 All callers hold the ledger lock. Incomplete commits finish before the next read.
 """
+import json
 from pathlib import Path
+from . import change_history
 from .documents import read_json, atomic_write_json, write_text_secure
 from ..services.profile import runtime_dir, profile_path
 
@@ -24,8 +26,9 @@ def recover(path):
         if not isinstance(value, str):
             raise ValueError("Invalid pending transaction payload")
         if key != "profile":
-            import json
-            json.loads(value)
+            document = json.loads(value)
+            if key == "ledger":
+                change_history.hydrate(path, document)
     for key, value in bundle.items():
         write_text_secure(allowed[key], value)
     journal.unlink()
@@ -37,5 +40,7 @@ def commit(path, bundle):
     journal = runtime_dir(path) / "pending.json"
     if journal.exists():
         raise ValueError("Recover the previous transaction before committing")
+    if "ledger" in bundle and change_history.is_split(path):
+        bundle = {**bundle, "ledger": change_history.pack(path, json.loads(bundle["ledger"]))}
     atomic_write_json(journal, bundle)
     recover(path)

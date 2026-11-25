@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import profile, runtime
+from ..storage import change_history
 from ..storage.documents import atomic_write_json, write_text_secure, ledger_lock
 from ..domain.model import normalize_ledger
 from ..domain.metrics import check_currencies
@@ -90,21 +91,25 @@ def record(path):
         raise ValueError("Configured history repository is missing; reconfigure explicitly")
     if Path(git(path, "rev-parse", "--show-toplevel").stdout.strip()).resolve() != root.resolve():
         raise ValueError("History must have its own repository")
+    if not Path(path).is_file():
+        raise ValueError("Snapshot incomplete: ledger.json")
+    ledger_text = change_history.portable_text(path)
+    ledger = json.loads(ledger_text)
     prior = git(path, "show", "HEAD:ledger.json", check=False)
-    if prior.returncode == 0 and json.loads(prior.stdout).get("ledger_id") != json.loads(Path(path).read_text()).get("ledger_id"):
+    if prior.returncode == 0 and json.loads(prior.stdout).get("ledger_id") != ledger.get("ledger_id"):
         raise ValueError("History repository belongs to another ledger")
     targets = {"ledger.json": Path(path), "user-profile.md": profile.profile_path(path),
                "runtime.json": profile.runtime_dir(path) / "runtime.json"}
     for name, source in targets.items():
         if not source.is_file():
             raise ValueError("Snapshot incomplete: " + name)
-        write_text_secure(root / name, source.read_text(encoding="utf-8"))
+        text = ledger_text if name == "ledger.json" else source.read_text(encoding="utf-8")
+        write_text_secure(root / name, text)
     tracked = set(git(path, "ls-files").stdout.splitlines())
     if tracked - set(FILES):
         raise ValueError("Unrelated files in history; refusing commit")
     git(path, "add", "--", *FILES)
     if git(path, "diff", "--cached", "--quiet", check=False).returncode:
-        ledger = json.loads(Path(path).read_text())
         git(path, "commit", "-m", "Ledger revision " + str(ledger["revision"]))
     return {"state": "recorded", "commit": git(path, "rev-parse", "HEAD").stdout.strip(), "remote_synced": False}
 

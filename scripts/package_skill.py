@@ -135,7 +135,9 @@ def validate(skill_dir: Path) -> tuple[str, list[str]]:
                 "scripts/ledger_core/adapters/commands.py", "scripts/ledger_core/storage/documents.py", "scripts/ledger_core/services/generative_ui.py",
                 "assets/openui/catalog.json", "assets/openui/renderer.js", "assets/openui/renderer.css",
                 "assets/openui/build.json", "assets/openui/THIRD_PARTY_LICENSES.txt",
-                "assets/openui/validate.cjs", "assets/openui/generation.json", "scripts/ledger_core/services/ui_generation.py", "scripts/ledger_core/services/preview.py"}
+                "assets/openui/validate.cjs", "assets/openui/generation.json", "scripts/ledger_core/services/ui_generation.py",
+                "scripts/ledger_core/services/preview.py", "scripts/ledger_core/services/workbench.py",
+                "assets/openui/workbench.js", "assets/openui/workbench.css"}
     missing_packaged = sorted(required - set(included))
     if missing_packaged:
         raise ValidationError("Required runtime files filtered from package: " + ", ".join(missing_packaged))
@@ -148,7 +150,8 @@ def validate(skill_dir: Path) -> tuple[str, list[str]]:
         catalog = json.loads((asset_root / "catalog.json").read_text())
         if manifest["renderer"] != catalog["renderer"]:
             raise ValueError("renderer versions differ")
-        for filename in ("renderer.js", "renderer.css", "catalog.json", "validate.cjs", "generation.json"):
+        for filename in ("renderer.js", "renderer.css", "catalog.json", "validate.cjs", "generation.json",
+                         "workbench.js", "workbench.css"):
             if hashlib.sha256((asset_root / filename).read_bytes()).hexdigest() != manifest["sha256"][filename]:
                 raise ValueError("stale " + filename)
     except (OSError, ValueError, KeyError) as exc:

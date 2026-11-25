@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import sys
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,7 @@ from ledger_core.services import common
 from ledger_core.services import habits
 from ledger_core.services import interpretation
 from ledger_core.services import presentation
+from ledger_core.storage.documents import ledger_lock
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -24,6 +26,21 @@ SKILL_DIR = SCRIPT_DIR.parent
 
 
 MAX_BODY_BYTES = 5_000_000
+WORKBENCH_ASSETS = {
+    "/app/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
+    "/app/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
+}
+WORKBENCH_HTML = """<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>懒人记账</title><link rel="stylesheet" href="/app/workbench.css">
+<script defer src="/app/workbench.js"></script></head>
+<body><div id="ledger-workbench"><p>正在打开账本…</p></div>
+<noscript>请启用 JavaScript 以使用交互账本。</noscript></body></html>"""
+WORKBENCH_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                    "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
+                    "form-action 'none'; frame-ancestors 'none'")
+TRANSACTION_EDITS = {"amount", "type", "category", "merchant", "note", "date", "occurred_at",
+                     "method", "account", "to_account", "excluded_from_totals"}
 
 
 def _read_json(handler):
@@ -47,7 +64,7 @@ def _read_json(handler):
         raise ValueError("invalid_json") from exc
 
 
-def _send(handler, status, payload=None, body=None, content_type="application/json; charset=utf-8"):
+def _send(handler, status, payload=None, body=None, content_type="application/json; charset=utf-8", csp=None):
     if body is None:
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     handler.send_response(status)
@@ -55,14 +72,23 @@ def _send(handler, status, payload=None, body=None, content_type="application/js
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Referrer-Policy", "no-referrer")
+    if csp:
+        handler.send_header("Content-Security-Policy", csp)
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
 
 
-def _invoke(func, args):
+def _invoke(func, args, *, revision=None):
     try:
-        result = func.result(args)
+        if revision is None:
+            result = func.result(args)
+        else:
+            with ledger_lock(args.ledger):
+                ledger = common.load_ledger(args.ledger, create=True)
+                if revision != ledger["revision"]:
+                    return 409, {"error": "stale_revision", "revision": ledger["revision"]}
+                result = func.result(args)
         from ledger_core.services.history import flush_auto_sync
         flush_auto_sync(args.ledger)
         return 200, result if result is not None else {"ok": True}
@@ -133,6 +159,11 @@ def _update_args(ledger_path, tx_id, body):
     )
 
 
+def _valid_transaction_fields(body, fields):
+    field_types = {"amount": (str, int, float), "excluded_from_totals": (bool,)}
+    return all(type(body[key]) in field_types.get(key, (str,)) for key in fields)
+
+
 def make_handler(ledger_path):
     ledger_path = Path(ledger_path)
 
@@ -153,10 +184,51 @@ def make_handler(ledger_path):
                 return False
             return True
 
+        def _workbench_origin(self):
+            host = self.headers.get("Host")
+            port = self.server.server_port
+            if host not in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}:
+                return False
+            origin = self.headers.get("Origin")
+            return (not origin or origin == f"http://{host}") and self.headers.get("Sec-Fetch-Site") != "cross-site"
+
+        def _workbench_revision(self, body):
+            revision = body.get("expected_revision")
+            if type(revision) is not int or revision < 0:
+                _send(self, 400, {"error": "expected_revision_required"})
+                return None
+            return revision
+
+        def _workbench_read(self, path, query):
+            if not self._workbench_origin():
+                return _send(self, 403, {"error": "forbidden_origin"})
+            if path == "/app":
+                if not all((SKILL_DIR / "assets" / "openui" / asset).is_file() for asset, _ in WORKBENCH_ASSETS.values()):
+                    return _send(self, 503, {"error": "workbench_assets_missing"})
+                return _send(self, 200, body=WORKBENCH_HTML.encode(), content_type="text/html; charset=utf-8",
+                             csp=WORKBENCH_POLICY)
+            if path in WORKBENCH_ASSETS:
+                asset, content_type = WORKBENCH_ASSETS[path]
+                try:
+                    content = (SKILL_DIR / "assets" / "openui" / asset).read_bytes()
+                except FileNotFoundError:
+                    return _send(self, 404, {"error": "workbench_asset_missing"})
+                return _send(self, 200, body=content, content_type=content_type)
+            from ledger_core.services import workbench
+
+            ledger = common.load_ledger(ledger_path, create=True)
+            try:
+                payload = workbench.payload(ledger, query)
+            except (ValueError, SystemExit) as exc:
+                return _send(self, 400, {"error": str(exc)})
+            return _send(self, 200, payload)
+
         def do_GET(self):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
+            if path == "/app" or path in WORKBENCH_ASSETS or path == "/api/workbench":
+                return self._workbench_read(path, query)
             if path in {"/", "/settings"}:
                 from ledger_core.services import reports
                 from datetime import date
@@ -238,6 +310,34 @@ def make_handler(ledger_path):
                 payload = proposals[0] if len(proposals) == 1 else {"count": len(proposals), "proposals": proposals}
                 _send(self, 200, payload)
                 return
+            if path in {"/api/workbench/transactions", "/api/workbench/budgets"}:
+                if not self._workbench_origin():
+                    return _send(self, 403, {"error": "forbidden_origin"})
+                if not isinstance(body, dict):
+                    return _send(self, 400, {"error": "invalid_json"})
+                revision = self._workbench_revision(body)
+                if revision is None:
+                    return
+                if path.endswith("/transactions"):
+                    operation_id = body.get("operation_id")
+                    if not isinstance(operation_id, str) or not operation_id or len(operation_id) > 100:
+                        return _send(self, 400, {"error": "operation_id_required"})
+                    fields = set(body) - {"expected_revision", "operation_id"}
+                    if fields - (TRANSACTION_EDITS | {"text"}) or not _valid_transaction_fields(body, fields):
+                        return _send(self, 400, {"error": "unsupported_transaction_fields"})
+                    status, payload = _invoke(commands.add_transaction, _add_args(ledger_path, body))
+                    if status == 400 and payload.get("error") == "Stale proposal revision; reload context":
+                        status, payload = 409, {"error": "stale_revision"}
+                else:
+                    if (set(body) - {"expected_revision", "amount", "month", "category"}
+                            or type(body.get("amount")) not in (str, int, float)
+                            or any(body.get(key) is not None and not isinstance(body[key], str)
+                                   for key in ("month", "category"))):
+                        return _send(self, 400, {"error": "invalid_budget_fields"})
+                    args = SimpleNamespace(ledger=str(ledger_path), amount=body.get("amount"),
+                                           month=body.get("month"), category=body.get("category"))
+                    status, payload = _invoke(commands.budget_set_command, args, revision=revision)
+                return _send(self, status, payload)
             if path == "/api/transactions":
                 status, payload = _invoke(commands.add_transaction, _add_args(ledger_path, body))
                 _send(self, status, payload)
@@ -316,6 +416,20 @@ def make_handler(ledger_path):
             except (json.JSONDecodeError, ValueError):
                 _send(self, 400, {"error": "invalid_json"})
                 return
+            if len(parts) == 4 and parts[:3] == ["api", "workbench", "transactions"]:
+                if not self._workbench_origin():
+                    return _send(self, 403, {"error": "forbidden_origin"})
+                if not isinstance(body, dict):
+                    return _send(self, 400, {"error": "invalid_json"})
+                revision = self._workbench_revision(body)
+                if revision is None:
+                    return
+                fields = set(body) - {"expected_revision"}
+                if not fields or fields - TRANSACTION_EDITS or not _valid_transaction_fields(body, fields):
+                    return _send(self, 400, {"error": "unsupported_transaction_fields"})
+                args = _update_args(ledger_path, unquote(parts[3]), body)
+                status, payload = _invoke(commands.update_command, args, revision=revision)
+                return _send(self, status, payload)
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "transactions":
                 status, payload = _invoke(commands.update_command, _update_args(ledger_path, parts[2], body))
                 _send(self, status, payload)
@@ -397,23 +511,20 @@ def run_server(ledger_path, host="127.0.0.1", port=8765, open_browser=False, blo
 
     class Server(ThreadingHTTPServer):
         allow_reuse_address = True
+        address_family = socket.AF_INET6 if host == "::1" else socket.AF_INET
 
     last_error = None
     server = None
-    chosen = port
     for candidate in range(port, port + 12):
         try:
             server = Server((host, candidate), make_handler(ledger_path))
-            chosen = candidate
             break
         except OSError as exc:
             last_error = exc
     if server is None:
         raise OSError(last_error or f"No free port near {port}")
-    display_host = host if host not in {"localhost", "::1"} else host
-    if ":" in display_host and not display_host.startswith("["):
-        display_host = f"[{display_host}]"
-    url = f"http://{display_host}:{chosen}/"
+    display_host = f"[{host}]" if host == "::1" else host
+    url = f"http://{display_host}:{server.server_port}/" + ("app" if open_browser else "")
     print(json.dumps({"url": url, "ledger": str(Path(ledger_path).resolve())}, ensure_ascii=False), flush=True)
     if open_browser:
         webbrowser.open(url)
