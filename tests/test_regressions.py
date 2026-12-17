@@ -117,8 +117,12 @@ class DataIntegrityTest(unittest.TestCase):
     def test_excluded_expense_is_not_counted_by_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
             run("init", cwd=tmp)
-            run(
+            result = run(
                 "add",
+                "--date",
+                "2026-10-08",
+                "--account",
+                "acc_cash",
                 "--type",
                 "expense",
                 "--amount",
@@ -130,6 +134,9 @@ class DataIntegrityTest(unittest.TestCase):
                 "--exclude-from-totals",
                 cwd=tmp,
             )
+            receipt = json.loads(result.stdout)
+            self.assertEqual(receipt["month"]["totals"]["expense"], 0.0)
+            self.assertEqual([(a["id"], a["balance"]) for a in receipt["balances"]], [("acc_cash", -100.0)])
             run("budget", "set", "--month", "2026-10", "--category", "餐饮", "--amount", "50", cwd=tmp)
             payload = json.loads(run("budget", "list", "--month", "2026-10", "--json", cwd=tmp).stdout)
             self.assertEqual(payload["budgets"][0]["spent"], 0.0)

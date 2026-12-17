@@ -4,7 +4,6 @@ import csv
 import functools
 import io
 import json
-import os
 import sys
 from datetime import date
 from pathlib import Path
@@ -23,7 +22,7 @@ from ledger_core.services.common import advance_remaining, advance_settled_amoun
 from ledger_core.services.habits import habits_payload
 from ledger_core.services.inspections import (build_review_queue, doctor_report)
 from ledger_core.services.interpretation import (classify_event_detailed, extract_date_token, likely_duplicate_candidates, normalized_text, parse_text_transaction, parse_text_transactions)
-from ledger_core.services.mutations import (add_transaction_result)
+from ledger_core.services.mutations import add_to_ledger, add_transaction_result
 from ledger_core.services.presentation import attach_bill_file, build_bill_pack, format_list_row, render_bill_html, render_bill_pack
 
 
@@ -98,18 +97,6 @@ def brief_command(args):
         print(line)
 
 
-def _record_facts(payload, ledger, currency):
-    """Attach the two axes and the period totals to every row we just wrote."""
-    month = payload.get("month") or month_key(now_iso())
-    after = payload.get("month") or {}
-    for row in payload.get("added") or []:
-        if not isinstance(row, dict):
-            continue
-        row["nature"] = nature_of(row)
-        row["settlement"] = settlement_of(row)
-    return payload
-
-
 @mutating
 def record_command(args):
     """Write a row the way ``add`` does, then say what it means.
@@ -118,18 +105,16 @@ def record_command(args):
     money". Same write path, same validation, same duplicate protection -- only
     the reply differs, which is why the two cannot drift apart.
     """
-    ledger_before = load_ledger(args.ledger, create=False) if os.path.exists(args.ledger) else None
-    currency = default_currency((ledger_before or {}).get("currency") or args.currency)
+    ledger = load_ledger(args.ledger, args.currency)
+    currency = default_currency(ledger.get("currency"))
     month = month_key(now_iso())
-    before = month_snapshot(ledger_before, month) if ledger_before else {"count": 0, "totals": {}}
+    before = month_snapshot(ledger, month) if ledger.read_token is not None else {}
     before_totals = dict(before.get("totals") or {})
 
-    payload = add_transaction_result(args)
-    if payload is None:
-        return
-
-    currency = default_currency((load_ledger(args.ledger, create=False) or {}).get("currency"))
-    payload = _record_facts(payload, ledger_before, currency)
+    payload = add_to_ledger(args, ledger)
+    # Enrich only the reply, leaving the saved rows and retry receipt untouched.
+    payload["added"] = [{**row, "nature": nature_of(row), "settlement": settlement_of(row)}
+                        for row in payload["added"]]
     after = payload.get("month") or {}
     after_totals = dict(after.get("totals") or {})
     after_totals["label"] = month
@@ -146,10 +131,9 @@ def record_command(args):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
-    ledger_after = load_ledger(args.ledger, create=False)
     findings = []
     if len(rows) == 1:
-        findings = _related_findings(ledger_after, rows[0], currency)
+        findings = _related_findings(ledger, rows[0], currency)
     for line in compose_record(payload, currency, findings=findings):
         print(line)
 

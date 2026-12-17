@@ -95,7 +95,7 @@ def dispatch(args):
             if args.action == "prepare":
                 result = proposals.prepare(args.ledger, read(args.input))
             elif args.action == "commit":
-                result = proposals.commit(args.ledger, read(args.input))
+                result = proposals.commit(args.ledger, read(args.input), receipt_details=args.receipt)
             elif args.action == "undo":
                 result = proposals.undo(args.ledger, args.operation, apply=args.apply)
             else:
@@ -150,7 +150,10 @@ def add_commands(sub):
         return parser
     group = sub.add_parser("proposal", help="Prepare, commit and undo versioned proposals").add_subparsers(dest="action", required=True)
     for name in ("prepare", "commit"):
-        leaf(group, name, name + " a proposal").add_argument("--input", required=True)
+        p = leaf(group, name, name + " a proposal")
+        p.add_argument("--input", required=True)
+        if name == "commit":
+            p.add_argument("--receipt", action="store_true", help="Include changed transactions, affected balances and months")
     p = leaf(group, "undo", "Preview or apply a targeted undo")
     p.add_argument("--operation", required=True)
     p.add_argument("--apply", action="store_true")

@@ -13,6 +13,12 @@ from ledger_core.services.common import (advance_remaining, apply_advance_settle
 from ledger_core.services.interpretation import (classify_event_detailed, normalized_text)
 
 
+def affected_balances(ledger, rows):
+    ids = {row.get(key) for row in rows for key in ("account_id", "to_account_id")}
+    fields = ("id", "name", "balance", "opening_confirmed")
+    return [{key: account[key] for key in fields} for account in account_balances(ledger) if account["id"] in ids]
+
+
 def month_snapshot(ledger, month):
     rows = [
         tx

@@ -12,7 +12,7 @@ from ledger_core.domain.money import decimal_amount
 from ledger_core.storage import repository
 
 from ledger_core.domain.vocabulary import (VALID_ACCOUNT_TYPES, VALID_METHODS, VALID_TYPES)
-from ledger_core.services.analysis import (link_unmatched_refunds, month_snapshot, settle_advances)
+from ledger_core.services.analysis import (affected_balances, link_unmatched_refunds, month_snapshot, settle_advances)
 from ledger_core.services.common import (account_names, coerce_tags, find_account, find_transaction, learn_merchant_category, load_ledger, mutating, parse_when, payload_from_proposal, save_ledger, tx_sort_key, validate_category, validate_confidence, validate_month)
 from ledger_core.services.habits import (ensure_habits, find_habit, learn_habits_from_transaction, refresh_usage_profile, seed_habits_if_needed, upsert_habit, write_habit_memory)
 from ledger_core.services.interpretation import (likely_duplicate_candidates, merge_overrides, parse_text_transactions)
@@ -21,7 +21,11 @@ from ledger_core.services.presentation import (default_bill_month, find_bill)
 
 @mutating
 def add_transaction_result(args):
-    ledger = load_ledger(args.ledger, args.currency)
+    return add_to_ledger(args, load_ledger(args.ledger, args.currency))
+
+
+def add_to_ledger(args, ledger):
+    """Add and save using the calling command's locked ledger."""
     operation_id = getattr(args, "operation_id", None)
     request = {k: v for k, v in vars(args).items() if k not in {"func", "ledger", "json", "command", "expected_revision", "operation_id"}}
     request_hash = repository.fingerprint(request)
@@ -29,7 +33,7 @@ def add_transaction_result(args):
         receipt = ledger["operations"][operation_id]
         if receipt["request_hash"] != request_hash:
             raise SystemExit("Operation ID already used with different input")
-        return receipt["result"]
+        return {**receipt["result"], "replayed": True}
     expected = getattr(args, "expected_revision", None)
     if expected is not None and ledger["revision"] != expected:
         raise SystemExit("Stale proposal revision; reload context")
@@ -146,8 +150,8 @@ def add_transaction_result(args):
     if operation_id:
         ledger.setdefault("operations", {})[operation_id] = {"request_hash": request_hash, "result": payload}
     save_ledger(args.ledger, ledger)
-    payload["history"] = getattr(ledger, "history_status", {"state": "disabled"})
-    return payload
+    return {**payload, "revision": ledger["revision"], "balances": affected_balances(ledger, added),
+            "history": getattr(ledger, "history_status", {"state": "disabled"})}
 
 
 @mutating

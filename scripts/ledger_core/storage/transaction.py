@@ -22,16 +22,18 @@ def recover(path):
     allowed = targets(path)
     if not isinstance(bundle, dict) or not bundle or not set(bundle).issubset(allowed):
         raise ValueError("Invalid pending transaction; manual recovery required")
+    ledger = None
     for key, value in bundle.items():
         if not isinstance(value, str):
             raise ValueError("Invalid pending transaction payload")
         if key != "profile":
             document = json.loads(value)
             if key == "ledger":
-                change_history.hydrate(path, document)
+                ledger = change_history.hydrate(path, document)
     for key, value in bundle.items():
         write_text_secure(allowed[key], value)
     journal.unlink()
+    return ledger
 
 
 def commit(path, bundle):
@@ -40,7 +42,13 @@ def commit(path, bundle):
     journal = runtime_dir(path) / "pending.json"
     if journal.exists():
         raise ValueError("Recover the previous transaction before committing")
-    if "ledger" in bundle and change_history.is_split(path):
-        bundle = {**bundle, "ledger": change_history.pack(path, json.loads(bundle["ledger"]))}
+    if "ledger" in bundle:
+        # Local saves have a document. Sync supplies the exact portable text.
+        value = bundle["ledger"]
+        if change_history.is_split(path):
+            value = change_history.pack(path, json.loads(value) if isinstance(value, str) else value)
+        elif isinstance(value, dict):
+            value = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+        bundle = {**bundle, "ledger": value}
     atomic_write_json(journal, bundle)
-    recover(path)
+    return recover(path)

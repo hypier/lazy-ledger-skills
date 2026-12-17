@@ -62,7 +62,11 @@ def mark_corrections(before, after, evidence):
 
 
 def apply_to_copy(ledger, operations):
-    result = copy.deepcopy(ledger)
+    return _apply(copy.deepcopy(ledger), operations)
+
+
+def _apply(result, operations):
+    """Mutate a private ledger loaded for this operation, never shared state."""
     touched = set()
     for op in operations:
         collection = op.get("collection", "transactions")
@@ -134,11 +138,12 @@ def prepare(path, request, *, persist=True, expected_context=None):
                     if not request.get("undo_of"):
                         mark_corrections(row, op["after"], {"reason":request["reason"], **request.get("evidence", {})})
         operations.append(op)
-    candidate = apply_to_copy(ledger, operations)
+    before_count = len(ledger["transactions"])
+    _apply(ledger, operations)
     proposal = {"version": 1, "id": "proposal_" + uuid.uuid4().hex, "context": context_token(ledger),
                 "reason": request["reason"], "operations": operations, "evidence": request.get("evidence", {}),
                 "undo_of": request.get("undo_of"), "created_at": now_iso(),
-                "preview": {"before_count": len(ledger["transactions"]), "after_count": len(candidate["transactions"])}}
+                "preview": {"before_count": before_count, "after_count": len(ledger["transactions"])}}
     proposal["digest"] = repository.fingerprint(proposal)
     if persist:
         target = runtime_dir(path) / "work" / "proposals" / (proposal["id"] + ".json")
@@ -146,7 +151,27 @@ def prepare(path, request, *, persist=True, expected_context=None):
     return proposal
 
 
-def commit(path, proposal):
+def _transaction_receipt(ledger, operations):
+    from ..domain.metrics import month_key
+    from .analysis import affected_balances, month_snapshot
+    current = {row["id"]: row for row in ledger["transactions"]}
+    touched, details = [], []
+    fields = ("id", "occurred_at", "type", "amount", "currency", "category", "merchant",
+              "account_id", "account", "to_account_id", "to_account", "excluded_from_totals", "advance")
+    for op in operations:
+        if op.get("collection", "transactions") != "transactions":
+            continue
+        before = op.get("before") if op["action"] != "add" else None
+        after = current.get(op["id"])
+        touched.extend(row for row in (before, after) if row)
+        row = after or before
+        details.append({"action": op["action"], **{k: row[k] for k in fields if k in row}})
+    months = sorted({month_key(row["occurred_at"]) for row in touched})
+    return {"transactions": details, "balances": affected_balances(ledger, touched),
+            "months": [month_snapshot(ledger, month) for month in months]}
+
+
+def commit(path, proposal, *, receipt_details=False):
     if proposal.get("version") != 1:
         raise ValueError("Unsupported proposal version")
     digest = repository.fingerprint({k: v for k, v in proposal.items() if k != "digest"})
@@ -158,12 +183,13 @@ def commit(path, proposal):
         if previous:
             if previous.get("request_hash") != digest:
                 raise ValueError("Proposal identity reused with different content")
-            return previous["result"]
+            return {**previous["result"], "replayed": True} if receipt_details else previous["result"]
         if proposal["context"] != context_token(ledger):
             raise ValueError("Proposal context is stale; regenerate it")
         if not proposal["operations"]:
             return {"operation_id": proposal["id"], "revision": ledger["revision"], "changed": 0, "saved": False}
-        result = apply_to_copy(ledger, proposal["operations"])
+        result = _apply(ledger, proposal["operations"])
+        details = _transaction_receipt(result, proposal["operations"]) if receipt_details else {}
         receipt = {"operation_id": proposal["id"], "revision": ledger["revision"] + 1,
                    "changed": len(proposal["operations"]), "saved": True}
         result.setdefault("operations", {})[proposal["id"]] = {"request_hash": digest, "result": receipt}
@@ -172,7 +198,7 @@ def commit(path, proposal):
         from .inspections import build_review_queue
         result['review_queue'] = build_review_queue(result, include_handled=True)
         repository.save(path, result)
-        return {**receipt, "history": getattr(result, "history_status", None)}
+        return {**receipt, **details, "history": getattr(result, "history_status", None)}
 
 
 def undo(path, operation_id, *, apply=False):

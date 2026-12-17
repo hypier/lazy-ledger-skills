@@ -49,8 +49,9 @@ Before every task:
    block contains confirmed executable rules. Observations are not permissions.
 3. Check schema, revision, profile token, capabilities, and coverage. If versions
    are unsupported, stop the affected operation and explain the migration need.
-4. Load only the relevant specialist reference below. Refresh context after a
-   rule, schema, or ledger change; never assume a prior turn's context is current.
+4. Load only the relevant specialist reference below. Use the write receipt
+   for the immediate reply. Refresh context before further work after a rule,
+   schema, or ledger change, and at the start of a new turn.
 
 For a new ledger, ask whether the user wants no Git, local history only, or
 local history plus a private remote backup. Existing explicit preferences stand.
@@ -86,9 +87,11 @@ All roles share [ledger-schema.md](references/ledger-schema.md),
 - Record a clear request immediately. Missing amount requires clarification
   unless an active user-confirmed fixed-price rule applies. Unknown account
   may stay unassigned. Transfers require two known accounts.
-- Use `record` for conversational recording; `add` returns structured data.
-  When retrying an add/record, reuse `--operation-id`. Use
-  `--expected-revision` for proposals based on a previous context.
+- Use `record --json` or `add` with `--expected-revision` and a unique
+  `--operation-id`. Reuse that ID for retries. For a mixed batch needing
+  per-row overrides, prepare one proposal and commit it once with `--receipt`.
+  Check the returned rows, affected balances, revision and local history
+  status as described in [record.md](references/record.md).
 - Correct a transaction without turning the correction into a lasting habit.
   Use `prefer`, `habit set`, or `profile apply` only for an explicit user rule.
 - During bookkeeping conversations, notice potentially recurring practices and

@@ -11,10 +11,10 @@ def token(ledger):
                                    "runtime": ledger.runtime_token})
 
 
-def build(ledger):
+def build(ledger, *, input_token=None):
     expenses = [r for r in ledger["transactions"] if counts_as(r, "expense")]
     merchants = Counter(r.get("merchant") for r in expenses if r.get("merchant"))
-    return {"version": 1, "input_token": token(ledger), "revision": ledger["revision"], "authoritative": False,
+    return {"version": 1, "input_token": input_token or token(ledger), "revision": ledger["revision"], "authoritative": False,
             "transaction_count": len(ledger["transactions"]),
             "category_counts": dict(Counter(r.get("category", "其他") for r in expenses)),
             "frequent_merchants": [{"merchant": name, "count": count} for name, count in merchants.most_common(12)],
@@ -22,17 +22,19 @@ def build(ledger):
             "rule_suggestions": []}
 
 
-def get(path, *, refresh=False):
-    ledger = repository.load(path, create=False)
+def get(path, *, refresh=False, ledger=None):
+    if ledger is None:
+        ledger = repository.load(path, create=False, read_only=True)
+    input_token = token(ledger)
     target = runtime_dir(path) / "observations.json"
     if target.exists() and not refresh:
         try:
             cached = read_json(target)
-            if cached.get("version") == 1 and cached.get("input_token") == token(ledger):
+            if cached.get("version") == 1 and cached.get("input_token") == input_token:
                 return cached
         except (ValueError, OSError, AttributeError):
             pass  # a corrupt derived cache does not corrupt authoritative data
-    result = build(ledger)
+    result = build(ledger, input_token=input_token)
     if refresh:
         atomic_write_json(target, result)
     return result

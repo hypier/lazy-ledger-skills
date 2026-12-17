@@ -24,14 +24,17 @@ class Ledger(dict):
     """Transient read token is an attribute and never persisted as user data."""
 
 
-def load(path, currency="CNY", create=True):
+def load(path, currency="CNY", create=True, *, read_only=False):
     path = Path(path)
     if not path.exists() and not create and not (profile.runtime_dir(path) / "pending.json").exists():
         raise FileNotFoundError(path)
     def read():
         raw = change_history.read(path) if path.exists() else None
-        ledger = Ledger(normalize_ledger(copy.deepcopy(raw), currency) if raw is not None else empty_ledger(currency))
-        ledger.read_token = fingerprint(raw) if raw is not None else None
+        # The decoder owns this tree. Hash it before normalization adds defaults.
+        token = fingerprint(raw) if raw is not None and not read_only else None
+        ledger = Ledger(normalize_ledger(raw, currency) if raw is not None else empty_ledger(currency))
+        ledger.read_token = token
+        ledger.read_only = read_only
         profile.attach(ledger, path)
         runtime.attach(ledger, path)
         return ledger
@@ -44,6 +47,8 @@ def load(path, currency="CNY", create=True):
 
 
 def save(path, ledger):
+    if getattr(ledger, "read_only", False):
+        raise ConflictError("Read-only context; reload before writing")
     path = Path(path)
     with ledger_lock(path):
         transaction.recover(path)
@@ -78,17 +83,17 @@ def save(path, ledger):
         ledger.setdefault("changes", []).append({**getattr(ledger, "operation", {}),
             "id": getattr(ledger, "operation", {}).get("id") or "op_" + uuid.uuid4().hex,
             "revision": ledger["revision"], "at": ledger["updated_at"], "changes": changes})
-        bundle = {"ledger": json.dumps(ledger, ensure_ascii=False, indent=2) + "\n", "runtime": runtime_document}
+        bundle = {"ledger": ledger, "runtime": runtime_document}
         if document is not None:
             bundle["profile"] = document
-        transaction.commit(path, bundle)
+        committed = transaction.commit(path, bundle)
         if hasattr(ledger, "read_token"):
             ledger.read_token = fingerprint(ledger)
             profile.attach(ledger, path)
             runtime.attach(ledger, path)
         from ..services import history
         try:
-            status = history.record(path)
+            status = history.record(path, committed=committed)
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             status = {"state": "pending", "message": str(exc)}
         history.queue_auto_sync(path)

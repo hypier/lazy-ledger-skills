@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import copy
 import uuid
 from datetime import datetime
@@ -35,11 +36,11 @@ def settings(path):
     return value
 
 
-def git(path, *args, check=True, input=None):
+def git(path, *args, check=True, input=None, stdout=subprocess.PIPE):
     env = {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}}
     result = subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false",
                              "-c", "user.name=Lazy Ledger", "-c", "user.email=ledger@localhost",
-                             "-C", str(location(path)), *args], text=True, capture_output=True,
+                             "-C", str(location(path)), *args], text=True, stdout=stdout, stderr=subprocess.PIPE,
                             timeout=30, input=input, env={**env, "GIT_TERMINAL_PROMPT": "0"})
     if check and result.returncode:
         # Do not echo a credential-bearing subprocess command or connection error.
@@ -83,7 +84,7 @@ def configure(path, mode, remote=None, private_confirmed=False, sync_mode="manua
     return {"mode": mode, "sync": sync_mode, "uploaded": False}
 
 
-def record(path):
+def record(path, *, committed=None):
     if settings(path)["mode"] == "off":
         return {"state": "disabled"}
     root = location(path)
@@ -93,11 +94,23 @@ def record(path):
         raise ValueError("History must have its own repository")
     if not Path(path).is_file():
         raise ValueError("Snapshot incomplete: ledger.json")
-    ledger_text = change_history.portable_text(path)
-    ledger = json.loads(ledger_text)
-    prior = git(path, "show", "HEAD:ledger.json", check=False)
-    if prior.returncode == 0 and json.loads(prior.stdout).get("ledger_id") != ledger.get("ledger_id"):
-        raise ValueError("History repository belongs to another ledger")
+    if committed is None:
+        ledger_text = change_history.portable_text(path)
+        ledger = json.loads(ledger_text)
+    else:
+        # Just validated and installed by transaction.recover under this lock.
+        ledger = committed
+        ledger_text = json.dumps(ledger, ensure_ascii=False, indent=2) + "\n"
+    # Keep the full HEAD identity check without piping the entire blob through
+    # subprocess's text capture. The private temporary file is never staged.
+    with tempfile.TemporaryFile(dir=root) as prior:
+        result = git(path, "show", "HEAD:ledger.json", stdout=prior, check=False)
+        if result.returncode == 0:
+            prior.seek(0)
+            if json.load(prior).get("ledger_id") != ledger.get("ledger_id"):
+                raise ValueError("History repository belongs to another ledger")
+        elif git(path, "rev-parse", "--verify", "HEAD", check=False).returncode == 0:
+            raise ValueError("Cannot verify the previous ledger snapshot")
     targets = {"ledger.json": Path(path), "user-profile.md": profile.profile_path(path),
                "runtime.json": profile.runtime_dir(path) / "runtime.json"}
     for name, source in targets.items():

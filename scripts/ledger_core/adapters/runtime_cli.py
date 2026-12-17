@@ -9,10 +9,10 @@ from ..storage.documents import ledger_lock
 
 
 def context(path, task):
-    ledger = repository.load(path, create=False)
+    ledger = repository.load(path, create=False, read_only=True)
     from ..services.observations import get
     from ..services.generative_ui import capabilities as presentation_capabilities
-    observations = get(path)
+    observations = get(path, ledger=ledger)
     return {"ledger_id": ledger.get("ledger_id"), "revision": ledger["revision"],
             "schema_version": ledger["schema_version"], "task": task,
             "profile": ledger.profile, "profile_path": str(profile.profile_path(path).resolve()),

@@ -20,7 +20,7 @@ from ledger_core.domain.metrics import account_balances, budget_progress, summar
 from ledger_core.domain.money import decimal_amount
 from ledger_core.domain.semantics import settle
 from ledger_core.services import profile, history
-from ledger_core.storage import repository, transaction
+from ledger_core.storage import change_history, repository, transaction
 from ledger_core.storage.documents import atomic_write_json
 
 
@@ -211,6 +211,102 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(recovered["x_marker"], "new")
         self.assertEqual(recovered.profile["goals"], ["check recovery"])
         self.assertFalse((profile.runtime_dir(self.path) / "pending.json").exists())
+
+    def test_record_reads_once_per_command_and_reports_only_affected_balances(self):
+        self.run_cmd("history", "configure", "--mode", "local")
+        self.run_cmd("history", "split-local")
+        with patch.object(repository, "load", wraps=repository.load) as load:
+            ctx = self.run_cmd("context", "--task", "record")
+            self.assertEqual(load.call_count, 1)
+            self.assertEqual(ctx["observations"]["data"]["revision"], ctx["revision"])
+            args = ("record", "--text", "咖啡 27.65", "--account", "acc_cash", "--json",
+                    "--expected-revision", str(ctx["revision"]), "--operation-id", "coffee")
+            with patch.object(change_history, "portable_text", wraps=change_history.portable_text) as reread:
+                result = self.run_cmd(*args)
+            self.assertEqual(load.call_count, 2)
+            reread.assert_not_called()
+        self.assertEqual(result["revision"], ctx["revision"] + 1)
+        self.assertEqual(result["history"]["state"], "recorded")
+        self.assertEqual([(a["id"], a["balance"]) for a in result["balances"]], [("acc_cash", -27.65)])
+        self.assertEqual(result["added"][0]["nature"], "spending")
+        retry = self.run_cmd(*args)
+        self.assertTrue(retry["replayed"])
+        self.assertEqual(retry["added"][0]["id"], result["added"][0]["id"])
+        self.assertEqual(repository.load(self.path)["revision"], result["revision"])
+        with self.assertRaisesRegex(SystemExit, "different input"):
+            self.run_cmd(*args, "--amount", "20")
+
+    def test_mixed_proposal_receipt_matches_one_split_revision_and_portable_history(self):
+        self.run_cmd("history", "configure", "--mode", "local")
+        self.run_cmd("history", "split-local")
+        before = repository.load(self.path)
+        old_head = history.git(self.path, "rev-parse", "HEAD").stdout.strip()
+        request = self.root / "request.json"
+        operations = []
+        for index, (kind, amount) in enumerate([("expense", 12), ("income", 70), ("transfer", 30),
+                                                ("expense", 9), ("expense", 4), ("income", 5), ("transfer", 10)]):
+            row = {"id": f"t{index}", "type": kind, "amount": amount, "occurred_at": "2026-12-17",
+                   "account_id": "acc_bank"}
+            if kind == "transfer":
+                row["to_account_id"] = "acc_credit"
+            operations.append({"action": "add", "after": row})
+        atomic_write_json(request, {"operations": operations, "reason": "混合记账"})
+        plan = self.run_cmd("proposal", "prepare", "--input", str(request))
+        self.assertEqual(plan["preview"], {"before_count": 0, "after_count": 7})
+        self.assertEqual(plan["context"]["data"], before.read_token)
+        atomic_write_json(request, plan)
+        args = ("proposal", "commit", "--input", str(request), "--receipt")
+        receipt = self.run_cmd(*args)
+        self.assertEqual(receipt["changed"], 7)
+        self.assertEqual([r["id"] for r in receipt["transactions"]], [f"t{i}" for i in range(7)])
+        self.assertEqual({r["id"]: r["balance"] for r in receipt["balances"]}, {"acc_bank": 10, "acc_credit": 40})
+        self.assertEqual(receipt["months"][0]["totals"]["expense"], 25)
+        self.assertEqual(receipt["months"][0]["totals"]["income"], 75)
+        head = receipt["history"]["commit"]
+        self.assertEqual(history.git(self.path, "rev-parse", head + "^").stdout.strip(), old_head)
+        retry = self.run_cmd(*args)
+        self.assertTrue(retry["replayed"])
+        self.assertEqual(retry["revision"], before["revision"] + 1)
+        self.assertEqual(history.git(self.path, "rev-parse", "HEAD").stdout.strip(), head)
+        after = repository.load(self.path)
+        self.assertEqual(after["revision"], before["revision"] + 1)
+        self.assertEqual(after["changes"][:-1], before["changes"])
+        self.assertEqual(after["changes"][-1]["id"], plan["id"])
+        self.assertEqual(after["transactions"], [op["after"] for op in plan["operations"]])
+        self.assertEqual(json.loads(history.git(self.path, "show", "HEAD:ledger.json").stdout), change_history.read(self.path))
+        self.assertNotIn("balances", after["operations"][plan["id"]]["result"])
+
+    def test_split_write_still_checks_prior_parts_and_history_identity(self):
+        self.run_cmd("history", "configure", "--mode", "local")
+        self.run_cmd("history", "split-local")
+        view = repository.load(self.path, create=False, read_only=True)
+        with self.assertRaisesRegex(repository.ConflictError, "Read-only"):
+            repository.save(self.path, view)
+        ledger = repository.load(self.path)
+        raw = self.path.read_bytes()
+        part = json.loads(raw)["changes"]["files"][0]
+        shard = change_history.directory(self.path) / (part + ".json")
+        original = shard.read_bytes()
+        shard.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Corrupt local change history"):
+            context(self.path, "record")
+        with self.assertRaisesRegex(ValueError, "Corrupt local change history"):
+            repository.save(self.path, ledger)
+        self.assertEqual(self.path.read_bytes(), raw)
+        shard.write_bytes(original)
+        other = history.location(self.path) / "ledger.json"
+        atomic_write_json(other, {"ledger_id": "other"})
+        history.git(self.path, "commit", "-am", "different ledger")
+        ledger["x_test"] = "saved locally"
+        repository.save(self.path, ledger)
+        self.assertEqual(ledger.history_status["state"], "pending")
+        self.assertIn("another ledger", ledger.history_status["message"])
+        self.assertEqual(json.loads(other.read_text()), {"ledger_id": "other"})
+        self.assertEqual(repository.load(self.path)["x_test"], "saved locally")
+        history.git(self.path, "rm", "ledger.json")
+        history.git(self.path, "commit", "-m", "incomplete snapshot")
+        with self.assertRaisesRegex(ValueError, "Cannot verify"):
+            history.record(self.path)
 
     def test_split_local_history_survives_writes_and_has_portable_snapshots(self):
         self.run_cmd("history", "configure", "--mode", "local")

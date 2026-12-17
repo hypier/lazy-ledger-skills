@@ -6,7 +6,8 @@ Read [bookkeeping-rules.md](bookkeeping-rules.md) for field inference and [habit
 
 | Input | Action |
 |---|---|
-| A request to record one or several clear actual events | `record --text`; use `add --text` when structured output is needed |
+| A request to record one or several clear actual events | `record --json --text` or `add --text` in one call |
+| Mixed events requiring different overrides per row | One reviewed `proposal prepare` and one `proposal commit --receipt` |
 | Hypothetical example or “这种账怎么记” without a write request | Explain the treatment; do not add a row |
 | Parseable but worth checking | `parse --text`, then add |
 | Missing amount without an active user-confirmed fixed-price rule | Ask for the amount |
@@ -19,8 +20,9 @@ Read [bookkeeping-rules.md](bookkeeping-rules.md) for field inference and [habit
 ## Add Or Preview
 
 ```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" add \
-  --text "昨天微信 星巴克 38"
+"$LEDGER_SKILL_DIR/scripts/ledger" record --json \
+  --text "昨天微信 星巴克 38" \
+  --expected-revision "$REVISION" --operation-id "$REQUEST_ID"
 ```
 
 Several lines or semicolon-separated items can be passed in one `--text` value. Prefer paid amount when the input also shows an original price. For a sentence containing quantity and total, pass the understood total explicitly rather than relying on positional number parsing.
@@ -35,6 +37,19 @@ Use `parse` when a proposal should be inspected without writing:
 Useful overrides include `--type`, `--category`, `--merchant`, `--method`, `--account`, `--to-account`, `--date`, `--occurred-at`, `--tags`, `--source`, `--confidence`, and `--attachment`. Use `--related-id` and `--relation refund|reimbursement|repayment|split` for explicit links between rows. Use `--remember` only when the user asks to save a merchant rule.
 
 If `add` exits with `likely_duplicate`, show the candidate and ask whether both are real. Use `--allow-duplicate` only after confirmation.
+
+Take the revision from the current `context --task record` and read its profile.
+Use one unique request ID per authorized write. Retry identical input with that
+same ID. A stale revision requires a fresh context and review.
+
+For different accounts, directions or categories that need per-row overrides,
+follow [runtime.md](runtime.md) to prepare one request with an operation per
+event and the original evidence. Check possible duplicates before preparing.
+Keep both accounts on each transfer. Inspect the preview, including every
+normalized row and the context revision, profile and runtime tokens, then run
+`proposal commit --input <saved-proposal.json> --receipt`. Retry only that
+same saved proposal. Use the normal record path for habit matching, automatic
+refund linking and advance settlement.
 
 When correcting a just-recorded row, locate it with the conversation context or `find`, then update only the requested field. Do not turn that correction into a permanent merchant preference unless the user says to remember the rule.
 
@@ -109,5 +124,12 @@ Own-account movement and credit-card repayment are `transfer` rows with both sou
 Omit `--month` to create a reusable monthly template. A month-specific budget overrides the template for that category.
 
 ## After A Write
+
+Check `added` or `transactions`, the affected `balances` (including both
+transfer accounts), `month` or `months`, `revision` and `history.state`.
+When they match, reply directly. Fetch more data only for missing facts,
+discrepancies or further work. A `replayed` result confirms the earlier
+operation and may omit live balances and snapshot status. If Git is
+`pending`, the financial write is saved. Retry only `history save`.
 
 Reply in the user's language with the date, type, category, merchant, amount, account, and changed/new IDs. Mention only consequential inference, then give the affected month's expense total and matching budget remainder when present.
