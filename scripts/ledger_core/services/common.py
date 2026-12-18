@@ -268,7 +268,7 @@ def account_names(ledger):
     return ", ".join(account.get("name") or account.get("id") for account in visible_accounts(ledger)) or "(no accounts)"
 
 
-def apply_account_fields(proposal, ledger, *, infer_route=True):
+def apply_account_fields(proposal, ledger, *, infer_route=True, use_default=True):
     if proposal.get("_unresolved_card"):
         return proposal
     route = infer_transfer_route(proposal.get("note") or "") if infer_route else None
@@ -298,9 +298,9 @@ def apply_account_fields(proposal, ledger, *, infer_route=True):
     account = find_account(ledger, explicit)
     if explicit and not account:
         raise SystemExit(f"Unknown account: {explicit}. Available: {account_names(ledger)}")
-    if not account and proposal.get("method"):
+    if use_default and not account and proposal.get("method"):
         account = account_for_method(ledger, proposal.get("method"))
-    if not account and not explicit:
+    if use_default and not account and not explicit:
         account = default_account(ledger) if proposal.get("type") != "transfer" else None
     explicit_dest = proposal.get("to_account_id") or proposal.get("to_account")
     dest = find_account(ledger, explicit_dest)
@@ -547,7 +547,8 @@ def apply_advance_settlement(advance_tx, income_tx):
 
 def payload_from_proposal(ledger, proposal, args, tx_id=None):
     # The route has already been interpreted. A note must never undo an explicit override.
-    filled = apply_account_fields(dict(proposal), ledger, infer_route=False)
+    filled = apply_account_fields(dict(proposal), ledger, infer_route=False,
+                                  use_default=not getattr(args, "resume_operation", None))
     return build_transaction_payload(
         ledger,
         amount_value=filled.get("amount"),

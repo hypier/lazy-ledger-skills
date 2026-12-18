@@ -193,3 +193,26 @@ td:first-child > strong { font-weight: 620; }
 .wb-monthly-bill ul, .wb-monthly-bill .wb-empty, .wb-saved-bill { margin-top: 9px; }
 .wb-saved-bill h3 { font-size: 16px; margin: 0 0 7px; }
 .wb-saved-bill p { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.wb-pending-row, .wb-group-search, .wb-group-picks, .wb-group-totals { display: flex; align-items: center; gap: 8px; }
+.wb-pending-row { justify-content: space-between; overflow-wrap: anywhere; }
+.wb-pending-row + .wb-pending-row, .wb-pending-item + .wb-pending-item { border-top: 1px solid var(--wb-rule); margin-top: 10px; padding-top: 10px; }
+.wb-pending label { overflow-wrap: anywhere; }
+.wb-pending input { font-size: 16px; }
+.wb-pending .wb-skip { display: flex; align-items: center; width: fit-content; min-height: 34px; cursor: pointer; }
+.wb-pending .wb-skip input { width: 16px; min-height: 16px; margin: 0 3px 0 0; accent-color: var(--wb-green); }
+.wb-analysis { overflow-wrap: anywhere; }
+.wb-analysis .wb-section-head { margin: 0; }
+.wb-analysis .wb-section-head:not(:first-child) { margin: 12px 0 6px; }
+.wb-analysis [role="status"], .wb-analysis [role="alert"], .wb-group-picks, .wb-group-search { margin-top: 10px; }
+.wb-group-search input { min-width: 0; width: min(360px, 100%); }
+.wb-group-search select { padding-inline: 5px; }
+.wb-group-picks, .wb-group-totals { flex-wrap: wrap; }
+.wb-group-picks .wb-button { max-width: 100%; text-align: left; white-space: normal; }
+.wb-group-totals { margin-top: 8px; padding: 10px 12px; border-radius: 8px; background: var(--wb-soft); column-gap: 22px; }
+.wb-analysis details { margin-top: 10px; border-top: 1px solid var(--wb-rule); }
+.wb-analysis summary { color: var(--wb-green); cursor: pointer; padding: 9px 0 0; }
+.wb-analysis .wb-review li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; }
+.wb-analysis .wb-review li .wb-link { white-space: normal; text-align: left; }
+.wb-analysis-actions { display: grid; gap: 5px; }
+.wb-review .wb-analysis-actions button + button { margin-left: 0; }

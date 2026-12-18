@@ -104,6 +104,27 @@ assert classify_event_detailed('工资到账100')['type'] == 'income'
             self.assertEqual(json.loads(Path(archive["data"]).read_text())["metrics"]["totals"]["expense"], expected)
             self.assertTrue(Path(archive["artifact"]).is_file())
 
+            # Each invocation starts a new process in the extracted package.
+            def record(operation, *flags):
+                context = json.loads(run("context", "--task", "record"))
+                return json.loads(run("record", "--json", "--operation-id", operation,
+                                      "--expected-revision", str(context["revision"]),
+                                      "--context-token", context["write_token"], *flags))
+
+            items = [{"type": "expense", "amount": 12, "category": "餐饮", "note": "早餐"},
+                     {"type": "expense", "amount": 36, "category": "交通", "note": "打车"},
+                     {"type": "expense", "amount": None, "category": "咖啡茶饮", "note": "咖啡"}]
+            first = record("morning", "--save-clear", "--original", "早餐12，打车36，咖啡忘了多少钱",
+                           "--items", json.dumps(items))
+            self.assertEqual(first["batch_totals"]["expense"], 48)
+            second = record("answer", "--resume-operation", "morning", "--answers", '[{"line":3,"amount":18}]',
+                            "--corrections", '[{"line":2,"amount":32}]')
+            self.assertEqual(second["batch_totals"]["expense"], 62)
+            before = ledger.read_bytes()
+            for command in ("checkup", "group", "month-check"):
+                self.assertTrue(json.loads(run(command))["read_only"])
+            self.assertEqual(ledger.read_bytes(), before)
+
     def test_packaging_rejects_filtered_required_runtime_resource(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "lazy-ledger"

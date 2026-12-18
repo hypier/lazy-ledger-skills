@@ -327,6 +327,87 @@ test('transaction nature and category have separate columns at desktop and narro
   await expect(row.getByText('测试储蓄卡', { exact: true }).filter({ visible: true })).toBeVisible();
 });
 
+test('checkup explains equal-amount account conflicts and incomplete statement coverage', async t => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 850 } });
+  t.after(() => page.close());
+  const before = await ledger();
+  await openMonth(page, '2026-10');
+  await button(page, '对账').click();
+  await page.route('**/api/workbench/checkup?**', async route => {
+    const response = await route.fetch();
+    const report = await response.json();
+    report.groups = [{ code: 'statement_mismatch', count: 1, items: [{
+      detail: '账单第 1 行与流水资金账户不符', action: '请核对扣款账户', ids: ['tx_fixture_01'],
+      facts: { reason: 'account', expected_amount: 12.35, actual_amount: 12.35,
+        expected_flow: { type: 'expense', account_id: 'acc_fixture_credit' },
+        actual_flow: { type: 'expense', account_id: 'acc_fixture_cash' } },
+    }] }];
+    await route.fulfill({ response, json: { ...report, group_count: 1, issue_count: 1 } });
+  });
+  await button(page, '检查账目').click();
+  await expect(page.getByText(/导入时.*支出.*测试信用卡.*当前.*支出.*测试储蓄卡/)).toBeVisible();
+  await expect(page.getByText(/部分账单缺少逐行核对依据/)).toBeVisible();
+  assert.deepEqual(await ledger(), before);
+});
+
+test('temporary grouping distinguishes candidates from spending and reverses changes without saving', async t => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 850 } });
+  t.after(() => page.close());
+  const before = await ledger();
+  await openMonth(page, '2026-11');
+  await button(page, '对账').click();
+  const group = page.getByRole('region', { name: '临时归集' });
+  await button(group, '查看归集建议').click();
+  await field(group, '归集内容').fill('十一月交通');
+  await button(group, '归集').click();
+  await expect(group.getByRole('status')).toContainText('已归入 0 笔');
+  await expect(group).toContainText('个人消费 ¥0.00');
+  const item = group.getByRole('listitem').filter({ hasText: '十一月交通' });
+  await button(item, '排除').click();
+  await button(item, '恢复').click();
+  await expect(group.getByRole('status')).toContainText('待确认 1 笔');
+  await expect(group).toContainText('个人消费 ¥0.00');
+  await button(item, '加入').click();
+  await expect(group).toContainText('个人消费 ¥22.45');
+  await button(item, '排除').click();
+  await expect(group).toContainText('个人消费 ¥0.00');
+  await button(item, '恢复').click();
+  await expect(group).toContainText('个人消费 ¥22.45');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await button(item, '十一月交通 ↗').click();
+  await expect(flow(page).locator('tbody tr')).toHaveCount(1);
+  await expect(flow(page)).toContainText('十一月交通');
+  assert.deepEqual(await ledger(), before);
+});
+
+test('monthly check explains the recorded change, recalculates exclusions, and respects the selected month', async t => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 850 } });
+  t.after(() => page.close());
+  const before = await ledger();
+  await openMonth(page, '2026-11');
+  await button(page, '月度报表').click();
+  const report = page.getByRole('region', { name: '月度支出体检' });
+  await button(report, '查看支出变化').click();
+  const summary = report.getByRole('status');
+  await expect(summary).toContainText('已记录支出');
+  await expect(summary).toContainText('706.00');
+  await expect(report).toContainText('均价');
+  await expect(report).toContainText('覆盖');
+  await report.locator('summary').filter({ hasText: '本期全部流水' }).click();
+  const row = report.getByRole('listitem').filter({ hasText: '十一月交通' });
+  await button(row, '排除').click();
+  await expect(summary).toContainText('728.45');
+  await expect(report).toContainText('已临时排除 1 笔');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await button(row, '恢复').click();
+  await expect(summary).toContainText('706.00');
+  await field(page, '月份').selectOption('2026-10');
+  await button(report, '查看支出变化').click();
+  await expect(summary).toContainText('缺少可比流水');
+  await expect(report).not.toContainText('706.00');
+  assert.deepEqual(await ledger(), before);
+});
+
 test('live workbench records a row, preserves edit fields, rejects stale edits and updates a budget', async t => {
   const page = await browser.newPage();
   const stale = await browser.newPage();
@@ -567,5 +648,89 @@ test('partial reads require a matching book, profile and month, and duplicate ov
   assert.equal(reloaded.revision, before.revision);
   const stale = await request.post(base + '/transactions', { data: { ...batch, text: '早餐 13', allow_duplicate: false } });
   assert.equal((await stale.json()).error, 'stale_revision');
+  assert.deepEqual(await ledger(), before);
+});
+
+test('missing amounts require a separate choice, persist after reload and can be resumed or explicitly skipped', async t => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 850 } });
+  t.after(() => page.close());
+  const before = await ledger();
+  await openMonth(page, '2026-11');
+  await button(page, '记一笔').click();
+  const dialog = page.getByRole('dialog');
+  const input = field(dialog, '一句话记账');
+  for (const phrase of ['分摊早餐12，咖啡忘了多少钱', '早餐12，信用卡还款忘了多少钱', '垫付12，咖啡忘了多少钱']) {
+    await input.fill(phrase);
+    await button(dialog, '预览流水').click();
+    await expect(button(dialog, '确认记入 2 笔')).toBeDisabled();
+    await expect(dialog.getByText(/先记明确/)).toHaveCount(0);
+  }
+  await input.fill('2026-09-08 早餐12，打车36，咖啡忘了多少钱，晚饭忘了多少钱');
+  await button(dialog, '预览流水').click();
+  const first = button(dialog, '先记明确的 2 笔');
+  await expect(first).toBeEnabled();
+  await input.press('Enter');
+  await expect(first).toBeVisible();
+  assert.deepEqual(await ledger(), before);
+  const save = responseFor(page, 'POST', 'transactions');
+  await first.click();
+  const receipt = await (await save).json();
+  assert.deepEqual(receipt.saved_lines, [1, 2]);
+  assert.deepEqual(receipt.pending.map(item => item.line), [3, 4]);
+  assert.equal(receipt.batch_totals.expense, 48);
+  const banner = page.getByRole('region', { name: '待补金额' });
+  await expect(banner).toContainText('2 笔待补金额');
+  await expect(page.getByText(/本批累计支出 ¥48.00/)).toBeVisible();
+  await page.reload();
+  await button(banner, '补填金额').click();
+  const skip = dialog.getByRole('checkbox', { name: '这笔不用记' });
+  await expect(skip).toHaveCount(2);
+  await expect(button(dialog, '确认补记')).toBeDisabled();
+  await skip.last().check();
+  await button(dialog, '返回').click();
+  await expect(banner).toContainText('2 笔待补金额');
+  await button(banner, '补填金额').click();
+  await expect(skip.last()).not.toBeChecked();
+  await field(dialog, '第 3 笔金额').fill('18');
+  const resumed = responseFor(page, 'POST', 'transactions');
+  await button(dialog, '确认补记 1 笔').click();
+  const second = await (await resumed).json();
+  assert.equal(second.continued_from, receipt.operation_id);
+  assert.equal(second.added[0].source, 'text');
+  assert.equal(second.added[0].occurred_at, receipt.pending[0].occurred_at);
+  assert.equal(second.batch_totals.expense, 66);
+  await expect(banner).toContainText('1 笔待补金额');
+  await expect(page.getByText(/本批累计支出 ¥66.00/)).toBeVisible();
+  await expect(banner).toContainText('晚饭');
+  await button(banner, '补填金额').click();
+  await skip.check();
+  await expect(field(dialog, '第 4 笔金额')).toBeDisabled();
+  const skipped = responseFor(page, 'POST', 'transactions');
+  await button(dialog, '确认跳过 1 笔').click();
+  const third = await (await skipped).json();
+  assert.deepEqual(third.skipped_lines, [4]);
+  assert.equal(third.count, 0);
+  await expect(banner).toHaveCount(0);
+  await expect(page.getByText('已跳过 1 笔待补项目。')).toBeVisible();
+  const after = await ledger();
+  assert.equal(after.transactions.length, before.transactions.length + 3);
+  assert.equal(after.revision, before.revision + 3);
+});
+
+test('similar rows prevent saving any part of a batch that also has missing amounts', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const before = await ledger();
+  await openMonth(page, '2026-10');
+  await button(page, '记一笔').click();
+  const dialog = page.getByRole('dialog');
+  await field(dialog, '一句话记账').fill('2026-08-08 早餐12，早餐12，咖啡忘了多少钱');
+  await button(dialog, '预览流水').click();
+  await button(dialog, '先记明确的 2 笔').click();
+  await expect(dialog.getByRole('alert')).toContainText('发现相似流水');
+  await expect(dialog).toContainText('整批尚未保存');
+  await expect(button(dialog, '确实是另一笔')).toHaveCount(0);
+  await button(dialog, '取消').click();
+  await expect(page.getByRole('region', { name: '待补金额' })).toHaveCount(0);
   assert.deepEqual(await ledger(), before);
 });

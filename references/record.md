@@ -8,7 +8,9 @@ Read [bookkeeping-rules.md](bookkeeping-rules.md) for field inference and [habit
 |---|---|
 | One or more events already understood, including different accounts and dates | One `record --items` with the current context token |
 | Simple text needing parser rules | `record --json --text` |
-| Mixed additions and edits, explicit relationships or a saved review step | One reviewed `proposal prepare` and one `proposal commit --receipt` |
+| A missing amount in an otherwise clear group of independent purchases or ordinary income | `record --save-clear` with all original lines |
+| Follow-up amount or a correction to an unchanged ordinary row in the same receipt | `record --resume-operation` with answers or corrections |
+| Other mixed additions and edits, explicit relationships or a saved review step | One reviewed `proposal prepare` and one `proposal commit --receipt` |
 | Hypothetical example or “这种账怎么记” without a write request | Explain the treatment; do not add a row |
 | Parseable but worth checking | `parse --text`, then add |
 | Missing amount without an active user-confirmed fixed-price rule | Ask for the amount |
@@ -29,14 +31,38 @@ keeps `--original` as operation evidence without reinterpreting its numbers.
 ```bash
 "$LEDGER_SKILL_DIR/scripts/ledger" record --json --background-history \
   --expected-revision "$REVISION" --context-token "$WRITE_TOKEN" --operation-id "$REQUEST_ID" \
-  --original "早餐12，打车36，咖啡忘了多少钱" \
-  --items '[{"type":"expense","amount":12,"category":"餐饮","note":"早餐"},{"type":"expense","amount":36,"category":"交通","note":"打车"}]'
+  --save-clear --original "早餐12，打车36，咖啡忘了多少钱" \
+  --items '[{"type":"expense","amount":12,"category":"餐饮","note":"早餐"},{"type":"expense","amount":36,"category":"交通","note":"打车"},{"type":"expense","amount":null,"category":"咖啡茶饮","note":"咖啡"}]'
 ```
 
-Report two saved items totaling 48 and ask for the coffee price. Once known,
-submit only coffee with fresh context and a new ID. Keep related splits
-together until reconciled. A rejected array saves no rows. Submit a confirmed
-duplicate separately. Never apply a duplicate override across a batch.
+Report two saved items totaling 48 and ask for the coffee price. Only use
+`--save-clear` when at least one item is complete and the remaining independent
+items lack only the amount. Keep totals, splits, transfers, reimbursements,
+advances, refunds and uncertain directions together for review. A rejected
+request saves no rows. Submit a confirmed duplicate separately.
+
+For “咖啡18，刚才的车费改成32”, read a fresh `context --task record`.
+Verify the pending coffee in `pending_entries` and the ride in the successful
+receipt. Keep its original `REQUEST_ID`, use the new revision and token, and
+choose a new `NEXT_ID`. Line numbers are one-based positions in the original
+batch, including missing rows. Check `saved_lines` alongside `added`.
+
+```bash
+"$LEDGER_SKILL_DIR/scripts/ledger" record --json --background-history \
+  --expected-revision "$REVISION" --context-token "$WRITE_TOKEN" --operation-id "$NEXT_ID" \
+  --resume-operation "$REQUEST_ID" --answers '[{"line":3,"amount":18}]' \
+  --corrections '[{"line":2,"amount":32}]'
+```
+
+This adds one item, updates one, and reports 62 in `batch_totals.expense`.
+Omit either array if unused. Leave unanswered lines out. Use
+`{"line":3,"skip":true}` only when the user explicitly discards that item.
+Check `pending`, `corrected` and `skipped_lines`. A skip alone has no month
+or balance change. Use the receipt that added a row when correcting its amount
+or category. If the row has changed, is linked, or is imported, inspect its
+current state and use a reviewed correction. Never select a target by recency
+alone. If the user changes the date or account of a pending row, resolve those
+facts separately before writing.
 
 Each item needs `amount` and `type` (expense, income, refund or transfer).
 Optional fields are `date` or `occurred_at`, `account`, `to_account`, `method`,
@@ -160,7 +186,7 @@ transfer accounts), `month` or `months`, `revision` and `history.state`.
 When they match, reply directly. Fetch more data only for missing facts,
 discrepancies or further work. A `replayed` result confirms the earlier
 operation and may omit live balances and snapshot status. A `queued` snapshot
-is still being prepared locally. For `pending`, the financial write is saved.
+is still being prepared locally. For `history.state == pending`, the financial write is saved.
 Retry only `history save`.
 
 Reply briefly with the number of events and amounts by direction, plus any

@@ -268,7 +268,7 @@ AMOUNT_RE = re.compile(
 
 PAID_AMOUNT_RE = re.compile(r"(?:实付(?:金额)?|券后)\s*[为是:：]?\s*$")
 TOTAL_AMOUNT_RE = re.compile(r"(?:合计|一共|总计|总共|共计|共)(?:花了|用了)?\s*[为是:：]?\s*$")
-MISSING_AMOUNT_RE = re.compile(r"(?:忘了|忘记了?|不记得|记不清)(?:花了)?(?:多少(?:钱)?|金额)|金额(?:忘了|不详|待补|待确认)")
+MISSING_AMOUNT_RE = re.compile(r"(?:忘了|忘记了?|不记得|记不清)(?:花了)?(?:多少(?:钱)?|金额)|金额(?:忘了|不详|待补|待确认)|待补金额")
 
 ORIGINAL_PRICE_RE = re.compile(r"原价\s*(?:¥|￥)?\d+(?:\.\d+)?\s*元?")
 

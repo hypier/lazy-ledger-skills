@@ -5,13 +5,13 @@ import { displayMoney } from './money-display.mjs';
 
 export const WorkbenchContext = createContext(null);
 const useWorkbench = () => useContext(WorkbenchContext);
-const types = { expense: '支出', income: '收入', refund: '退款', transfer: '转账', balance_adjustment: '余额调整' };
+export const types = { expense: '支出', income: '收入', refund: '退款', transfer: '转账', balance_adjustment: '余额调整' };
 const fallbackMethods = [
   { id: 'wechat', label: '微信' }, { id: 'alipay', label: '支付宝' }, { id: 'card', label: '信用卡' },
   { id: 'bank', label: '银行卡' }, { id: 'cash', label: '现金' }, { id: 'other', label: '其他' },
 ];
 const numberFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-function money(value, currency) {
+export function money(value, currency) {
   return displayMoney(value == null ? null : numberFormat.format(value), currency);
 }
 const positiveMoney = value => /^\d+(\.\d{1,2})?$/.test(value) && Number(value) > 0;
@@ -425,11 +425,18 @@ const reviewLabels = {
   low_confidence: '分类待确认', category_type_mismatch: '分类与性质需核对', unmatched_refund: '退款待匹配',
   duplicate: '疑似重复', duplicate_suspected: '疑似重复', source_conflict: '来源单号冲突', own_transfer: '可能是账户调拨',
   credit_repayment: '可能是信用卡还款', stale_advance: '待收回垫付', negative_balance: '账户余额待核对',
+  balance_difference: '余额差额待核对', statement_mismatch: '账单与流水不符',
   pending_category: '待分类', outlier: '大额支出', missing_recurring: '定期付款待核对', category_surge: '支出频次变化',
 };
 
 function Checkup() {
   const { data, drilldown, api, refresh } = useWorkbench();
+  const accountName = id => data.options.accounts.find(item => item.id === id)?.name || id || '未指定账户';
+  function flowLabel(flow) {
+    const route = [accountName(flow.account_id)];
+    if (flow.to_account_id) route.push(accountName(flow.to_account_id));
+    return [types[flow.type], route.join(' → ')].filter(Boolean).join(' · ');
+  }
   const [report, setReport] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -450,15 +457,29 @@ function Checkup() {
     {busy ? '检查中…' : report ? '重新检查' : '检查账目'}
   </button>}>
     {error && <p role="alert">{error}</p>}
-    {!report ? <p className="wb-note">按所选月份检查重复、还款、退款和分类，不会改动账本。</p> :
+    {!report ? <p className="wb-note">按所选月份核对账单、余额、重复、还款、退款和分类，不会改动账本。</p> :
       <>
         <p role="status">已检查 {report.coverage.count} 笔流水，{report.issue_count} 项待核实。
           {report.group_count > 0 && '每类列出一项，优先显示前 ' + report.groups.length + ' 类。'}</p>
+        {report.coverage.statements.some(item => !item.line_evidence) &&
+          <p className="wb-note">{report.coverage.scope}</p>}
         <ul className="wb-review">{report.groups.map(group => {
           const item = group.items[0];
+          const facts = item.facts;
           return <li key={group.code}><div>
             <strong>{reviewLabels[group.code] || '待核对'} · {group.count} 项</strong>
+            {item.reopened && <span className="wb-chip">{item.reopened}</span>}
             <p>{item.detail}</p>
+            {group.code === 'balance_difference' && facts && <p>确认日账面 {money(facts.book_balance, data.currency)}，确认余额 {money(facts.reported_balance, data.currency)}。</p>}
+            {group.code === 'statement_mismatch' && facts && <p>
+              {facts.expected_count != null && '原件 ' + facts.expected_count + ' 笔，清单 ' + facts.actual_count + ' 笔。'}
+              {facts.expected_flow && facts.actual_flow &&
+                <>导入时为{flowLabel(facts.expected_flow)}，当前为{flowLabel(facts.actual_flow)}。</>}
+              {facts.expected_amount !== facts.actual_amount && <>
+                {facts.expected_amount != null && '原件金额 ' + money(facts.expected_amount, data.currency) + '。'}
+                {facts.actual_amount != null && '本地金额 ' + money(facts.actual_amount, data.currency) + '。'}
+              </>}
+            </p>}
             {item.if_confirmed && <p>若确认为{group.code === 'duplicate_suspected' ? '多记一笔' : '账户间调拨'}，原流水{types[item.if_confirmed.metric]}将减少 {money(-item.if_confirmed.delta, data.currency)}。</p>}
             <p className="wb-note">{item.action}</p>
             {item.ids.map((id, i) => <LinkButton key={id} onClick={() => drilldown({ id }, 'all')}>
@@ -484,15 +505,15 @@ export function ReviewQueue() {
   </Section>;
 }
 
-function Modal({ title, children }) {
+function Modal({ title, children, busy = false }) {
   const ref = useRef(null);
   const { setEditor } = useWorkbench();
   useEffect(() => {
     ref.current.showModal();
-    ref.current.querySelector('.wb-quick input')?.focus();
+    ref.current.querySelector('.wb-quick input, .wb-pending input')?.focus();
   }, []);
-  return <dialog className="wb-dialog" ref={ref} onCancel={() => setEditor(null)}>
-    <div className="wb-section-head"><h2>{title}</h2><button className="wb-button" type="button" onClick={() => setEditor(null)} aria-label="关闭">×</button></div>
+  return <dialog className="wb-dialog" ref={ref} onCancel={event => busy ? event.preventDefault() : setEditor(null)}>
+    <div className="wb-section-head"><h2>{title}</h2><button className="wb-button" type="button" disabled={busy} onClick={() => setEditor(null)} aria-label="关闭">×</button></div>
     {children}
   </dialog>;
 }
@@ -519,13 +540,14 @@ export function TransactionEditor() {
   const [revision, setRevision] = useState(data.revision);
   const [token, setToken] = useState(data.write_token);
   const [text, setText] = useState('');
-  const [preview, setPreview] = useState(null);
+  const [parsed, setParsed] = useState(null);
+  const preview = parsed?.rows;
   const [duplicates, setDuplicates] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const operation = useRef(null);
   function resetCheck() {
-    setPreview(null);
+    setParsed(null);
     setDuplicates(null);
     setError('');
   }
@@ -545,9 +567,12 @@ export function TransactionEditor() {
   const needsAccounts = preview?.some(item => item.type === 'transfer' &&
     (!item.account || !item.to_account || item.account === item.to_account));
   const ready = !busy && !stale && (quick ? !needsAmount && !needsAccounts : valid && (!row || Object.keys(differences).length > 0));
-  async function save(event, distinct = false) {
+  const partial = parsed?.can_save_clear && needsAmount && !needsAccounts &&
+    preview.every(item => item.amount == null || positiveMoney(String(item.amount)));
+  const clearCount = preview?.filter(item => positiveMoney(String(item.amount))).length;
+  async function save(event, { distinct = false, saveClear = false } = {}) {
     event.preventDefault();
-    if (!ready || (duplicates && !distinct)) return;
+    if (saveClear ? !partial || stale || busy || duplicates : !ready || (duplicates && !distinct)) return;
     setBusy(true);
     setError('');
     if (quick && !preview) {
@@ -555,7 +580,7 @@ export function TransactionEditor() {
         const result = await api('/api/workbench/preview', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }),
         });
-        setPreview(result.rows);
+        setParsed(result);
         setRevision(result.revision);
         setToken(result.write_token);
         if (result.revision !== data.revision || result.write_token !== data.write_token) refresh();
@@ -566,7 +591,7 @@ export function TransactionEditor() {
       }
       return;
     }
-    const fields = row ? differences : quick ? { text } : additions;
+    const fields = row ? differences : saveClear ? { text, save_clear: true } : quick ? { text } : additions;
     const payload = { ...fields, expected_revision: revision };
     if (row && payload.date && row.occurred_at?.length > 10) {
       payload.occurred_at = payload.date + row.occurred_at.slice(10);
@@ -590,7 +615,7 @@ export function TransactionEditor() {
     }
   }
   const title = row ? '编辑流水' : '新增流水';
-  return <Modal title={title}>
+  return <Modal title={title} busy={busy}>
     <form aria-label={title} onSubmit={save}>
       {!row && <div className="wb-quick">
         <label>一句话记账<input placeholder="例如，早餐 12，打车 36" value={text} disabled={busy}
@@ -600,8 +625,8 @@ export function TransactionEditor() {
       </div>}
       {quick ? preview && <ul className="wb-review" aria-label="入账预览">
         {preview.map((item, i) => <li key={i}><div>
-          <strong>{item.advance ? '垫付' : types[item.type]} · {item.merchant || item.category}</strong>
-          <span className="wb-subtext">{[item.occurred_at.slice(0, 10), item.merchant && item.category, item.account || '未指定账户', item.to_account].filter(Boolean).join(' · ')}</span>
+          <strong>{item.advance ? '垫付' : types[item.type]} · {item.merchant || item.note || item.category}</strong>
+          <span className="wb-subtext">{[item.occurred_at.slice(0, 10), item.category, item.account || '未指定账户', item.to_account].filter(Boolean).join(' · ')}</span>
           {item.account_reason && <span className="wb-subtext">{item.account_reason}</span>}
         </div><strong className="wb-number">{item.amount == null ? '缺少金额' : money(item.amount, data.currency)}</strong></li>)}
       </ul> : <div className="wb-form-grid">
@@ -615,7 +640,8 @@ export function TransactionEditor() {
         <label>对方<input value={draft.merchant} onChange={e => change('merchant')(e.target.value)} /></label>
         <label className="wb-form-wide">备注<textarea rows={3} value={draft.note} onChange={e => change('note')(e.target.value)} /></label>
       </div>}
-      {(needsAmount || needsAccounts) && <p role="alert" className="wb-status wb-error">
+      {partial ? <p className="wb-note">可以补全金额后一起记，或先记金额明确的 {clearCount} 笔。其余 {preview.length - clearCount} 笔留在待补金额里。</p>
+        : (needsAmount || needsAccounts) && <p role="alert" className="wb-status wb-error">
         {needsAmount && '请补充金额。'}{needsAccounts && '转账请写清转出和转入账户。'}
       </p>}
       {(error || stale) && <p role="alert" className="wb-status wb-error">
@@ -623,7 +649,7 @@ export function TransactionEditor() {
       </p>}
       {duplicates && <div className="wb-status">
         {duplicates.map(item => <p key={item.id}>{dateLabel(item.occurred_at)} · {item.merchant || item.category} · {money(item.amount, data.currency)} {item.account}</p>)}
-        {preview?.length > 1 && <p>请从输入中移除已记的内容。若确实是两笔，请单独录入相似的那笔。</p>}
+        {preview?.length > 1 && <p>整批尚未保存。请核对账本和输入中的相似记录，确实不同的请单独录入。</p>}
       </div>}
       <div className="wb-dialog-actions">
         <button type="button" className="wb-button" disabled={busy} onClick={() => setEditor(null)}>
@@ -633,9 +659,91 @@ export function TransactionEditor() {
           event.preventDefault();
           resetCheck(); setRevision(data.revision); setToken(data.write_token);
         }}>保留草稿，重新核对</button> : duplicates ? !(preview?.length > 1) &&
-          <button type="button" className="wb-primary" disabled={!ready} onClick={event => save(event, true)}>确实是另一笔</button> :
+          <button type="button" className="wb-primary" disabled={!ready} onClick={event => save(event, { distinct: true })}>确实是另一笔</button> :
+          partial ? <button type="button" className="wb-primary" disabled={busy}
+            onClick={event => save(event, { saveClear: true })}>先记明确的 {clearCount} 笔</button> :
           <button type="submit" className="wb-primary" disabled={!ready}>{busy ? '处理中…' :
             quick ? preview ? '确认记入 ' + preview.length + ' 笔' : '预览流水' : '保存流水'}</button>}
+      </div>
+    </form>
+  </Modal>;
+}
+
+export function PendingEntries() {
+  const { data, setEditor } = useWorkbench();
+  if (!data?.pending_entries?.length) return null;
+  return <section aria-label="待补金额" className="wb-status">
+    {data.pending_entries.map(({ operation_id, pending }) => <div key={operation_id} className="wb-pending-row">
+      <div><strong>{pending.length} 笔待补金额</strong>
+        <p className="wb-subtext">{pending[0].occurred_at.slice(0, 10)} · {pending[0].note || pending[0].merchant}{pending.length > 1 && ' 等'}</p>
+      </div>
+      <button type="button" className="wb-button" onClick={() => setEditor({ kind: 'resume', operation_id })}>补填金额</button>
+    </div>)}
+  </section>;
+}
+
+export function PendingEditor() {
+  const { data, edit, setEditor, submit } = useWorkbench();
+  const items = data.pending_entries.find(item => item.operation_id === edit.operation_id)?.pending || [];
+  const [amounts, setAmounts] = useState({});
+  const [skips, setSkips] = useState({});
+  const [token, setToken] = useState(data.write_token);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const operation = useRef(null);
+  const answers = items.filter(({ line }) => skips[line] || amounts[line])
+    .map(({ line }) => skips[line] ? { line, skip: true } : { line, amount: amounts[line] });
+  const skipped = answers.filter(item => item.skip).length;
+  const count = answers.length - skipped;
+  const confirm = [count && '补记 ' + count + ' 笔', skipped && '跳过 ' + skipped + ' 笔'].filter(Boolean).join('，');
+  const ready = !busy && answers.length > 0 && answers.every(item => item.skip || positiveMoney(item.amount));
+  const stale = token !== data.write_token;
+  async function save(event) {
+    event.preventDefault();
+    if (!ready || stale) return;
+    const key = JSON.stringify(answers);
+    if (operation.current?.key !== key) operation.current = { key, id: crypto.randomUUID() };
+    setBusy(true);
+    setError('');
+    try {
+      await submit('/api/workbench/transactions', 'POST', {
+        resume_operation: edit.operation_id, answers, operation_id: operation.current.id,
+        context_token: token, expected_revision: data.revision,
+      });
+    } catch (err) {
+      if (err.code === 'likely_duplicate') {
+        const match = err.candidates[0];
+        setError('本次未保存。发现相似流水 ' + dateLabel(match.occurred_at) + ' ' +
+          (match.merchant || match.category) + ' ' + money(match.amount, data.currency) + '。请核对后再决定是否跳过。');
+      } else setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Modal title="补填金额" busy={busy}>
+    <form className="wb-pending" onSubmit={save}>
+      {items.map(item => <div key={item.line} className="wb-pending-item">
+        <label>
+          <strong>{item.note || item.merchant}</strong>
+          <span>{[item.occurred_at.slice(0, 10), types[item.type], item.category, item.account].filter(Boolean).join(' · ')}</span>
+          <input type="number" min="0.01" step="0.01" inputMode="decimal" placeholder="填写金额" disabled={busy || !!skips[item.line]}
+            aria-label={'第 ' + item.line + ' 笔金额'} value={amounts[item.line] || ''}
+            onChange={event => { setError(''); setAmounts({ ...amounts, [item.line]: event.target.value }); }} />
+        </label>
+        <label className="wb-skip"><input type="checkbox" disabled={busy} checked={!!skips[item.line]}
+          onChange={event => { setError(''); setSkips({ ...skips, [item.line]: event.target.checked }); }} />这笔不用记</label>
+      </div>)}
+      {skipped > 0 && <p className="wb-note">勾选的项目会从待补列表移除，不生成流水。</p>}
+      {items.length > 1 && <p className="wb-note">留空且未勾选的项目可以下次再填。</p>}
+      {!items.length ? <p role="status">这些项目已处理，请回到流水核对。</p>
+        : (error || stale) && <p role="alert" className="wb-status wb-error">{error || '账本已更新，请重新核对剩余项目。'}</p>}
+      <div className="wb-dialog-actions">
+        <button type="button" className="wb-button" disabled={busy} onClick={() => setEditor(null)}>返回</button>
+        {!!items.length && (stale ? <button type="button" className="wb-primary" onClick={event => {
+          event.preventDefault(); setError(''); setToken(data.write_token);
+        }}>已核对剩余项目</button> : <button type="submit" className="wb-primary" disabled={!ready}>
+          {busy ? '处理中…' : confirm ? '确认' + confirm : '确认补记'}
+        </button>)}
       </div>
     </form>
   </Modal>;

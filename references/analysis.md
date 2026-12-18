@@ -32,6 +32,13 @@ limits and unresolved items before inferring a trend. A null delta means
 insufficient evidence. Use `--details` to inspect rows and repeat `--exclude ID`
 to answer a temporary what-if question without altering any record.
 
+Use `comparison.explanation` when available. Start with its summary and
+the largest relevant driver. The count effect holds last period's average
+constant. The remaining change is the average effect. These are arithmetic
+contributions. A change in the mix of purchases can also change the average.
+Follow `flagged_ids` and the coverage warnings before drawing conclusions.
+One-off and category breakdowns describe the same spending, so never add them.
+
 Help the user understand the month's financial situation and what shaped it.
 Start with a small set of meaningful conclusions, then show the evidence. Choose
 the dimensions that matter in this month's records: income concentration,
@@ -61,7 +68,10 @@ matters, which evidence supports it, and what cannot yet be concluded.
 
 ## Collect related transactions
 
-Run `ledger group` for suggested tags, members and recurring merchants.
+Run `ledger group` for suggested trips, locations, tags, members and recurring
+merchants. For a suggested time window, pass its `start`, `end` and filter
+back together. Separate visits to the same place may have different purposes.
+Proximity in time or location can suggest a candidate but cannot confirm it.
 Use `--tag`, `--merchant`, `--member` or `--query` to collect an event. Narrow
 the seed rows with `--month YYYY-MM` or `--start YYYY-MM-DD --end YYYY-MM-DD`.
 For example, `ledger group --query 出差 --month 2026-10` collects exact tags

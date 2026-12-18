@@ -96,6 +96,11 @@ def _apply(result, operations):
     return result
 
 
+def _skipped_lines(ledger, operation_id):
+    receipt = ledger.get("operations", {}).get(operation_id, {}).get("result", {})
+    return receipt.get("skipped_lines", []) if receipt.get("continued_from") else []
+
+
 def prepare(path, request, *, persist=True, expected_context=None):
     ledger = repository.load(path, create=False)
     if expected_context is not None and context_token(ledger) != expected_context:
@@ -144,6 +149,8 @@ def prepare(path, request, *, persist=True, expected_context=None):
                 "reason": request["reason"], "operations": operations, "evidence": request.get("evidence", {}),
                 "undo_of": request.get("undo_of"), "created_at": now_iso(),
                 "preview": {"before_count": before_count, "after_count": len(ledger["transactions"])}}
+    if request.get("undo_of") and (skipped := _skipped_lines(ledger, request["undo_of"])):
+        proposal["preview"]["reopen_skipped_lines"] = skipped
     proposal["digest"] = repository.fingerprint(proposal)
     if persist:
         target = runtime_dir(path) / "work" / "proposals" / (proposal["id"] + ".json")
@@ -186,12 +193,22 @@ def commit(path, proposal, *, receipt_details=False):
             return {**previous["result"], "replayed": True} if receipt_details else previous["result"]
         if proposal["context"] != context_token(ledger):
             raise ValueError("Proposal context is stale; regenerate it")
-        if not proposal["operations"]:
+        reopen = proposal.get("undo_of") and _skipped_lines(ledger, proposal["undo_of"])
+        if not proposal["operations"] and not reopen:
             return {"operation_id": proposal["id"], "revision": ledger["revision"], "changed": 0, "saved": False}
         result = _apply(ledger, proposal["operations"])
+        if proposal.get("undo_of"):
+            touched = [op.get(side) for op in proposal["operations"]
+                       if op["collection"] == "transactions" for side in ("before", "after")]
+            if touched:
+                from .habits import rebuild_learned_habits
+                rebuild_learned_habits(result, affected_rows=touched)
         details = _transaction_receipt(result, proposal["operations"]) if receipt_details else {}
         receipt = {"operation_id": proposal["id"], "revision": ledger["revision"] + 1,
                    "changed": len(proposal["operations"]), "saved": True}
+        if reopen:
+            receipt["reopened_skips_for"] = proposal["undo_of"]
+            receipt["reopened_lines"] = reopen
         result.setdefault("operations", {})[proposal["id"]] = {"request_hash": digest, "result": receipt}
         result.operation = {"id": proposal["id"], "reason": proposal["reason"],
                             "evidence": proposal["evidence"], "undo_of": proposal.get("undo_of")}
@@ -204,7 +221,7 @@ def commit(path, proposal, *, receipt_details=False):
 def undo(path, operation_id, *, apply=False):
     ledger = repository.load(path, create=False)
     change = next((c for c in ledger.get("changes", []) if c.get("id") == operation_id), None)
-    if not change or not change.get("changes"):
+    if not change or not (change.get("changes") or _skipped_lines(ledger, operation_id)):
         raise ValueError("No row change to undo for that operation")
     if any(c.get("undo_of") == operation_id for c in ledger.get("changes", [])):
         raise ValueError("Operation was already undone")

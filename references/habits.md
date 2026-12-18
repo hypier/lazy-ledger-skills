@@ -33,6 +33,12 @@ a legacy derived Markdown export; that file is never the authority for rules.
 Observations may suggest a question or a clearly marked candidate note, but must
 not overwrite confirmed rules.
 
+A write receipt can return `category_suggestions` after consistent explicit
+choices on at least two different transactions. Inspect the evidence IDs.
+Offer the category alone if useful. Save it with `habit set --phrase PHRASE
+--category CATEGORY` only after the user authorizes the rule. Dismissed
+suggestions must not change the profile, account or price.
+
 ## Learn from conversation
 
 Notice reusable information during recording, import review, corrections and

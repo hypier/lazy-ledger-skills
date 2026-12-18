@@ -23,6 +23,8 @@ def context(path, task):
                     "status": history.sync_status(path), "snapshot_pending": history.pending(path)},
             "needs_setup": ["git_preference"] if ledger.get("git_preference", "undecided") == "undecided" else []}
     if task == "record":
+        from ..services.continuations import pending_entries
+        result["pending_entries"] = pending_entries(ledger)
         result["write_token"] = repository.write_token(ledger)
         # Only an explicit archive boundary may shorten unstructured user notes.
         # The complete document, including any archive, still binds the write.

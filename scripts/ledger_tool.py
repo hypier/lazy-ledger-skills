@@ -90,6 +90,14 @@ def build_parser():
     p_record.add_argument("--items", type=json.loads, default=argparse.SUPPRESS,
                           help="Resolved JSON array of independent transactions, without reparsing text")
     p_record.add_argument("--original", default=argparse.SUPPRESS, help="Original evidence for --items")
+    p_record.add_argument("--save-clear", action="store_true", default=argparse.SUPPRESS,
+                          help="Save independent complete rows and retain the missing amounts in this receipt")
+    p_record.add_argument("--resume-operation", default=argparse.SUPPRESS,
+                          help="Target an earlier record receipt by operation ID")
+    p_record.add_argument("--answers", type=json.loads, default=argparse.SUPPRESS,
+                          help="JSON array of missing amounts by original 1-based line")
+    p_record.add_argument("--corrections", type=json.loads, default=argparse.SUPPRESS,
+                          help="JSON array of amount or category corrections by original 1-based line")
     p_record.add_argument("--background-history", action="store_true",
                           help="Durably queue a local snapshot and return before Git finishes")
     p_record.add_argument("--allow-duplicate", action="store_true")

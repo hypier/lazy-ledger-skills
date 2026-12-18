@@ -4,10 +4,12 @@ import { createLibrary, defineComponent, Renderer } from '@openuidev/react-lang'
 import { z } from 'zod/v4';
 import layout from './workbench.openui';
 import { MonthlyDashboard } from './workbench-monthly.jsx';
+import { MonthCheck, TemporaryGroup } from './workbench-insights.jsx';
 import {
   WorkbenchContext, AccountPage, Balances, Budgets, CategoryReport, ImportCoverage,
   MemberIncome, MonthlyReport, MonthlyBill, Overview, ReconcilePage, Reports, ReviewQueue, Summary,
   TransactionPage, TransferReport, TransferSummary, TransactionEditor, BudgetEditor, WorkSummary,
+  money, PendingEditor, PendingEntries,
 } from './workbench-panels.jsx';
 
 const tabs = [
@@ -54,9 +56,11 @@ function Workbench({ pages, renderNode }) {
       {loading && <p className="wb-status" role="status">正在载入账本…</p>}
       {status && <p className="wb-status wb-success" role="status">{status}</p>}
       {error && <p className="wb-status wb-error" role="alert">{error} <button type="button" className="wb-link" onClick={refresh}>重新载入</button></p>}
+      <PendingEntries />
       {data && reportMatches && renderNode(pages[active])}
     </main>
     {edit?.kind === 'budget' ? <BudgetEditor key={edit.row?.id || 'budget'} />
+      : edit?.kind === 'resume' ? <PendingEditor key={edit.operation_id} />
       : edit && <TransactionEditor key={edit.row?.id || 'new'} />}
   </div>;
 }
@@ -89,6 +93,7 @@ components = [
     section('MonthlyReport', MonthlyReport), section('MonthlyBill', MonthlyBill), defineComponent({ name: 'CategoryReport', description: 'Income or expense categories', props: z.object({ kind: z.enum(['income', 'expense']) }), component: ({ props }) => <CategoryReport kind={props.kind} /> }),
     section('TransferReport', TransferReport), section('Balances', Balances), section('Budgets', Budgets),
     section('ImportCoverage', ImportCoverage), section('ReviewQueue', ReviewQueue), section('WorkSummary', WorkSummary),
+    section('MonthCheck', MonthCheck), section('TemporaryGroup', TemporaryGroup),
 ];
 const library = createLibrary({ root: 'Workbench', components });
 
@@ -99,8 +104,23 @@ async function api(path, options) {
   let message = payload.error || '操作失败，请重试。';
   if (payload.error === 'stale_revision') message = '账本已更新，请重新核对后保存。';
   if (payload.error === 'likely_duplicate') message = '发现相似流水，本次尚未保存。';
+  if (payload.error === 'Cannot analyze a future month') message = '请选择本月或已结束的月份。';
   if (message.startsWith('Multiple amounts found')) message = '有多个金额，请用逗号分开每笔交易。';
   throw Object.assign(new Error(message), { code: payload.error, candidates: payload.candidates });
+}
+
+function receiptMessage(receipt, kind, currency) {
+  if (kind === 'budget') return '预算已保存。';
+  if (kind === 'edit') return '流水已更新。';
+  if (receipt.replayed) return '已核实原记录，没有重复保存。';
+  let message = receipt.count ? (kind === 'resume' ? '已补记 ' : '已保存 ') + receipt.count + ' 笔流水。' : '';
+  if (receipt.skipped_lines?.length) message += '已跳过 ' + receipt.skipped_lines.length + ' 笔待补项目。';
+  if (receipt.count && receipt.batch_totals) {
+    const parts = [['expense', '支出'], ['income', '收入']].filter(([key]) => receipt.batch_totals[key] > 0)
+      .map(([key, label]) => label + ' ' + money(receipt.batch_totals[key], currency));
+    if (parts.length) message += '本批累计' + parts.join('，') + '。';
+  }
+  return message;
 }
 
 function App() {
@@ -210,11 +230,10 @@ function App() {
     try {
       const receipt = await api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       setEditor(null);
-      const message = method === 'PATCH' ? '流水已更新。' : edit.kind === 'budget' ? '预算已保存。' :
-        receipt.replayed ? '已核实原记录，没有重复保存。' : '已保存 ' + receipt.count + ' 笔流水。';
+      const message = receiptMessage(receipt, edit.kind, data.currency);
       const history = receipt.history?.state;
       setStatus(message + (history === 'pending' ? ' 本地快照待重试，无需再次记账。' : history === 'queued' ? ' 本地快照已排队。' : ''));
-      if (edit.kind === 'new') {
+      if (edit.kind === 'new' || (edit.kind === 'resume' && receipt.count)) {
         resetFilters();
         chooseMonth(receipt.months?.length > 1 ? 'all' : receipt.month?.key || payload.date?.slice(0, 7) || '');
         navigate('transactions');

@@ -9,9 +9,10 @@
 | 要做的事 | 入口 | 结果 |
 |---|---|---|
 | 记一笔或一组 | 工作台「记一笔」或 [`record --items`](references/record.md) | 逐笔校验、一次提交，返回金额、余额及快照状态 |
-| 检查已有账目 | `scripts/ledger checkup` | 优先展示三类待核问题，加 `--details` 查看相关流水 |
-| 归集出差支出 | `scripts/ledger group --query 出差` | 列出已归集、待确认、垫付和未收回金额 |
-| 查看月度支出 | `scripts/ledger month-check` | 比较同期支出，列出主要变化、退款、预算和资料缺口 |
+| 一组里有几笔忘了金额 | 工作台「记一笔」或 [`record --save-clear`](references/record.md) | 先记独立、明确的几笔。刷新后仍可逐笔补金额，或明确跳过 |
+| 检查已有账目 | 工作台「对账」或 `scripts/ledger checkup` | 优先展示三类待核问题，包括有依据的账单差异和余额差异。加 `--details` 查看相关流水 |
+| 归集出差支出 | 「对账」里的「临时归集」或 `scripts/ledger group` | 从行程、地点、商户等线索找候选，只统计已确认的流水，分列垫付和待收回金额 |
+| 查看月度支出 | 「月度报表」里的「月度支出体检」或 `scripts/ledger month-check` | 对比同期，解释次数、均价和一次性开销的影响，查看待核明细或临时排除某笔 |
 
 后三项只读。用 `--month YYYY-MM` 限定月份，用 `group` 或 `month-check` 的 `--exclude 流水ID` 临时排除一笔。普通记账可加 `--background-history`，本地快照完成前回执显示 `queued`。已启用的写后同步方式保持不变，详见[历史与恢复](references/history.md)。
 

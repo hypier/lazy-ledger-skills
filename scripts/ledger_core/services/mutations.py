@@ -9,11 +9,12 @@ from ledger_core.domain.model import now_iso, default_currency, ledger_preferenc
 from ledger_core.domain.metrics import month_key, category_entries
 from ledger_core.domain.money import decimal_amount
 from ledger_core.storage import repository
+from ledger_core.services import continuations
 
 from ledger_core.domain.vocabulary import (INCOME_ONLY_CATEGORIES, VALID_ACCOUNT_TYPES, VALID_METHODS, VALID_TYPES)
 from ledger_core.services.analysis import (affected_balances, link_unmatched_refunds, month_snapshot, settle_advances)
 from ledger_core.services.common import (account_names, coerce_tags, find_account, find_transaction, learn_merchant_category, load_ledger, mutating, parse_when, payload_from_proposal, save_ledger, tx_sort_key, validate_category, validate_confidence, validate_month)
-from ledger_core.services.habits import (ensure_habits, find_habit, learn_habits_from_transaction, refresh_usage_profile, seed_habits_if_needed, upsert_habit, write_habit_memory)
+from ledger_core.services.habits import (category_suggestions, ensure_habits, find_habit, learn_habits_from_transaction, rebuild_learned_habits, refresh_usage_profile, seed_habits_if_needed, upsert_habit, write_habit_memory)
 from ledger_core.services.interpretation import (likely_duplicate_candidates, merge_overrides, parse_text_transactions)
 from ledger_core.services.presentation import (default_bill_month, find_bill)
 
@@ -45,6 +46,8 @@ def _resolved_items(args):
         if not isinstance(item, dict) or set(item) - fields or not {"type", "amount"} <= item.keys():
             raise SystemExit(f"Item {index} needs type, amount and supported fields only")
         for key, value in item.items():
+            if key == "amount" and value is None and getattr(args, "save_clear", False):
+                continue
             valid = (str, int, float) if key in {"confidence", "amount"} else (str,)
             if key == "tags" and isinstance(value, list) and all(isinstance(t, str) for t in value):
                 continue
@@ -70,6 +73,8 @@ def _resolved_items(args):
 def add_to_ledger(args, ledger):
     """Add and save using the calling command's locked ledger."""
     operation_id = getattr(args, "operation_id", None)
+    partial = getattr(args, "save_clear", False)
+    parent = getattr(args, "resume_operation", None)
     request = {k: v for k, v in vars(args).items() if k not in {
         "func", "ledger", "json", "command", "expected_revision", "operation_id", "context_token", "background_history"}}
     request_hash = repository.fingerprint(request)
@@ -77,7 +82,13 @@ def add_to_ledger(args, ledger):
         receipt = ledger["operations"][operation_id]
         if receipt["request_hash"] != request_hash:
             raise SystemExit("Operation ID already used with different input")
-        return {**receipt["result"], "replayed": True}
+        result = {**receipt["result"], "replayed": True}
+        if "batch_totals" in result:
+            root = result.get("continued_from") or operation_id
+            result["batch_totals"] = continuations.batch_totals(ledger, [], root)
+            result["pending"] = next((e["pending"] for e in continuations.pending_entries(ledger)
+                                      if e["operation_id"] == root), [])
+        return result
     expected = getattr(args, "expected_revision", None)
     if expected is not None and ledger["revision"] != expected:
         raise SystemExit("Stale proposal revision; reload context")
@@ -86,8 +97,14 @@ def add_to_ledger(args, ledger):
     ledger.background_history = getattr(args, "background_history", False)
     if hasattr(args, "original") and not hasattr(args, "items"):
         raise SystemExit("--original requires --items")
-    seed_habits_if_needed(ledger)
-    if hasattr(args, "items"):
+    if partial or any(hasattr(args, key) for key in ("resume_operation", "answers", "corrections")):
+        continuations.validate_request(args)
+    if not parent:
+        seed_habits_if_needed(ledger)
+    corrections, skipped = [], []
+    if parent:
+        parent, indexed, pending, corrections, skipped = continuations.resume(ledger, args)
+    elif hasattr(args, "items"):
         proposals = _resolved_items(args)
     elif args.text:
         proposals = parse_text_transactions(
@@ -95,7 +112,7 @@ def add_to_ledger(args, ledger):
             ledger=ledger,
             currency=args.currency or ledger.get("currency"),
             source=args.source,
-            require_amount=args.amount is None,
+            require_amount=args.amount is None and not partial,
         )
         if len(proposals) > 1 and args.amount is not None:
             raise SystemExit("A single --amount cannot override multiple transactions")
@@ -143,27 +160,43 @@ def add_to_ledger(args, ledger):
                 "advance": getattr(args, "advance", None),
             }
         ]
-    if not proposals:
+    if partial:
+        indexed, pending = continuations.separate(ledger, args.text or args.original, proposals, args.source)
+    elif not parent:
+        indexed = list(enumerate(proposals, 1))
+    if not indexed and not corrections and not skipped:
         raise SystemExit("At least one transaction is required")
-    if args.allow_duplicate and len(proposals) != 1:
+    if args.allow_duplicate and len(indexed) != 1:
         raise SystemExit("Confirm a duplicate on a single item only")
     added = []
     before = {}
-    for index, proposal in enumerate(proposals):
+    replaced = []
+    for corrected in corrections:
+        month = month_key(corrected["occurred_at"])
+        if month not in before:
+            before[month] = month_snapshot(ledger, month)["totals"]
+        index, old = find_transaction(ledger, corrected["id"])
+        replaced.append(old)
+        ledger["transactions"][index] = corrected
+    for line, proposal in indexed:
         if proposal.get('amount') in (None, ''):
             from ledger_core.storage.documents import atomic_write_json
             from ledger_core.services.profile import runtime_dir
             atomic_write_json(runtime_dir(args.ledger)/'work'/'drafts'/(request_hash+'.json'),
                               {'version':1, 'reason':'missing_amount', 'request':request, 'candidate':proposal})
-        tx = payload_from_proposal(ledger, proposal, args, tx_id=args.id if index == 0 else None)
+        tx_id = (continuations.answer_id(ledger, parent, line, proposal["occurred_at"]) if parent
+                 else args.id if line == 1 else None)
+        tx = payload_from_proposal(ledger, proposal, args, tx_id=tx_id)
         tx["field_evidence"] = {}
-        item = args.items[index] if hasattr(args, "items") else None
-        evidence = {"operation_id": operation_id, "item": index + 1} if item else args.text or request
+        item = args.items[line - 1] if hasattr(args, "items") else None
+        evidence = {"operation_id": parent or operation_id, "item": line} if item or parent else args.text or request
         for field in ("amount", "type", "category", "merchant", "occurred_at", "account_id", "to_account_id"):
             if tx.get(field) is None:
                 continue
             key = {"account_id": "account", "to_account_id": "to_account"}.get(field, field)
-            if item:
+            if parent:
+                kind = "user" if key == "amount" else "continued"
+            elif item:
                 kind = "interpreted" if key in item or (key == "occurred_at" and "date" in item) else "default"
             elif getattr(args, key, None) is not None or (key == "occurred_at" and args.date):
                 kind = "user"
@@ -171,7 +204,8 @@ def add_to_ledger(args, ledger):
                 kind = "confirmed_rule"
             else:
                 kind = "parsed_text" if args.text else "default"
-            tx["field_evidence"][field] = {"kind": kind, "value": tx[field], "input": evidence,
+            reference = {"operation_id": operation_id, "item": line} if parent and key == "amount" else evidence
+            tx["field_evidence"][field] = {"kind": kind, "value": tx[field], "input": reference,
                                            "profile_token": getattr(ledger, "profile_token", None)}
         if any(isinstance(row, dict) and row.get("id") == tx["id"] for row in ledger["transactions"]):
             raise SystemExit(f"Transaction id already exists: {tx['id']}")
@@ -188,15 +222,26 @@ def add_to_ledger(args, ledger):
             learn_merchant_category(ledger, tx.get("merchant"), tx.get("category"))
         learn_habits_from_transaction(ledger, tx)
         added.append(tx)
-    ledger["transactions"].sort(key=tx_sort_key, reverse=True)
-    refresh_usage_profile(ledger, force=True)
+    if added:
+        ledger["transactions"].sort(key=tx_sort_key, reverse=True)
+    if corrections:
+        rebuild_learned_habits(ledger, affected_rows=replaced + corrections)
+    elif added:
+        refresh_usage_profile(ledger, force=True)
     # Link refunds that now have a confident counterpart, so the relation is
     # persisted rather than merely suppressing a warning.
     refund_links = link_unmatched_refunds(ledger, ledger["transactions"], added)
     # Settle an open advance when the reimbursement that pays it back arrives.
-    advance_settlements = settle_advances(ledger, ledger["transactions"], added)
-    months = [month_snapshot(ledger, key) for key in dict.fromkeys(month_key(tx["occurred_at"]) for tx in added)]
-    payload = {"added": added, "count": len(added), "month": months[0]}
+    # A partial receipt authorizes independent rows only, never a settlement of an older advance.
+    advance_settlements = [] if partial or parent else settle_advances(ledger, ledger["transactions"], added)
+    affected = added + corrections
+    months = [month_snapshot(ledger, key) for key in dict.fromkeys(month_key(tx["occurred_at"]) for tx in affected)]
+    payload = {"added": added, "count": len(added), "month": months[0] if months else None}
+    if partial or parent:
+        payload.update(saved_lines=[line for line, _ in indexed], pending=pending,
+                       batch_totals=continuations.batch_totals(ledger, added, parent))
+        if parent:
+            payload.update(continued_from=parent, corrected=corrections, skipped_lines=skipped)
     if before:
         payload["before"] = before[months[0]["key"]]
     if len(months) > 1:
@@ -205,15 +250,17 @@ def add_to_ledger(args, ledger):
         payload["refund_links"] = refund_links
     if advance_settlements:
         payload["advance_settlements"] = advance_settlements
-    used = [item.get("_habit") for item in proposals if item.get("_habit")]
+    used = [item["_habit"] for _, item in indexed if item.get("_habit")]
     if used:
         payload["used_habits"] = used
     if operation_id:
         payload["operation_id"] = operation_id
         ledger.setdefault("operations", {})[operation_id] = {"request_hash": request_hash, "result": payload}
+    suggestions = category_suggestions(ledger, transaction_ids=[row["id"] for row in affected])
     save_ledger(args.ledger, ledger)
-    return {**payload, "revision": ledger["revision"], "balances": affected_balances(ledger, added),
-            "history": getattr(ledger, "history_status", {"state": "disabled"})}
+    return {**payload, "revision": ledger["revision"], "balances": affected_balances(ledger, affected),
+            "history": getattr(ledger, "history_status", {"state": "disabled"}),
+            **({"category_suggestions": suggestions} if suggestions else {})}
 
 
 @mutating

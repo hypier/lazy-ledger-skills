@@ -94,10 +94,14 @@ All roles share [ledger-schema.md](references/ledger-schema.md),
   may stay unassigned. Transfers require two known accounts.
 - Submit already understood events in one `record --items` call with the
   original evidence, revision, context token, unique operation ID,
-  `--background-history --json`. Keep an unresolved independent row in
-  conversation and ask only for its missing fact. Retry identical requests
-  with the same ID. Check the receipt using [record.md](references/record.md).
-  Keep the returned row IDs for follow-up corrections.
+  `--background-history --json`. If some independent purchases or ordinary
+  income lack only amounts, keep their positions with `amount: null` and use
+  `--save-clear`. Ask only for the missing facts. Keep related events together.
+  Retry identical requests with the same ID. Check [record.md](references/record.md).
+- Keep the successful receipt for “刚才那笔”. Match pending amounts against
+  `pending_entries` in fresh record context. Use `--resume-operation` with the
+  original receipt ID and a new write ID. Never resubmit completed lines.
+  Ask which row if the reference is ambiguous.
 - Correct a transaction without turning the correction into a lasting habit.
   Use `prefer`, `habit set`, or `profile apply` only for an explicit user rule.
 - During bookkeeping conversations, notice potentially recurring practices and

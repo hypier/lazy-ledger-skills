@@ -1,13 +1,14 @@
 """Confirmed habit application and derived observations."""
 import re
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from ledger_core.storage.documents import write_text_secure
 from ledger_core.domain.model import now_iso, ledger_preferences
 from ledger_core.domain.metrics import account_balances
 from ledger_core.domain.semantics import counts_as
+from ledger_core.domain.sources import category_confirmed, source_ids
 from ledger_core.storage import repository
 from ledger_core.services.profile import active_rule, unconfirmed_legacy_rule
 
@@ -77,6 +78,61 @@ def habit_phrases_from_tx(tx):
         if phrase in blob and phrase not in phrases:
             phrases.append(phrase)
     return phrases
+
+
+def category_suggestions(ledger, *, transaction_ids=None, limit=3):
+    """Offer category-only rules. Replaying a rule is not a new user choice."""
+    requested = None if transaction_ids is None else set(transaction_ids)
+    if limit <= 0 or (requested is not None and not requested):
+        return []
+    prefs = ledger.get("preferences", {})
+    aliases = prefs.get("merchant_aliases", {})
+    reserved = set(prefs.get("merchant_categories", {}))
+    reserved.update(h.get("phrase") for h in ledger.get("habits", [])
+                    if isinstance(h, dict) and h.get("source") == "manual")
+    reserved = {aliases.get(name, name) for name in reserved}
+
+    def choice(tx):
+        if (not category_confirmed(tx) or tx["field_evidence"]["category"]["kind"] == "confirmed_rule"
+                or not counts_as(tx, "expense") or tx.get("advance") or not tx.get("id")):
+            return None
+        merchant = str(tx.get("merchant") or "").strip()
+        phrase = str(aliases.get(merchant, merchant) or "").strip()
+        if not phrase:
+            # The category itself must not be used as evidence for the trigger.
+            hits = [word for word in HABIT_PHRASES if word in str(tx.get("note") or "")]
+            phrase = hits[0] if len(hits) == 1 else ""
+        if (not is_learnable_phrase(phrase) or len(phrase) < 2 or phrase.isnumeric()
+                or phrase in reserved):
+            return None
+        return phrase
+
+    rows = ledger.get("transactions", [])
+    triggers = None
+    if requested is not None:
+        triggers = {choice(tx) for tx in rows if tx.get("id") in requested} - {None}
+        if not triggers:
+            return []
+    groups = defaultdict(dict)
+    for tx in rows:
+        phrase = choice(tx)
+        if phrase and (triggers is None or phrase in triggers):
+            groups[phrase][tx["id"]] = tx
+
+    suggestions = []
+    for phrase, choices in groups.items():
+        categories = {tx["category"] for tx in choices.values()}
+        if len(choices) < 2 or len(categories) != 1 or categories & {"其他", "收入", "转账"}:
+            continue
+        references = [ref for tx in choices.values() for ref in source_ids(tx)]
+        if len(set(references)) != len(references):
+            continue  # One purchase may have been recorded twice.
+        category = next(iter(categories))
+        latest = sorted(choices, key=lambda key: (choices[key].get("occurred_at", ""), key), reverse=True)
+        suggestions.append({"phrase": phrase, "category": category, "count": len(choices),
+                            "evidence_ids": latest[:3],
+                            "reason": f"你已为“{phrase}”的 {len(choices)} 笔消费确认“{category}”，可只记住分类。"})
+    return sorted(suggestions, key=lambda item: (-item["count"], item["phrase"]))[:limit]
 
 
 def habit_match_score(habit, text, merchant=None):
@@ -475,19 +531,23 @@ def prune_noisy_learned_habits(ledger):
     return changed
 
 
-def rebuild_learned_habits(ledger):
+def rebuild_learned_habits(ledger, *, affected_rows=None):
+    """On correction or undo, re-count only phrases from the changed rows."""
+    phrases = None
+    if affected_rows is not None:
+        phrases = {phrase for tx in affected_rows if tx for phrase in habit_phrases_from_tx(tx)}
     kept = [
         habit
         for habit in ensure_habits(ledger)
-        if isinstance(habit, dict) and habit.get("source") == "manual"
+        if isinstance(habit, dict) and (habit.get("source") == "manual"
+                                       or phrases is not None and habit.get("phrase") not in phrases)
     ]
     ledger["habits"] = kept
-    rows = [tx for tx in ledger.get("transactions", []) if isinstance(tx, dict)]
-    rows.sort(key=lambda tx: tx.get("occurred_at") or "")
-    for tx in rows:
-        if tx.get("source") == "import" or tx.get("type") == "transfer":
-            continue
-        learn_habits_from_transaction(ledger, tx)
+    if phrases is None or phrases:
+        rows = [tx for tx in ledger.get("transactions", []) if isinstance(tx, dict)]
+        rows.sort(key=lambda tx: tx.get("occurred_at") or "")
+        for tx in rows:
+            learn_habits_from_transaction(ledger, tx, phrases=phrases)
     refresh_usage_profile(ledger, force=True)
     return ensure_habits(ledger)
 
@@ -588,12 +648,13 @@ def upsert_habit(ledger, phrase, tx=None, **fields):
     return habit
 
 
-def learn_habits_from_transaction(ledger, tx):
+def learn_habits_from_transaction(ledger, tx, *, phrases=None):
     if not isinstance(tx, dict):
         return []
     if tx.get("source") == "import" or tx.get("type") == "transfer":
         return []
     updated = []
     for phrase in habit_phrases_from_tx(tx):
-        updated.append(upsert_habit(ledger, phrase, tx=tx, source="learned"))
+        if phrases is None or phrase in phrases:
+            updated.append(upsert_habit(ledger, phrase, tx=tx, source="learned"))
     return updated

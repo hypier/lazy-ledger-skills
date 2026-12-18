@@ -16,6 +16,7 @@ against plain dicts and reused by ``digest``.
 
 from __future__ import annotations
 from ledger_core.domain import money
+from ledger_core.domain.vocabulary import MISSING_AMOUNT_RE
 
 
 # How each economic nature reads back to the person. The phrasing is the
@@ -173,6 +174,26 @@ def compose_record(payload, currency, findings=None, limit=2):
     purchase stays a one-line answer.
     """
     rows = payload.get("added") or payload.get("rows") or []
+    if "batch_totals" in payload:
+        parts = []
+        if payload.get("replayed"):
+            parts.append("已核实原回执，无重复记账")
+        else:
+            if rows:
+                parts.append(("已补记" if payload.get("continued_from") else "已记") + f" {len(rows)} 笔")
+            if payload.get("corrected"):
+                parts.append(f"已更正 {len(payload['corrected'])} 笔")
+            if payload.get("skipped_lines"):
+                parts.append(f"已跳过 {len(payload['skipped_lines'])} 笔")
+        totals = payload["batch_totals"]
+        parts.extend(f"这组{label}合计 {_money(totals[key], currency)}"
+                     for key, label in (("expense", "支出"), ("income", "收入")) if totals.get(key))
+        lines = ["，".join(parts) + "。"]
+        for draft in payload["pending"]:
+            note = MISSING_AMOUNT_RE.sub("", draft.get("note") or "").strip(" ，,。")
+            label = draft.get("merchant") or note or draft.get("category")
+            lines.append(f"第 {draft['line']} 笔“{label}”待补金额。")
+        return lines
     if not rows:
         return ["没有记下任何东西。"]
 

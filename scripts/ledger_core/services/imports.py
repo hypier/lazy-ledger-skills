@@ -296,8 +296,20 @@ def prepare(path, filename, *, provider=None, account=None, expected_count=None,
     if report["ready"]:
         record_id = "import_" + source["file_hash"]
         if not any(r.get("id") == record_id for r in ledger.get("imports", [])):
+            # The statement total includes excluded and previously imported
+            # lines. Keep their disposition, not a second copy of raw cells.
+            # Source identities remain stable when devices unify local row IDs.
+            evidence = []
+            for item, disposition in zip(source["rows"], dispositions):
+                row = item["candidate"]
+                evidence.append({"line": item["line"], "state": disposition["state"],
+                                 "amount": row["amount"], "day": row["occurred_at"][:10],
+                                 "type": row["type"], "source_type": item["source_type"],
+                                 "source_id": row["sources"][0].get("transaction_id"),
+                                 **{k: row[k] for k in ("account_id", "to_account_id") if row.get(k)}})
             operations.append({"action": "add", "collection": "imports", "after": {"id": record_id,
                 "file_hash": source["file_hash"], "provider": source["provider"], "count": count,
+                "reconciliation": evidence,
                 "source_total": total, "coverage": {"min": min((r["candidate"]["occurred_at"] for r in source["rows"]), default=None), "max": max((r["candidate"]["occurred_at"] for r in source["rows"]), default=None)},
                 "completeness": "source_totals_checked" if expected_count is not None or source["declared_totals"] or expected_total is not None else "rows_only"}})
         report["proposal"] = proposals.prepare(path, {"reason": "Import " + source["filename"], "operations": operations,

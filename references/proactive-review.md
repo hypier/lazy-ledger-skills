@@ -15,6 +15,13 @@ repair. Amount and date alone cannot establish a duplicate. Distinct
 transaction IDs from the same provider can establish separate purchases.
 Do not infer statement completeness from transaction dates.
 
+For `statement_mismatch`, inspect the original file, line, source ID and
+linked rows. Missing evidence can mean an unlinked source or a deliberate
+correction. Never create a replacement transaction from the alert alone.
+Older imports may lack line evidence. For `balance_difference`, compare the
+recorded pair at the observation date and check scope and opening balance.
+Do not compare an old bank observation to today's book balance.
+
 Run the smallest relevant read-only check:
 
 ```bash

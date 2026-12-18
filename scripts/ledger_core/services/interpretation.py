@@ -263,7 +263,7 @@ def infer_merchant(cleaned_text, category, original_text=""):
     for merchant in KNOWN_MERCHANTS:
         if merchant in haystack:
             return merchant
-    text = strip_known_tokens(cleaned_text)
+    text = strip_known_tokens(MISSING_AMOUNT_RE.sub(" ", cleaned_text))
     text = re.sub(r"[，,。；;:：()（）\[\]【】]", " ", text)
     parts = [part.strip() for part in text.split() if part.strip()]
     parts = [part for part in parts if part != category]

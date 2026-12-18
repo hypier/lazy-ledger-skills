@@ -32,6 +32,7 @@ WORKBENCH_ASSETS = {
     "/app/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
     "/app/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
 }
+WORKBENCH_ANALYSIS = {"/api/workbench/checkup", "/api/workbench/group", "/api/workbench/month-check"}
 WORKBENCH_HTML = """<!doctype html><html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>懒人记账</title><link rel="stylesheet" href="/app/workbench.css">
@@ -168,6 +169,44 @@ def _valid_transaction_fields(body, fields):
     return all(type(body[key]) in field_types.get(key, (str,)) for key in fields)
 
 
+def _valid_answer(item):
+    if not isinstance(item, dict) or type(item.get("line")) is not int or item["line"] < 1:
+        return False
+    if set(item) == {"line", "skip"}:
+        return item["skip"] is True
+    return set(item) == {"line", "amount"} and type(item["amount"]) in (int, float, str)
+
+
+def _workbench_transaction_args(ledger_path, body):
+    """Keep the normal HTTP request fingerprint unchanged for old receipts."""
+    args = _add_args(ledger_path, body)
+    args.background_history = True
+    args.context_token = body.get("context_token")
+    if type(body.get("allow_duplicate", False)) is not bool or (
+            "context_token" in body and not isinstance(args.context_token, str)):
+        raise ValueError("invalid_confirmation")
+    fields = set(body) - {"expected_revision", "operation_id", "context_token"}
+    if fields.intersection({"save_clear", "resume_operation", "answers"}):
+        if not args.context_token:
+            raise ValueError("请先刷新账本，重新核对待记内容")
+        if fields == {"text", "save_clear"} and body["save_clear"] is True and isinstance(args.text, str) and args.text.strip():
+            args.save_clear = True
+        elif fields == {"resume_operation", "answers"} and isinstance(body["resume_operation"], str) and body["resume_operation"]:
+            answers = body["answers"]
+            if not isinstance(answers, list) or not answers or not all(_valid_answer(item) for item in answers):
+                raise ValueError("请逐笔填写金额或勾选不用记的项目")
+            args.resume_operation = body["resume_operation"]
+            args.answers = answers
+            args.source = None  # Preserve each pending line's original source.
+        else:
+            raise ValueError("请单独确认待补项目")
+    else:
+        fields.discard("allow_duplicate")
+        if fields - (TRANSACTION_EDITS | {"text"}) or not _valid_transaction_fields(body, fields):
+            raise ValueError("unsupported_transaction_fields")
+    return args
+
+
 def make_handler(ledger_path):
     ledger_path = Path(ledger_path)
 
@@ -223,14 +262,27 @@ def make_handler(ledger_path):
             try:
                 ledger = common.load_ledger(ledger_path, create=True, read_only=True)
                 token = write_token(ledger) if ledger.file_digest else None
-                if path == "/api/workbench/checkup":
-                    from ledger_core.services.checkup import checkup
+                if path in WORKBENCH_ANALYSIS:
+                    from ledger_core.services import checkup
                     month = query.get("month")
-                    result = checkup(ledger, month=None if month == "all" else month)
+                    month = None if month == "all" else month
+                    if path.endswith("/group"):
+                        filters = {name: query[name] for name in ("start", "end", "tag", "merchant", "member",
+                                                                 "query", "include", "exclude") if name in query}
+                        result = checkup.group(ledger, month=month, **filters)
+                    elif path.endswith("/month-check"):
+                        if not month:
+                            return _send(self, 400, {"error": "请选择要比较的月份"})
+                        result = checkup.month_check(ledger, month=month, exclude=query.get("exclude", ()), details=True)
+                    else:
+                        result = checkup.checkup(ledger, month=month)
                     return _send(self, 200, {**result, "write_token": token})
                 rows_only = bool(token and self.headers.get("X-Ledger-Version") == token)
                 payload = workbench.payload(ledger, query, rows_only=rows_only)
                 payload["write_token"] = token
+                if not payload.get("rows_only"):
+                    from ledger_core.services.continuations import pending_entries
+                    payload["pending_entries"] = pending_entries(ledger)
             except (ValueError, SystemExit) as exc:
                 return _send(self, 400, {"error": str(exc)})
             return _send(self, 200, payload)
@@ -238,8 +290,9 @@ def make_handler(ledger_path):
         def do_GET(self):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
-            query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
-            if path in {"/app", "/api/workbench", "/api/workbench/checkup"} or path in WORKBENCH_ASSETS:
+            query = {key: values if path in WORKBENCH_ANALYSIS and key in {"include", "exclude"} else values[-1]
+                     for key, values in parse_qs(parsed.query).items()}
+            if path in {"/app", "/api/workbench"} or path in WORKBENCH_ANALYSIS or path in WORKBENCH_ASSETS:
                 return self._workbench_read(path, query)
             if path in {"/", "/settings"}:
                 from ledger_core.services import reports
@@ -323,6 +376,7 @@ def make_handler(ledger_path):
                 _send(self, 200, payload)
                 return
             if path == "/api/workbench/preview":
+                from ledger_core.services.continuations import can_save_clear
                 if not self._workbench_origin():
                     return _send(self, 403, {"error": "forbidden_origin"})
                 if not isinstance(body, dict) or not isinstance(body.get("text"), str) or not body["text"].strip():
@@ -335,10 +389,11 @@ def make_handler(ledger_path):
                         return _send(self, 400, {"error": "请填写记账内容"})
                 except (ValueError, SystemExit) as exc:
                     return _send(self, 400, {"error": str(exc)})
-                fields = ("amount", "category", "type", "merchant", "occurred_at", "advance",
+                fields = ("amount", "category", "type", "merchant", "occurred_at", "advance", "note",
                           "account", "to_account", "account_reason")
                 return _send(self, 200, {"revision": ledger["revision"],
                              "write_token": write_token(ledger) if ledger.file_digest else None,
+                             "can_save_clear": bool(ledger.file_digest and can_save_clear(body["text"], rows)),
                              "rows": [{key: row.get(key) for key in fields} for row in rows]})
             if path in {"/api/workbench/transactions", "/api/workbench/budgets"}:
                 if not self._workbench_origin():
@@ -352,15 +407,10 @@ def make_handler(ledger_path):
                     operation_id = body.get("operation_id")
                     if not isinstance(operation_id, str) or not operation_id or len(operation_id) > 100:
                         return _send(self, 400, {"error": "operation_id_required"})
-                    if type(body.get("allow_duplicate", False)) is not bool or (
-                            "context_token" in body and not isinstance(body["context_token"], str)):
-                        return _send(self, 400, {"error": "invalid_confirmation"})
-                    fields = set(body) - {"expected_revision", "operation_id", "allow_duplicate", "context_token"}
-                    if fields - (TRANSACTION_EDITS | {"text"}) or not _valid_transaction_fields(body, fields):
-                        return _send(self, 400, {"error": "unsupported_transaction_fields"})
-                    args = _add_args(ledger_path, body)
-                    args.background_history = True
-                    args.context_token = body.get("context_token")
+                    try:
+                        args = _workbench_transaction_args(ledger_path, body)
+                    except ValueError as exc:
+                        return _send(self, 400, {"error": str(exc)})
                     # Confirmation of one candidate must never bypass duplicate checks on a whole batch.
                     if args.text and args.allow_duplicate:
                         try:
