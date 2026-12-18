@@ -12,6 +12,7 @@ from ledger_core.domain.model import now_iso, default_currency, empty_ledger, le
 from ledger_core.domain.metrics import category_entries, DEFAULT_CATEGORY_PARENTS
 from ledger_core.domain.semantics import settled_amount, remaining_amount, settle
 from ledger_core.domain.money import decimal_amount
+from ledger_core.domain.sources import repayment_exception
 from ledger_core.storage import repository
 
 _operation = ContextVar("ledger_operation", default=None)
@@ -125,6 +126,8 @@ def parse_when(value):
         "昨天": today - timedelta(days=1),
         "前天": today - timedelta(days=2),
     }
+    value = {"昨晚": "昨天", "昨夜": "昨天", "昨早": "昨天", "今晚": "今天",
+             "今早": "今天", "前晚": "前天"}.get(value, value)
     if value in aliases:
         return aliases[value].replace(hour=12, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
     if value.startswith("上周") and len(value) == 3 and value[-1] in WEEKDAY_ALIASES:
@@ -224,11 +227,14 @@ def account_for_method(ledger, method):
 
 
 def infer_transfer_route(text):
+    if repayment_exception(text):
+        return None
     match = TRANSFER_ROUTE_RE.search(text)
     if match:
         return match.group(1), match.group(2)
-    if "还信用卡" in text:
-        remainder = text.replace("还信用卡", " ")
+    repayment = re.search(r"还了?信用卡|信用卡还款|(?<=卡)还了?[\u4e00-\u9fff]{1,6}信用卡", text)
+    if repayment:
+        remainder = text[:repayment.start()] + " " + text[repayment.end():]
         source = None
         for alias in sorted(ACCOUNT_ALIASES, key=len, reverse=True):
             if alias in remainder:
@@ -262,14 +268,16 @@ def account_names(ledger):
     return ", ".join(account.get("name") or account.get("id") for account in visible_accounts(ledger)) or "(no accounts)"
 
 
-def apply_account_fields(proposal, ledger):
-    route = infer_transfer_route(proposal.get("note") or "")
+def apply_account_fields(proposal, ledger, *, infer_route=True):
+    if proposal.get("_unresolved_card"):
+        return proposal
+    route = infer_transfer_route(proposal.get("note") or "") if infer_route else None
     if route:
         source_name, dest_name = route
         proposal["type"] = "transfer"
         if proposal.get("category") in (None, "其他"):
             proposal["category"] = "转账"
-        source = find_account(ledger, source_name) if source_name else default_account(ledger)
+        source = find_account(ledger, source_name) if source_name else None
         if source_name and not source:
             raise SystemExit(f"Unknown transfer source account: {source_name}. Available: {account_names(ledger)}")
         dest = find_account(ledger, dest_name)
@@ -278,7 +286,11 @@ def apply_account_fields(proposal, ledger):
         if source:
             proposal["account_id"] = source["id"]
             proposal["account"] = source["name"]
-            proposal["method"] = proposal.get("method") or ACCOUNT_TYPE_TO_METHOD.get(source.get("type"))
+            proposal["method"] = ACCOUNT_TYPE_TO_METHOD.get(source.get("type"))
+        else:
+            # A destination named in a repayment is not evidence of its source.
+            for key in ("account", "account_id", "method", "account_reason", "account_from_text"):
+                proposal.pop(key, None)
         proposal["to_account_id"] = dest["id"]
         proposal["to_account"] = dest["name"]
         return proposal
@@ -305,9 +317,9 @@ def apply_account_fields(proposal, ledger):
     return proposal
 
 
-def load_ledger(path, currency="CNY", create=True):
+def load_ledger(path, currency="CNY", create=True, *, current_only=False, read_only=False):
     try:
-        return repository.load(path, currency, create)
+        return repository.load(path, currency, create, current_only=current_only, read_only=read_only)
     except (ValueError, OSError) as exc:
         raise SystemExit(f"Cannot load ledger: {exc}") from exc
 
@@ -358,7 +370,7 @@ def load_optional_ledger(path, currency="CNY"):
     ledger_path = Path(path)
     if not ledger_path.exists():
         return empty_ledger(currency)
-    return load_ledger(ledger_path, currency=currency, create=False)
+    return load_ledger(ledger_path, currency=currency, create=False, read_only=True)
 
 
 def validate_confidence(value):
@@ -534,7 +546,8 @@ def apply_advance_settlement(advance_tx, income_tx):
 
 
 def payload_from_proposal(ledger, proposal, args, tx_id=None):
-    filled = apply_account_fields(dict(proposal), ledger)
+    # The route has already been interpreted. A note must never undo an explicit override.
+    filled = apply_account_fields(dict(proposal), ledger, infer_route=False)
     return build_transaction_payload(
         ledger,
         amount_value=filled.get("amount"),

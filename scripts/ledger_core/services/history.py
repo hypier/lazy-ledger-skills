@@ -3,11 +3,14 @@
 Only a three-file consistent snapshot is versioned. Local permissions and source
 attachments are deliberately outside the snapshot. Conflicts require resolution.
 """
+import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
+import threading
 import copy
 import uuid
 from datetime import datetime
@@ -15,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import profile, runtime
-from ..storage import change_history
+from ..storage import change_history, transaction
 from ..storage.documents import atomic_write_json, write_text_secure, ledger_lock
 from ..domain.model import normalize_ledger
 from ..domain.metrics import check_currencies
@@ -49,6 +52,12 @@ def git(path, *args, check=True, input=None, stdout=subprocess.PIPE):
 
 
 def configure(path, mode, remote=None, private_confirmed=False, sync_mode="manual"):
+    # A worker must see either the old repository or the validated replacement.
+    with ledger_lock(profile.runtime_dir(path) / "snapshots"):
+        return _configure(path, mode, remote, private_confirmed, sync_mode)
+
+
+def _configure(path, mode, remote, private_confirmed, sync_mode):
     if sync_mode not in {"manual", "after-write"} or sync_mode == "after-write" and mode != "remote":
         raise ValueError("Automatic synchronization requires explicit remote mode")
     if mode not in {"off", "local", "remote"}:
@@ -77,16 +86,72 @@ def configure(path, mode, remote=None, private_confirmed=False, sync_mode="manua
         tracked = set(git(path, "ls-files").stdout.splitlines())
         if tracked - set(FILES):
             raise ValueError("History repository contains unrelated tracked files")
-        if mode == "remote":
-            existing = git(path, "remote", "get-url", "origin", check=False)
-            git(path, "remote", "set-url" if existing.returncode == 0 else "add", "origin", remote)
+    # Recreate a missing local repository before replaying its queued revisions.
+    # Keep the previous sync policy until that replay succeeds.
+    if pending(path):
+        drain(path)
+    if mode == "remote":
+        existing = git(path, "remote", "get-url", "origin", check=False)
+        git(path, "remote", "set-url" if existing.returncode == 0 else "add", "origin", remote)
     atomic_write_json(profile.runtime_dir(path) / "git-local.json", {"mode": mode, "sync": sync_mode})
     return {"mode": mode, "sync": sync_mode, "uploaded": False}
+
+
+def pending(path):
+    return any(transaction.snapshot_dir(path).glob("*.json"))
+
+
+def start_worker(path):
+    """Drain local snapshots only. Never grant a worker remote sync authority."""
+    tool = Path(__file__).resolve().parents[2] / "ledger_tool.py"
+    child = subprocess.Popen([sys.executable, "-B", str(tool), "history", "drain",
+                              "--ledger", str(Path(path).resolve())], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # The local web server may outlive many children. A CLI invocation can
+    # exit immediately while the independent worker finishes.
+    threading.Thread(target=child.wait, daemon=True).start()
+
+
+def drain(path):
+    """Publish immutable queued revisions in order, independently of the business lock."""
+    with ledger_lock(profile.runtime_dir(path) / "snapshots"):
+        files = sorted(transaction.snapshot_dir(path).glob("*.json"))
+        if not files:
+            return {"state": "empty"}
+        if settings(path)["mode"] == "off":
+            raise ValueError("Local history is disabled with snapshots pending")
+        current = json.loads(Path(path).read_bytes())
+        for file in files:
+            payload = file.read_bytes()
+            digest = hashlib.sha256(payload).hexdigest()
+            if not file.name.endswith("-" + digest + ".json"):
+                raise ValueError("Corrupt pending snapshot")
+            bundle = json.loads(payload)
+            if not isinstance(bundle, dict) or not all(isinstance(bundle.get(k), str)
+                    for k in ("ledger", "runtime", "snapshot_profile")):
+                raise ValueError("Invalid pending snapshot")
+            ledger = json.loads(bundle["ledger"])
+            if (not isinstance(ledger, dict) or not ledger.get("ledger_id")
+                    or ledger["ledger_id"] != current.get("ledger_id")
+                    or type(ledger.get("revision")) is not int or ledger["revision"] > current["revision"]
+                    or file.name != f"{ledger['revision']:020d}-{digest}.json"):
+                raise ValueError("Pending snapshot does not match this ledger")
+            result = _record(path, committed=ledger, documents={
+                "user-profile.md": bundle["snapshot_profile"], "runtime.json": bundle["runtime"]})
+            file.unlink()
+        return result
 
 
 def record(path, *, committed=None):
     if settings(path)["mode"] == "off":
         return {"state": "disabled"}
+    # Synchronous writes, restore and sync cannot overtake a queued revision.
+    if pending(path):
+        drain(path)
+    return _record(path, committed=committed)
+
+
+def _record(path, *, committed, documents=None):
     root = location(path)
     if not (root / ".git").is_dir():
         raise ValueError("Configured history repository is missing; reconfigure explicitly")
@@ -99,7 +164,7 @@ def record(path, *, committed=None):
         ledger = json.loads(ledger_text)
     else:
         # Just validated and installed by transaction.recover under this lock.
-        ledger = committed
+        ledger = change_history.hydrate(path, committed) if isinstance(committed.get("changes"), dict) else committed
         ledger_text = json.dumps(ledger, ensure_ascii=False, indent=2) + "\n"
     # Keep the full HEAD identity check without piping the entire blob through
     # subprocess's text capture. The private temporary file is never staged.
@@ -114,9 +179,12 @@ def record(path, *, committed=None):
     targets = {"ledger.json": Path(path), "user-profile.md": profile.profile_path(path),
                "runtime.json": profile.runtime_dir(path) / "runtime.json"}
     for name, source in targets.items():
-        if not source.is_file():
+        if documents is not None and name in documents:
+            text = documents[name]
+        elif not source.is_file():
             raise ValueError("Snapshot incomplete: " + name)
-        text = ledger_text if name == "ledger.json" else source.read_text(encoding="utf-8")
+        else:
+            text = ledger_text if name == "ledger.json" else source.read_text(encoding="utf-8")
         write_text_secure(root / name, text)
     tracked = set(git(path, "ls-files").stdout.splitlines())
     if tracked - set(FILES):

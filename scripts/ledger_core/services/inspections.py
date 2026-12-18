@@ -1,9 +1,13 @@
 """Read-only diagnostics and review candidates."""
 import math
+from collections import defaultdict
 
+from ledger_core.domain.metrics import tx_day
+from ledger_core.domain.semantics import counts_as
+from ledger_core.domain.sources import category_confirmed, source_ids, transfer_hint
 from ledger_core.domain.vocabulary import (INCOME_ONLY_CATEGORIES, REQUIRED_TX_FIELDS, VALID_ACCOUNT_TYPES, VALID_METHODS, VALID_RELATIONS, VALID_TYPES)
 from ledger_core.services.analysis import (unmatched_refunds)
-from ledger_core.services.common import (account_names, find_account, known_category_names, validate_month)
+from ledger_core.services.common import (account_names, find_account, known_category_names, safe_amount, validate_month)
 from ledger_core.services.interpretation import (likely_duplicate_candidates)
 
 
@@ -19,6 +23,7 @@ def doctor_report(ledger):
     issues = []
     transactions = ledger.get("transactions", [])
     seen_ids = {}
+    all_ids = {row.get("id") for row in transactions if isinstance(row, dict) and isinstance(row.get("id"), str)}
     for index, tx in enumerate(transactions):
         if not isinstance(tx, dict):
             add_issue(issues, "invalid_transaction", "Transaction must be an object", index=index)
@@ -75,7 +80,7 @@ def doctor_report(ledger):
             related_id = tx.get("related_transaction_id")
             if not related_id:
                 add_issue(issues, "missing_related_transaction", "Relation is missing related transaction id", tx)
-            elif not any(row.get("id") == related_id for row in transactions if isinstance(row, dict)):
+            elif not isinstance(related_id, str) or related_id not in all_ids:
                 add_issue(issues, "unknown_related_transaction", "Related transaction was not found", tx, value=related_id)
         try:
             amount = float(tx.get("amount", 0))
@@ -93,10 +98,19 @@ def doctor_report(ledger):
                     add_issue(issues, "invalid_confidence", "Confidence must be between 0 and 1", tx, value=confidence)
             except (TypeError, ValueError):
                 add_issue(issues, "invalid_confidence", "Confidence must be numeric", tx, value=confidence)
+    # Reference collisions can span days and contradictory amounts. Ordinary
+    # duplicate checks need only the matching date and amount.
+    by_value, by_reference = defaultdict(list), defaultdict(list)
     for index, tx in enumerate(transactions):
         if not isinstance(tx, dict):
             continue
-        duplicates = likely_duplicate_candidates(transactions[:index], tx)
+        bucket = by_value[(tx_day(tx), round(safe_amount(tx.get("amount")), 2))]
+        matches = set(bucket)
+        for reference in source_ids(tx):
+            matches.update(by_reference[reference])
+            by_reference[reference].append(index)
+        bucket.append(index)
+        duplicates = likely_duplicate_candidates((transactions[i] for i in sorted(matches)), tx)
         for duplicate in duplicates:
             add_issue(
                 issues,
@@ -187,11 +201,15 @@ def build_review_queue(ledger, *, include_handled=False):
     """
     transactions = [tx for tx in ledger.get("transactions") or [] if isinstance(tx, dict)]
     items = []
+    seen = set()
+    by_id = {tx.get("id"): tx for tx in transactions}
+    by_reference = defaultdict(list)
 
-    def add(code, tx, detail, action):
-        key = f"{code}:{tx.get('id')}"
-        if any(item["key"] == key for item in items):
+    def add(code, tx, detail, action, *, facts=None, identity=None):
+        key = f"{code}:{identity or tx.get('id')}"
+        if key in seen:
             return
+        seen.add(key)
         items.append(
             {
                 "key": key,
@@ -204,25 +222,49 @@ def build_review_queue(ledger, *, include_handled=False):
                 "detail": detail,
                 "action": action,
                 "status": "open",
+                **({"facts": facts} if facts else {}),
             }
         )
 
     for tx in transactions:
+        for reference in source_ids(tx):
+            by_reference[reference].append(tx.get("id"))
         category = tx.get("category")
         tx_type = tx.get("type")
         if isinstance(category, str) and category in INCOME_ONLY_CATEGORIES and tx_type != "income":
             add("category_type_mismatch", tx, f"分类 {category} 需要收入类型，当前是 {tx_type}", "修正类型或分类")
         if tx_type == "expense" and tx.get("advance") == "open" and not tx.get("tags"):
             continue
+        if tx_type in {"expense", "income"} and counts_as(tx, tx_type):
+            text = " ".join(str(tx.get(k) or "") for k in ("merchant", "note", "category", "bank_statement_summary"))
+            hint = transfer_hint(text)
+            if hint:
+                event = "信用卡还款" if hint == "credit_repayment" else "本人账户间调拨"
+                direction = "支出" if tx_type == "expense" else "收入"
+                add(hint, tx, f"可能是{event}，目前计入{direction}", "核对资金两端及收支性质",
+                    facts={k: tx.get(k) for k in ("id", "type", "amount", "occurred_at", "merchant", "note", "category",
+                                                  "bank_statement_summary", "account_id", "to_account_id")})
         confidence = tx.get("confidence")
         try:
             low = confidence is not None and float(confidence) < 0.85
         except (TypeError, ValueError):
             low = True
-        if low and tx_type == "expense":
+        if isinstance(category, str) and category.endswith("（待分类）"):
+            add("pending_category", tx, "已入账，待补充具体分类", "确认分类",
+                facts={k: tx.get(k) for k in ("id", "amount", "category", "merchant", "note")})
+        elif low and tx_type == "expense" and not category_confirmed(tx):
             add("low_confidence", tx, f"置信度 {confidence}，分类 {category}", "确认分类")
-    for refund in unmatched_refunds(transactions, transactions):
-        source = next((tx for tx in transactions if tx.get("id") == refund.get("id")), None)
+    for (provider, number), identities in sorted(by_reference.items()):
+        if len(identities) < 2:
+            continue
+        ids = sorted(set(identities))
+        if len(ids) > 1:
+            add("source_conflict", by_id[ids[0]], f"{provider} 同一来源单号对应 {len(ids)} 笔流水",
+                "核对原始凭据和实际扣款，保留各来源证据", identity=f"{provider}:{number}",
+                facts={"provider": provider, "transaction_id": number, "ids": ids,
+                       "values": [[by_id[i].get(k) for k in ("type", "amount", "account_id", "to_account_id")] for i in ids]})
+    for refund in unmatched_refunds(transactions, transactions, limit=None):
+        source = by_id.get(refund.get("id"))
         if source:
             add("unmatched_refund", source, "没有找到可对应的原单", "指定原单或确认是独立退款")
     from ledger_core.services.findings import reconcile, insight_candidate

@@ -4,6 +4,17 @@ Use this reference whenever recording, importing, correcting, or answering a que
 
 ## Detect
 
+For an on-demand check of existing rows, start with `ledger checkup`.
+It ranks the first three unresolved issue groups by impact. Narrow scope
+with `--month YYYY-MM` or `--start YYYY-MM-DD --end YYYY-MM-DD`, plus
+`--account`, `--source` or `--code`. Use `--details --limit N` for evidence
+and all rows of the selected groups. Matching runs before filtering, so
+a counterpart may belong to a different account or period. An amount
+shown under `if_confirmed` is conditional. Verify both sides before any
+repair. Amount and date alone cannot establish a duplicate. Distinct
+transaction IDs from the same provider can establish separate purchases.
+Do not infer statement completeness from transaction dates.
+
 Run the smallest relevant read-only check:
 
 ```bash

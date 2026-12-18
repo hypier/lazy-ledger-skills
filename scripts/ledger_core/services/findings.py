@@ -8,7 +8,7 @@ STATES={'open','waiting','resolved','dismissed','snoozed'}
 
 
 def reconcile(ledger, candidates):
-    previous={row['key']:row for row in ledger.get('review_queue',[]) if isinstance(row,dict) and row.get('key')}
+    previous={row['key']:dict(row) for row in ledger.get('review_queue',[]) if isinstance(row,dict) and row.get('key')}
     seen=set()
     for candidate in candidates:
         item=copy.deepcopy(candidate)
@@ -77,9 +77,11 @@ def active_insights(ledger, **kwargs):
     from ledger_insight import build_findings
     limit = kwargs.pop('limit', None)
     output=[]
+    previous = {row["key"]: row for row in ledger.get("review_queue", []) if isinstance(row, dict) and row.get("key")}
     for finding in build_findings(ledger, **kwargs):
         candidate=insight_candidate(finding)
         # Reconcile one candidate against just its own existing decision.
-        state={'review_queue':[r for r in ledger.get('review_queue',[]) if r.get('key') == candidate['key']]}
+        old = previous.get(candidate["key"])
+        state={'review_queue':[old] if old else []}
         if reconcile(state,[candidate])[0]['status'] == 'open': output.append(finding)
     return output[:limit] if limit else output

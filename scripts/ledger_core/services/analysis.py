@@ -1,6 +1,7 @@
 """Period queries, evidence matching and analysis projections."""
 from ledger_core.domain import money
 import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from ledger_core.domain.model import default_currency
@@ -384,7 +385,7 @@ def match_refund_to_expense(refund, expenses):
     refund_day = tx_day(refund)
     try:
         refund_amount = float(refund.get("amount") or 0)
-        refund_date = datetime.strptime(refund_day, "%Y-%m-%d").date() if refund_day else None
+        refund_date = date.fromisoformat(refund_day) if refund_day else None
     except (TypeError, ValueError):
         return None
     if not refund_date:
@@ -396,7 +397,7 @@ def match_refund_to_expense(refund, expenses):
         if not expense_day:
             continue
         try:
-            expense_date = datetime.strptime(expense_day, "%Y-%m-%d").date()
+            expense_date = date.fromisoformat(expense_day)
         except ValueError:
             continue
         if expense_date > refund_date or (refund_date - expense_date).days > 90:
@@ -416,29 +417,46 @@ def match_refund_to_expense(refund, expenses):
         )
         if merchant_ok:
             candidates.append(expense)
+            if len(candidates) > 1:
+                return None
     if len(candidates) == 1:
         return candidates[0]
     return None
 
 
-def unmatched_refunds(transactions, period_rows):
-    expenses = [
-        tx
-        for tx in transactions
-        if isinstance(tx, dict) and not tx.get("excluded_from_totals") and tx.get("type") == "expense"
-    ]
-    rows = []
+def _refund_matches(transactions, period_rows, *, include_excluded=False):
+    """Build the amount index only when the request has a refund to check."""
+    expenses = None
     for refund in period_rows:
-        if not isinstance(refund, dict) or refund.get("excluded_from_totals") or refund.get("type") != "refund":
+        if not isinstance(refund, dict) or refund.get("type") != "refund" or refund.get("related_transaction_id"):
             continue
-        if refund.get("related_transaction_id"):
+        if not include_excluded and refund.get("excluded_from_totals"):
             continue
-        if match_refund_to_expense(refund, expenses) is not None:
+        if expenses is None:
+            expenses = sorted(
+                (safe_amount(tx.get("amount")), i, tx) for i, tx in enumerate(transactions)
+                if isinstance(tx, dict) and not tx.get("excluded_from_totals") and tx.get("type") == "expense"
+            )
+            amounts = [entry[0] for entry in expenses]
+        amount = safe_amount(refund.get("amount"))
+        # The existing matcher accepts < 1 cent or < 5% of the expense.
+        # Use inclusive bounds and leave the final decision to that matcher.
+        first = bisect_left(amounts, min(amount - 0.01, amount / 1.05))
+        last = bisect_right(amounts, max(amount + 0.01, amount / 0.95))
+        yield refund, match_refund_to_expense(refund, (expenses[i][2] for i in range(first, last)))
+
+
+def unmatched_refunds(transactions, period_rows, *, limit=8):
+    rows = []
+    for refund, expense in _refund_matches(transactions, period_rows):
+        if expense is not None:
             # A confident match exists, so it is not "unmatched"; the caller
             # links it automatically instead of asking the user.
             continue
         rows.append(compact_candidate(refund))
-    return rows[:8]
+        if limit is not None and len(rows) >= limit:
+            break
+    return rows
 
 
 def link_unmatched_refunds(ledger, transactions, period_rows):
@@ -449,18 +467,8 @@ def link_unmatched_refunds(ledger, transactions, period_rows):
     is reversible and does not change type, amount, account, or date, which is
     the same risk class the skill already applies automatically.
     """
-    expenses = [
-        tx
-        for tx in transactions
-        if isinstance(tx, dict) and not tx.get("excluded_from_totals") and tx.get("type") == "expense"
-    ]
     linked = []
-    for refund in period_rows:
-        if not isinstance(refund, dict) or refund.get("type") != "refund":
-            continue
-        if refund.get("related_transaction_id"):
-            continue
-        expense = match_refund_to_expense(refund, expenses)
+    for refund, expense in _refund_matches(transactions, period_rows, include_excluded=True):
         if expense is None or not expense.get("id"):
             continue
         refund["related_transaction_id"] = expense["id"]
@@ -534,12 +542,16 @@ def settle_advances(ledger, transactions, income_rows):
     linked = []
     if not income_rows:
         return linked
-    advances = open_advances(transactions)
+    advances = None
     for income in income_rows:
         if not isinstance(income, dict) or income.get("type") != "income":
             continue
         if income.get("related_transaction_id"):
             continue
+        if advances is None:
+            advances = open_advances(transactions)
+        if not advances:
+            break
         advance = match_income_to_advance(income, advances)
         if advance is None:
             continue

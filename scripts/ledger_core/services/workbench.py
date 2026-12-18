@@ -12,6 +12,7 @@ from ..domain.money import decimal_amount, money_sum
 from ..domain.semantics import counts_as, nature_of
 from ..domain.vocabulary import METHOD_LABELS
 from . import reporting_basis
+from .evidence import SOURCE_LABELS, latest_observations, number, sources_for
 from .common import default_account, known_category_names, local_today
 
 
@@ -26,32 +27,10 @@ MONTHLY_TYPES = {
 }
 UNASSIGNED_ACCOUNT = "unassigned"
 WORK_ADJUSTMENT_CATEGORIES = {"工作资金调拨", "工作资金代管", "工作走账", "工作走账退款"}
-SOURCE_LABELS = {
-    "alipay": "支付宝",
-    "bank": "银行流水",
-    "credit": "信用卡账单",
-    "csv": "CSV",
-    "derived": "账单派生凭据",
-    "image": "截图",
-    "import": "其他导入",
-    "manual": "手动记账",
-    "text": "口述记账",
-    "wechat": "微信",
-}
 STATEMENT_PROVIDERS = {"wechat", "alipay", "bank", "credit", "image", "csv", "import"}
 ISSUE_FIELDS = (
     "id", "code", "detail", "action", "transaction_id", "occurred_at",
     "amount", "merchant", "status",
-)
-OBSERVATION_AMOUNTS = (
-    "bank_opening_balance", "bank_closing_balance", "statement_net_movement",
-    "previous_observed_balance", "prior_book_minus_cash", "yuebao_cash_repayment",
-    "statement_combined_cash_net_movement", "book_same_period_combined_net_movement",
-)
-OBSERVATION_DETAILS = (
-    "bank_coverage_start", "bank_coverage_end", "matched_statement_rows",
-    "previous_observed_on", "gap_precedes_statement_period", "repayment_date",
-    "repayment_statement_row", "statement_coverage_start", "statement_exported_at", "statement_rows",
 )
 
 
@@ -87,10 +66,6 @@ def page_number(value):
     if page < 1:
         raise ValueError("页码须为正整数")
     return page
-
-
-def number(value):
-    return float(decimal_amount(value)) if value is not None else None
 
 
 def primary_category(tx, fallback="其他"):
@@ -153,36 +128,6 @@ def work_summary(rows, evidence, profile):
             "net": float(inflow - outflow), "count": len(identified)}, identified
 
 
-def sources_for(tx):
-    refs = []
-    for item in tx.get("sources") or []:
-        if not isinstance(item, dict):
-            continue
-        provider = item.get("provider") or "import"
-        raw = item.get("raw") or {}
-        ref = item.get("ref") or item.get("transaction_id")
-        if provider in {"bank", "credit"} and isinstance(raw, dict):
-            ref = raw.get(f"{provider}_statement_ref") or ref
-        if not ref and item.get("row") is not None:
-            ref = f"第 {item['row']} 行"
-        refs.append((provider, str(ref or "")))
-    providers = {provider for provider, _ in refs}
-    legacy_fields = {
-        "wechat": "wechat_transaction_id", "alipay": "alipay_transaction_id",
-        "bank": "bank_statement_ref", "credit": "credit_statement_ref",
-    }
-    refs.extend(
-        (provider, str(tx[field]))
-        for provider, field in legacy_fields.items() if tx.get(field) and provider not in providers
-    )
-    if not refs:
-        refs.append((tx.get("source") or "manual", ""))
-    return [
-        {"id": provider, "label": SOURCE_LABELS.get(provider, "其他来源"), "ref": ref}
-        for provider, ref in dict.fromkeys(refs)
-    ]
-
-
 def coverage_sources(ledger):
     states = {"new", "linked", "existing", "source_only", "excluded", "group_match", "review"}
     result = []
@@ -204,47 +149,6 @@ def coverage_sources(ledger):
             )),
         })
     return sorted(result, key=lambda row: row["end"] or "", reverse=True)
-
-
-def latest_observations(ledger):
-    observations = {}
-    for entry in ledger.get("imports", []):
-        if entry.get("provider") not in {"user-confirmed-cash-balance", "user-confirmed-balance-observation"}:
-            continue
-        when = entry.get("observed_on")
-        if not when:
-            continue
-        received = entry.get("recorded_at") or ""
-        for item in entry.get("observations") or []:
-            account = item.get("account_id")
-            value = item.get("reported_balance", item.get("confirmed_cash_balance"))
-            if not account or value is None:
-                continue
-            if account in observations and observations[account][0] > (when, received):
-                continue
-            reconciliation = item.get("reconciliation") or {}
-            observation = {
-                "amount": number(value),
-                "confirmed_cash_balance": number(item.get("confirmed_cash_balance")),
-                "date": when,
-                "scope": item.get("scope"),
-                "scope_confirmed": item.get("scope_confirmed", bool(entry.get("user_confirmed_scopes"))),
-                "book_difference": number(item.get("book_minus_reported")),
-                "book_balance_at_observation": number(item.get("book_balance", item.get("book_balance_before"))),
-                "status": reconciliation.get("state") if isinstance(reconciliation, dict) else reconciliation,
-                "estimated_cash": None,
-                "reported_minus_estimated": None,
-                "evidence": {},
-            }
-            if isinstance(reconciliation, dict):
-                observation["estimated_cash"] = number(reconciliation.get("estimated_cash_combined"))
-                observation["reported_minus_estimated"] = number(reconciliation.get("reported_minus_estimated"))
-                observation["evidence"] = {
-                    **{key: number(reconciliation[key]) for key in OBSERVATION_AMOUNTS if key in reconciliation},
-                    **{key: reconciliation[key] for key in OBSERVATION_DETAILS if key in reconciliation},
-                }
-            observations[account] = ((when, received), observation)
-    return {account: item for account, (_, item) in observations.items()}
 
 
 def transfer_account(ledger, accounts, requested):
@@ -515,7 +419,9 @@ def review_issues(ledger, rows, month):
         if month != "all" and when and not when.startswith(month):
             continue
         issues.append({**{key: item.get(key) for key in ISSUE_FIELDS}, "occurred_at": when})
-    covered = {item["transaction_id"] for item in issues if item["code"] == "pending_category"}
+    # Older ledgers lack this finding. Never recreate a handled item from its label.
+    covered = {item.get("transaction_id") for item in ledger.get("review_queue", [])
+               if item.get("code") == "pending_category"}
     for row in rows:
         if row["id"] in covered or not str(row.get("category") or "").endswith("（待分类）"):
             continue
@@ -531,7 +437,7 @@ def review_issues(ledger, rows, month):
     return issues
 
 
-def payload(ledger, query):
+def payload(ledger, query, *, rows_only=False):
     rows = ledger["transactions"]
     parents = category_parent_map(ledger)
     profile = getattr(ledger, "profile", {})
@@ -540,8 +446,17 @@ def payload(ledger, query):
         grouped[month_key(tx["occurred_at"])].append(tx)
     months = sorted(grouped, reverse=True)
     month = month_filter(query.get("month"), months)
-    monthly_metrics = {key: metrics_for(group, profile, parents) for key, group in grouped.items()}
     active = rows if month == "all" else grouped.get(month, [])
+    account_index = {item["id"]: item["name"] for item in ledger["accounts"]}
+    # Reuse the same row and income semantics without rebuilding unrelated reports.
+    if rows_only and query.get("rows_month") == month:
+        metrics = metrics_for(active, profile, parents) if profile.get("reporting") else {}
+        evidence = income_evidence(metrics, active)
+        _, work_ids = work_summary(active, evidence, profile)
+        sources = {tx["id"]: sources_for(tx) for tx in active}
+        return {"revision": ledger["revision"], "month": month, "rows_only": True,
+                "transactions": transaction_page(active, query, sources, evidence, work_ids, parents, account_index)}
+    monthly_metrics = {key: metrics_for(group, profile, parents) for key, group in grouped.items()}
     active_metrics = monthly_metrics.get(month)
     if active_metrics is None:
         active_metrics = metrics_for(active, profile, parents)
@@ -571,7 +486,6 @@ def payload(ledger, query):
             "account_ids": [item["id"] for item in accounts if item["id"] in SEPARATE_BALANCE_ACCOUNTS],
         },
     ]
-    account_index = {item["id"]: item["name"] for item in ledger["accounts"]}
     source_index = {tx["id"]: sources_for(tx) for tx in rows}
     source_options = {item["id"]: item["label"] for sources in source_index.values() for item in sources}
     categories = sorted({r["name"] for r in category_entries(ledger)}

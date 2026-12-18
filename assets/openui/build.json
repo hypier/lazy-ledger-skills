@@ -18,7 +18,7 @@
     "catalog.json": "009f2a8b45176a13d97f0c43266578b4dbd651fe4d9f949b4eb26124cdc9a8b3",
     "validate.cjs": "8f6106336bb37b3015f31a1e4738efd0989b65c99e2e5d240251c276a504e042",
     "generation.json": "3a06649fbe6bfd1f713069053d5509114dd5a01a8b2a2ae89a0a65bfbba62a02",
-    "workbench.js": "951154a1e97d93f1f6d8b52ab7fe93ad8310729384d243213a4644e623acc365",
-    "workbench.css": "336ed3a0cf85ca27d93f97e64b69a5263f3860217c027880cba6ee94f83b0714"
+    "workbench.js": "20f8ebab0c1d31eba6566d43860c2f8be589cce4e5e55ca8b893acb13f555f4f",
+    "workbench.css": "b5ba3c92ddc80aeae40950f5ce42e4ced962d476ffebd1007d15712c7ba02f9b"
   }
 }

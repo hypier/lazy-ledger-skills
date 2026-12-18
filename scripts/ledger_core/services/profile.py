@@ -62,6 +62,8 @@ def validate(profile):
         phrases.add(habit["phrase"])
         if "enabled" in habit and type(habit["enabled"]) is not bool:
             raise ValueError("Rule enabled must be a boolean")
+        if "amount_locked" in habit and type(habit["amount_locked"]) is not bool:
+            raise ValueError("Rule amount_locked must be a boolean")
         if habit.get("expires_on"):
             date.fromisoformat(habit["expires_on"])
         if habit.get("amount") is not None and decimal_amount(habit["amount"]) <= 0:
@@ -100,12 +102,14 @@ def attach(ledger, path):
     for key in ("merchant_categories", "merchant_aliases"):
         prefs[key] = copy.deepcopy(profile[key])
     prefs["communication"] = copy.deepcopy(profile["communication"])
-    observed = [h for h in ledger["habits"] if isinstance(h, dict) and h.get("source") != "manual"]
+    phrases = {rule["phrase"] for rule in profile["habits"]}
+    observed = [h for h in ledger["habits"] if isinstance(h, dict)
+                and h.get("source") != "manual" and h.get("phrase") not in phrases]
     confirmed = []
     for rule in profile["habits"]:
         item = copy.deepcopy(rule)
-        item.update(source="manual", id=item.get("id") or "hab_" + digest(item["phrase"])[:12],
-                    amount_locked=item.get("amount") is not None)
+        item.update(source="manual", id=item.get("id") or "hab_" + digest(item["phrase"])[:12])
+        item.setdefault("amount_locked", item.get("amount") is not None)
         confirmed.append(item)
     ledger["habits"] = observed + confirmed
     ledger.profile_cache = confirmed_fields(ledger)
@@ -136,5 +140,12 @@ def updated_document(ledger, path):
     return render(current, text)
 
 
+def unconfirmed_legacy_rule(rule):
+    # Older clients could promote an entire observation when only one field
+    # was confirmed. Do not infer what was authorized, or rewrite the document.
+    return rule.get("amount") is not None and rule.get("amount_locked") is False
+
+
 def active_rule(rule):
-    return rule.get("enabled", True) and (not rule.get("expires_on") or rule["expires_on"] >= date.today().isoformat())
+    return (rule.get("enabled", True) and not unconfirmed_legacy_rule(rule)
+            and (not rule.get("expires_on") or rule["expires_on"] >= date.today().isoformat()))

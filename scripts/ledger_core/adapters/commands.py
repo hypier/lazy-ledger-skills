@@ -17,7 +17,7 @@ from ledger_core.services.findings import active_insights as build_findings
 from ledger_voice import compose_record
 
 from ledger_core.domain.vocabulary import (VALID_ADVANCE_STATES)
-from ledger_core.services.analysis import build_summary, collect_open_items, filter_from_args, filter_transactions, month_snapshot, render_show, resolve_period
+from ledger_core.services.analysis import build_summary, collect_open_items, filter_from_args, filter_transactions, render_show, resolve_period
 from ledger_core.services.common import advance_remaining, advance_settled_amount, coerce_tags, load_ledger, load_optional_ledger, mutating, safe_amount, tx_sort_key
 from ledger_core.services.habits import habits_payload
 from ledger_core.services.inspections import (build_review_queue, doctor_report)
@@ -105,26 +105,27 @@ def record_command(args):
     money". Same write path, same validation, same duplicate protection -- only
     the reply differs, which is why the two cannot drift apart.
     """
-    ledger = load_ledger(args.ledger, args.currency)
+    ledger = load_ledger(args.ledger, args.currency, current_only=True)
     currency = default_currency(ledger.get("currency"))
-    month = month_key(now_iso())
-    before = month_snapshot(ledger, month) if ledger.read_token is not None else {}
-    before_totals = dict(before.get("totals") or {})
-
     payload = add_to_ledger(args, ledger)
     # Enrich only the reply, leaving the saved rows and retry receipt untouched.
     payload["added"] = [{**row, "nature": nature_of(row), "settlement": settlement_of(row)}
                         for row in payload["added"]]
     after = payload.get("month") or {}
     after_totals = dict(after.get("totals") or {})
-    after_totals["label"] = month
-    payload["before"] = before_totals
+    after_totals["label"] = after.get("key")
+    payload.setdefault("before", {})  # Old replay receipts may not have a prior snapshot.
     payload["after"] = after_totals
 
     event = None
     rows = payload.get("added") or []
     if args.text and len(rows) == 1:
         event = classify_event_detailed(args.text)
+        row = rows[0]
+        if event["type"] != row["type"]:
+            event.update(event=row["type"], type=row["type"], flags={}, reasons=[],
+                         confidence=row.get("confidence"))
+        event["category"] = row["category"]
         payload["event"] = event
 
     if args.json:
@@ -284,7 +285,7 @@ def bill_render_command(args):
 
 
 def list_command(args):
-    ledger = load_ledger(args.ledger, create=False)
+    ledger = load_ledger(args.ledger, create=False, read_only=True)
     rows, period = filter_from_args(ledger["transactions"], args)
     rows.sort(key=tx_sort_key, reverse=True)
     total = len(rows)
@@ -309,8 +310,8 @@ def list_command(args):
 
 
 def find_command(args):
-    ledger = load_ledger(args.ledger, create=False)
     if args.text:
+        ledger = load_ledger(args.ledger, create=False, read_only=True)
         # A lookup may know only the merchant, so do not demand an amount.
         proposal = parse_text_transaction(
             args.text,

@@ -1,4 +1,4 @@
-import React, { useContext, useEffect, useMemo, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createLibrary, defineComponent, Renderer } from '@openuidev/react-lang';
 import { z } from 'zod/v4';
@@ -43,7 +43,7 @@ function Workbench({ pages, renderNode }) {
           {(!reportPage || !data) && <option value="all">全部月份</option>}
           {monthOptions.map(value => <option key={value} value={value}>{value}</option>)}
         </select></label>
-        <button className="wb-primary" type="button" onClick={() => setEditor({ kind: 'new' })} disabled={!data || loading}><span aria-hidden="true">＋ </span><span>记一笔</span></button>
+        <button className="wb-primary" type="button" onClick={() => setEditor({ kind: 'new' })} disabled={!data}><span aria-hidden="true">＋ </span><span>记一笔</span></button>
       </div>
       <nav className="wb-nav" aria-label="账本导航">
         {tabs.map(([key, label]) => <button key={key} type="button" aria-current={tab === key ? 'page' : undefined} onClick={() => navigate(key)}>{label}</button>)}
@@ -96,8 +96,11 @@ async function api(path, options) {
   const response = await fetch(path, options);
   const payload = await response.json();
   if (response.ok) return payload;
-  const message = response.status === 409 ? '账本已更新。请重新打开记录后再保存。' : payload.error || '操作失败，请重试。';
-  throw Object.assign(new Error(message), { status: response.status });
+  let message = payload.error || '操作失败，请重试。';
+  if (payload.error === 'stale_revision') message = '账本已更新，请重新核对后保存。';
+  if (payload.error === 'likely_duplicate') message = '发现相似流水，本次尚未保存。';
+  if (message.startsWith('Multiple amounts found')) message = '有多个金额，请用逗号分开每笔交易。';
+  throw Object.assign(new Error(message), { code: payload.error, candidates: payload.candidates });
 }
 
 function App() {
@@ -114,6 +117,7 @@ function App() {
   const [error, setError] = useState('');
   const [edit, setEditor] = useState(null);
   const [status, setStatus] = useState('');
+  const loaded = useRef(null);
 
   const search = useMemo(() => {
     const params = new URLSearchParams({ page: String(pageNumber) });
@@ -133,10 +137,18 @@ function App() {
     const controller = new AbortController();
     setLoading(true);
     setError('');
-    api('/api/workbench?' + search, { signal: controller.signal })
+    const previous = loaded.current;
+    const params = new URLSearchParams(search);
+    const headers = {};
+    if (previous?.token && previous.month === month && previous.version === version && previous.transferAccount === transferAccount) {
+      headers['X-Ledger-Version'] = previous.token;
+      params.set('rows_month', previous.resolvedMonth);
+    }
+    api('/api/workbench?' + params, { signal: controller.signal, headers })
       .then(result => {
         if (!controller.signal.aborted) {
-          setData(result);
+          loaded.current = { token: result.write_token, resolvedMonth: result.month, month, version, transferAccount };
+          setData(current => result.rows_only ? { ...current, transactions: result.transactions } : result);
           setLoading(false);
         }
       })
@@ -147,7 +159,7 @@ function App() {
         }
       });
     return () => controller.abort();
-  }, [search, version]);
+  }, [search, version, month, transferAccount]);
 
   useEffect(() => {
     if (keywordDraft === filters.query) return;
@@ -196,23 +208,26 @@ function App() {
 
   async function submit(path, method, payload) {
     try {
-      await api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const receipt = await api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       setEditor(null);
-      setStatus(method === 'PATCH' ? '流水已更新。' : edit.kind === 'budget' ? '预算已保存。' : '流水已保存。');
+      const message = method === 'PATCH' ? '流水已更新。' : edit.kind === 'budget' ? '预算已保存。' :
+        receipt.replayed ? '已核实原记录，没有重复保存。' : '已保存 ' + receipt.count + ' 笔流水。';
+      const history = receipt.history?.state;
+      setStatus(message + (history === 'pending' ? ' 本地快照待重试，无需再次记账。' : history === 'queued' ? ' 本地快照已排队。' : ''));
       if (edit.kind === 'new') {
         resetFilters();
-        chooseMonth(payload.date.slice(0, 7));
+        chooseMonth(receipt.months?.length > 1 ? 'all' : receipt.month?.key || payload.date?.slice(0, 7) || '');
         navigate('transactions');
       }
       refresh();
     } catch (err) {
-      if (err.status === 409) refresh();
+      if (err.code === 'stale_revision') refresh();
       throw err;
     }
   }
 
   const context = { data, loading, error, tab, month, navigate, chooseMonth, filters: { ...filters, query: keywordDraft }, chooseFilter, drilldown, resetFilters, setPage, setTransferAccount, reportDimension, setReportDimension,
-    edit, setEditor, status, refresh, submit };
+    edit, setEditor, status, refresh, submit, api };
   return <WorkbenchContext.Provider value={context}>
     <Renderer library={library} response={layout} isStreaming={false} publishObservability={false}
       onError={errors => { if (errors.length) setError('界面载入失败，请重新打开账本。'); }} />

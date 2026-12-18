@@ -136,8 +136,12 @@ td:first-child > strong { font-weight: 620; }
 .wb-dialog h2 { font-size: 21px; }
 .wb-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .wb-form-wide { grid-column: 1 / -1; }
-.wb-dialog-actions { margin-top: 16px; display: flex; gap: 10px; justify-content: flex-end; }
+.wb-dialog-actions { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
 .wb-dialog .wb-status { margin-top: 12px; }
+.wb-quick { border-bottom: 1px solid var(--wb-rule); padding-bottom: 13px; margin-bottom: 15px; }
+.wb-quick input { font-size: 16px; padding: 10px 12px; }
+.wb-review li > div, .wb-dialog .wb-status { overflow-wrap: anywhere; }
+.wb-review li button + button { margin-left: 12px; }
 
 @media (max-width: 920px) {
   .wb-filters { grid-template-columns: repeat(3,minmax(0,1fr)); }

@@ -1,8 +1,9 @@
-"""Recoverable bundle writes for the ledger and its profile.
+"""Recoverable ledger bundles. All writes hold the ledger lock.
 
-The fixed target allowlist prevents a tampered journal from choosing write paths.
-All callers hold the ledger lock. Incomplete commits finish before the next read.
+A deferred snapshot uses the journal itself as the durable queue entry. Only
+after every business target is installed is the journal atomically renamed.
 """
+import hashlib
 import json
 from pathlib import Path
 from . import change_history
@@ -14,29 +15,49 @@ def targets(path):
     return {"ledger": Path(path), "profile": profile_path(path), "runtime": runtime_dir(path) / "runtime.json"}
 
 
+def snapshot_dir(path):
+    return runtime_dir(path) / "snapshot-queue"
+
+
+def _install(path, journal, bundle, ledger):
+    allowed = targets(path)
+    for key, value in bundle.items():
+        if key != "snapshot_profile":
+            write_text_secure(allowed[key], value)
+    if "snapshot_profile" in bundle:
+        root = snapshot_dir(path)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        digest = hashlib.sha256(journal.read_bytes()).hexdigest()
+        journal.replace(root / f"{ledger['revision']:020d}-{digest}.json")
+    else:
+        journal.unlink()
+    return ledger
+
+
 def recover(path):
     journal = runtime_dir(path) / "pending.json"
     if not journal.exists():
         return
     bundle = read_json(journal)
     allowed = targets(path)
-    if not isinstance(bundle, dict) or not bundle or not set(bundle).issubset(allowed):
+    if not isinstance(bundle, dict) or not bundle or not set(bundle) <= (set(allowed) | {"snapshot_profile"}):
         raise ValueError("Invalid pending transaction; manual recovery required")
     ledger = None
     for key, value in bundle.items():
         if not isinstance(value, str):
             raise ValueError("Invalid pending transaction payload")
-        if key != "profile":
+        if key in ("runtime", "ledger"):
             document = json.loads(value)
             if key == "ledger":
                 ledger = change_history.hydrate(path, document)
-    for key, value in bundle.items():
-        write_text_secure(allowed[key], value)
-    journal.unlink()
-    return ledger
+    if "snapshot_profile" in bundle and ("runtime" not in bundle or not isinstance(ledger, dict)
+            or type(ledger.get("revision")) is not int or ledger["revision"] < 0
+            or bundle.get("profile", bundle["snapshot_profile"]) != bundle["snapshot_profile"]):
+        raise ValueError("Invalid pending snapshot")
+    return _install(path, journal, bundle, ledger)
 
 
-def commit(path, bundle):
+def commit(path, bundle, *, current_only=False, defer_snapshot=False):
     if not set(bundle).issubset(targets(path)):
         raise ValueError("Unknown bundle target")
     journal = runtime_dir(path) / "pending.json"
@@ -45,10 +66,22 @@ def commit(path, bundle):
     if "ledger" in bundle:
         # Local saves have a document. Sync supplies the exact portable text.
         value = bundle["ledger"]
-        if change_history.is_split(path):
+        if current_only:
+            # Repository verified the manifest, appended one immutable shard,
+            # and still holds the lock. Recovery from disk always revalidates.
+            ledger = value
+            if isinstance(value.get("changes"), dict):
+                value = json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n"
+            else:
+                value = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+        elif change_history.is_split(path):
             value = change_history.pack(path, json.loads(value) if isinstance(value, str) else value)
         elif isinstance(value, dict):
             value = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
         bundle = {**bundle, "ledger": value}
+    if defer_snapshot:
+        bundle["snapshot_profile"] = bundle["profile"] if "profile" in bundle else profile_path(path).read_text(encoding="utf-8")
     atomic_write_json(journal, bundle)
+    if current_only:
+        return _install(path, journal, bundle, ledger)
     return recover(path)

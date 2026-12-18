@@ -44,6 +44,21 @@ financial write saved and reports pending; retry `history save`, not the origina
 transaction. `history list` lists snapshots. The core operation log retains row
 changes even when Git is off.
 
+For routine records, `record --background-history` and the local workbench
+can return after saving the ledger and a durable snapshot request. Each entry
+under `<stem>-runtime/snapshot-queue/` retains its own revision, profile,
+runtime and change references until that revision is committed. A `queued`
+receipt confirms local bookkeeping only. The worker creates local commits
+in order. It never syncs a remote. Git-off and explicit after-write sync
+keep their existing behavior.
+
+Check `context` → `git.snapshot_pending` if an expected commit is missing.
+Run `history save` to recover interrupted work and retry local snapshots.
+`history drain` processes only the existing queue. Preserve pending files if
+validation fails. Finish the queue and stop writers before switching back
+to an older installation. Keep the entire runtime directory with a local
+copy, including any pending journal and immutable changes.
+
 `history sync` fetches/pushes outside the ledger write lock. Before applying it
 rechecks data/rule/capability tokens and local HEAD; a concurrent write stops this
 attempt, and a retry starts from the newer state. An incoming fast-forward

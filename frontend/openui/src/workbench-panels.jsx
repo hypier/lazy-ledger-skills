@@ -42,7 +42,8 @@ export function AccountPage({ children }) {
 }
 
 export function ReconcilePage({ children }) {
-  return <div className="wb-stack">{children}</div>;
+  const { data } = useWorkbench();
+  return <div className="wb-stack"><Checkup key={data.month + ':' + data.write_token} />{children}</div>;
 }
 
 export function Summary() {
@@ -420,7 +421,54 @@ export function ImportCoverage() {
   </Section>;
 }
 
-const reviewLabels = { low_confidence: '分类待确认', category_type_mismatch: '分类与性质需核对', unmatched_refund: '退款待匹配', duplicate: '疑似重复' };
+const reviewLabels = {
+  low_confidence: '分类待确认', category_type_mismatch: '分类与性质需核对', unmatched_refund: '退款待匹配',
+  duplicate: '疑似重复', duplicate_suspected: '疑似重复', source_conflict: '来源单号冲突', own_transfer: '可能是账户调拨',
+  credit_repayment: '可能是信用卡还款', stale_advance: '待收回垫付', negative_balance: '账户余额待核对',
+  pending_category: '待分类', outlier: '大额支出', missing_recurring: '定期付款待核对', category_surge: '支出频次变化',
+};
+
+function Checkup() {
+  const { data, drilldown, api, refresh } = useWorkbench();
+  const [report, setReport] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function inspect() {
+    setBusy(true);
+    setError('');
+    try {
+      const result = await api('/api/workbench/checkup?' + new URLSearchParams({ month: data.month }));
+      if (result.write_token !== data.write_token) { refresh(); return; }
+      setReport(result);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Section title="账目体检" action={<button type="button" className="wb-button" disabled={busy} onClick={inspect}>
+    {busy ? '检查中…' : report ? '重新检查' : '检查账目'}
+  </button>}>
+    {error && <p role="alert">{error}</p>}
+    {!report ? <p className="wb-note">按所选月份检查重复、还款、退款和分类，不会改动账本。</p> :
+      <>
+        <p role="status">已检查 {report.coverage.count} 笔流水，{report.issue_count} 项待核实。
+          {report.group_count > 0 && '每类列出一项，优先显示前 ' + report.groups.length + ' 类。'}</p>
+        <ul className="wb-review">{report.groups.map(group => {
+          const item = group.items[0];
+          return <li key={group.code}><div>
+            <strong>{reviewLabels[group.code] || '待核对'} · {group.count} 项</strong>
+            <p>{item.detail}</p>
+            {item.if_confirmed && <p>若确认为{group.code === 'duplicate_suspected' ? '多记一笔' : '账户间调拨'}，原流水{types[item.if_confirmed.metric]}将减少 {money(-item.if_confirmed.delta, data.currency)}。</p>}
+            <p className="wb-note">{item.action}</p>
+            {item.ids.map((id, i) => <LinkButton key={id} onClick={() => drilldown({ id }, 'all')}>
+              查看流水{item.ids.length > 1 ? ' ' + (i + 1) : ''} ↗
+            </LinkButton>)}
+          </div></li>;
+        })}</ul>
+      </>}
+  </Section>;
+}
 export function ReviewQueue() {
   const { data, drilldown } = useWorkbench();
   return <Section title="待核对" action={<span className="wb-chip">{data.issues.length} 项</span>}>
@@ -441,6 +489,7 @@ function Modal({ title, children }) {
   const { setEditor } = useWorkbench();
   useEffect(() => {
     ref.current.showModal();
+    ref.current.querySelector('.wb-quick input')?.focus();
   }, []);
   return <dialog className="wb-dialog" ref={ref} onCancel={() => setEditor(null)}>
     <div className="wb-section-head"><h2>{title}</h2><button className="wb-button" type="button" onClick={() => setEditor(null)} aria-label="关闭">×</button></div>
@@ -457,7 +506,7 @@ function FormSelect({ label, value, onChange, options, blank = '请选择', requ
 }
 
 export function TransactionEditor() {
-  const { data, edit, setEditor, submit } = useWorkbench();
+  const { data, edit, setEditor, submit, api, loading, refresh } = useWorkbench();
   const row = edit.row;
   const [initial] = useState(() => ({
     date: row?.occurred_at?.slice(0,10) || today(), type: row?.type || 'expense',
@@ -467,37 +516,74 @@ export function TransactionEditor() {
     merchant: row?.merchant || '', note: row?.note || '',
   }));
   const [draft, setDraft] = useState(initial);
-  const [revision] = useState(data.revision);
+  const [revision, setRevision] = useState(data.revision);
+  const [token, setToken] = useState(data.write_token);
+  const [text, setText] = useState('');
+  const [preview, setPreview] = useState(null);
+  const [duplicates, setDuplicates] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const operation = useRef(null);
-  const change = key => value => setDraft(current => ({
-    ...current, [key]: value, ...(key === 'type' && value !== 'transfer' ? { to_account: '' } : {}),
-  }));
+  function resetCheck() {
+    setPreview(null);
+    setDuplicates(null);
+    setError('');
+  }
+  const change = key => value => {
+    resetCheck();
+    setDraft(current => ({
+      ...current, [key]: value, ...(key === 'type' && value !== 'transfer' ? { to_account: '' } : {}),
+    }));
+  };
   const accountOptions = data.options.accounts.filter(a => !a.archived || a.id === initial.account || a.id === initial.to_account).map(a => ({ id: a.id, label: a.name }));
   const additions = Object.fromEntries(Object.entries(draft).filter(([,value]) => value !== ''));
   const differences = Object.fromEntries(Object.entries(draft).filter(([key,value]) => value !== initial[key]));
   const valid = draft.date && positiveMoney(draft.amount) && (draft.type !== 'transfer' || (draft.account && draft.to_account && draft.account !== draft.to_account));
-  const ready = valid && !busy && revision === data.revision && (!row || Object.keys(differences).length > 0);
-  async function save(event) {
+  const quick = !!text.trim();
+  const stale = revision !== data.revision || token !== data.write_token;
+  const needsAmount = preview?.some(item => !positiveMoney(String(item.amount)));
+  const needsAccounts = preview?.some(item => item.type === 'transfer' &&
+    (!item.account || !item.to_account || item.account === item.to_account));
+  const ready = !busy && !stale && (quick ? !needsAmount && !needsAccounts : valid && (!row || Object.keys(differences).length > 0));
+  async function save(event, distinct = false) {
     event.preventDefault();
-    if (!ready) return;
+    if (!ready || (duplicates && !distinct)) return;
     setBusy(true);
     setError('');
-    const fields = row ? differences : additions;
+    if (quick && !preview) {
+      try {
+        const result = await api('/api/workbench/preview', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }),
+        });
+        setPreview(result.rows);
+        setRevision(result.revision);
+        setToken(result.write_token);
+        if (result.revision !== data.revision || result.write_token !== data.write_token) refresh();
+      } catch (err) {
+        setError(err.message);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    const fields = row ? differences : quick ? { text } : additions;
     const payload = { ...fields, expected_revision: revision };
     if (row && payload.date && row.occurred_at?.length > 10) {
       payload.occurred_at = payload.date + row.occurred_at.slice(10);
       delete payload.date;
     }
     if (!row) {
-      const key = JSON.stringify(fields);
+      if (token) payload.context_token = token;
+      if (distinct) payload.allow_duplicate = true;
+      const key = JSON.stringify([fields, distinct]);
       if (operation.current?.key !== key) operation.current = { key, id: crypto.randomUUID() };
       payload.operation_id = operation.current.id;
     }
     try {
       await submit(row ? '/api/workbench/transactions/' + encodeURIComponent(row.id) : '/api/workbench/transactions', row ? 'PATCH' : 'POST', payload);
     } catch (err) {
+      if (err.code === 'likely_duplicate') setDuplicates(err.candidates);
+      if (err.code === 'stale_revision') resetCheck();
       setError(err.message);
     } finally {
       setBusy(false);
@@ -506,7 +592,19 @@ export function TransactionEditor() {
   const title = row ? '编辑流水' : '新增流水';
   return <Modal title={title}>
     <form aria-label={title} onSubmit={save}>
-      <div className="wb-form-grid">
+      {!row && <div className="wb-quick">
+        <label>一句话记账<input placeholder="例如，早餐 12，打车 36" value={text} disabled={busy}
+          onChange={event => { resetCheck(); setText(event.target.value); }} /></label>
+        {quick ? <button type="button" className="wb-link" disabled={busy} onClick={() => { resetCheck(); setText(''); }}>切换到表单</button>
+          : <p className="wb-note">输入后先预览，也可以直接填下方表单。</p>}
+      </div>}
+      {quick ? preview && <ul className="wb-review" aria-label="入账预览">
+        {preview.map((item, i) => <li key={i}><div>
+          <strong>{item.advance ? '垫付' : types[item.type]} · {item.merchant || item.category}</strong>
+          <span className="wb-subtext">{[item.occurred_at.slice(0, 10), item.merchant && item.category, item.account || '未指定账户', item.to_account].filter(Boolean).join(' · ')}</span>
+          {item.account_reason && <span className="wb-subtext">{item.account_reason}</span>}
+        </div><strong className="wb-number">{item.amount == null ? '缺少金额' : money(item.amount, data.currency)}</strong></li>)}
+      </ul> : <div className="wb-form-grid">
         <label>日期<input type="date" required value={draft.date} onChange={e => change('date')(e.target.value)} /></label>
         <FormSelect label="性质" value={draft.type} onChange={change('type')} required options={Object.entries(types).filter(([id]) => id !== 'balance_adjustment').map(([id,label]) => ({ id, label }))} />
         <label>金额<input type="number" min="0.01" step="0.01" inputMode="decimal" required value={draft.amount} onChange={e => change('amount')(e.target.value)} /></label>
@@ -516,10 +614,29 @@ export function TransactionEditor() {
         <FormSelect label="分类" value={draft.category} onChange={change('category')} options={named(data.options.entry_categories || data.options.categories)} blank="未指定" />
         <label>对方<input value={draft.merchant} onChange={e => change('merchant')(e.target.value)} /></label>
         <label className="wb-form-wide">备注<textarea rows={3} value={draft.note} onChange={e => change('note')(e.target.value)} /></label>
+      </div>}
+      {(needsAmount || needsAccounts) && <p role="alert" className="wb-status wb-error">
+        {needsAmount && '请补充金额。'}{needsAccounts && '转账请写清转出和转入账户。'}
+      </p>}
+      {(error || stale) && <p role="alert" className="wb-status wb-error">
+        {row && stale ? '账本已更新，请重新打开这笔流水后再编辑。' : error || '账本已更新，请重新核对。'}
+      </p>}
+      {duplicates && <div className="wb-status">
+        {duplicates.map(item => <p key={item.id}>{dateLabel(item.occurred_at)} · {item.merchant || item.category} · {money(item.amount, data.currency)} {item.account}</p>)}
+        {preview?.length > 1 && <p>请从输入中移除已记的内容。若确实是两笔，请单独录入相似的那笔。</p>}
+      </div>}
+      <div className="wb-dialog-actions">
+        <button type="button" className="wb-button" disabled={busy} onClick={() => setEditor(null)}>
+          {duplicates && !(preview?.length > 1) ? '同一笔，不再记' : '取消'}
+        </button>
+        {stale && !row ? <button type="button" className="wb-primary" disabled={loading} onClick={event => {
+          event.preventDefault();
+          resetCheck(); setRevision(data.revision); setToken(data.write_token);
+        }}>保留草稿，重新核对</button> : duplicates ? !(preview?.length > 1) &&
+          <button type="button" className="wb-primary" disabled={!ready} onClick={event => save(event, true)}>确实是另一笔</button> :
+          <button type="submit" className="wb-primary" disabled={!ready}>{busy ? '处理中…' :
+            quick ? preview ? '确认记入 ' + preview.length + ' 笔' : '预览流水' : '保存流水'}</button>}
       </div>
-      {(error || revision !== data.revision) && <p role="alert" className="wb-status wb-error">{error || '账本已更新。请重新打开记录后再保存。'}</p>}
-      <div className="wb-dialog-actions"><button type="button" className="wb-button" onClick={() => setEditor(null)}>取消</button>
-        <button type="submit" className="wb-primary" disabled={!ready}>{busy ? '保存中…' : '保存流水'}</button></div>
     </form>
   </Modal>;
 }

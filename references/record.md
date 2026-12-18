@@ -6,8 +6,9 @@ Read [bookkeeping-rules.md](bookkeeping-rules.md) for field inference and [habit
 
 | Input | Action |
 |---|---|
-| A request to record one or several clear actual events | `record --json --text` or `add --text` in one call |
-| Mixed events requiring different overrides per row | One reviewed `proposal prepare` and one `proposal commit --receipt` |
+| One or more events already understood, including different accounts and dates | One `record --items` with the current context token |
+| Simple text needing parser rules | `record --json --text` |
+| Mixed additions and edits, explicit relationships or a saved review step | One reviewed `proposal prepare` and one `proposal commit --receipt` |
 | Hypothetical example or “这种账怎么记” without a write request | Explain the treatment; do not add a row |
 | Parseable but worth checking | `parse --text`, then add |
 | Missing amount without an active user-confirmed fixed-price rule | Ask for the amount |
@@ -19,10 +20,39 @@ Read [bookkeeping-rules.md](bookkeeping-rules.md) for field inference and [habit
 
 ## Add Or Preview
 
+For a direct write, read `revision` and `write_token` from the same
+`context --task record` response. Use a fresh request ID. Apply the current
+explicit facts before consulting active scoped rules. Pass only the events
+the user has authorized, one per array element. The core validates them and
+keeps `--original` as operation evidence without reinterpreting its numbers.
+
+```bash
+"$LEDGER_SKILL_DIR/scripts/ledger" record --json --background-history \
+  --expected-revision "$REVISION" --context-token "$WRITE_TOKEN" --operation-id "$REQUEST_ID" \
+  --original "早餐12，打车36，咖啡忘了多少钱" \
+  --items '[{"type":"expense","amount":12,"category":"餐饮","note":"早餐"},{"type":"expense","amount":36,"category":"交通","note":"打车"}]'
+```
+
+Report two saved items totaling 48 and ask for the coffee price. Once known,
+submit only coffee with fresh context and a new ID. Keep related splits
+together until reconciled. A rejected array saves no rows. Submit a confirmed
+duplicate separately. Never apply a duplicate override across a batch.
+
+Each item needs `amount` and `type` (expense, income, refund or transfer).
+Optional fields are `date` or `occurred_at`, `account`, `to_account`, `method`,
+`category`, `merchant`, `note`, `tags`, `confidence`, `advance` and
+`excluded_from_totals`. Use both account IDs for own transfers and credit
+card repayments. Ask if either is missing. Use `advance: "open"` for money
+expected back. Use the explicit relationship flags below for an existing
+refund or reimbursement link.
+
+For a simple parser-assisted entry, use the same safeguards.
+
 ```bash
 "$LEDGER_SKILL_DIR/scripts/ledger" record --json \
   --text "昨天微信 星巴克 38" \
-  --expected-revision "$REVISION" --operation-id "$REQUEST_ID"
+  --expected-revision "$REVISION" --context-token "$WRITE_TOKEN" \
+  --operation-id "$REQUEST_ID" --background-history
 ```
 
 Several lines or semicolon-separated items can be passed in one `--text` value. Prefer paid amount when the input also shows an original price. For a sentence containing quantity and total, pass the understood total explicitly rather than relying on positional number parsing.
@@ -42,7 +72,7 @@ Take the revision from the current `context --task record` and read its profile.
 Use one unique request ID per authorized write. Retry identical input with that
 same ID. A stale revision requires a fresh context and review.
 
-For different accounts, directions or categories that need per-row overrides,
+For a reviewed proposal involving edits or explicit relationships,
 follow [runtime.md](runtime.md) to prepare one request with an operation per
 event and the original evidence. Check possible duplicates before preparing.
 Keep both accounts on each transfer. Inspect the preview, including every
@@ -129,7 +159,11 @@ Check `added` or `transactions`, the affected `balances` (including both
 transfer accounts), `month` or `months`, `revision` and `history.state`.
 When they match, reply directly. Fetch more data only for missing facts,
 discrepancies or further work. A `replayed` result confirms the earlier
-operation and may omit live balances and snapshot status. If Git is
-`pending`, the financial write is saved. Retry only `history save`.
+operation and may omit live balances and snapshot status. A `queued` snapshot
+is still being prepared locally. For `pending`, the financial write is saved.
+Retry only `history save`.
 
-Reply in the user's language with the date, type, category, merchant, amount, account, and changed/new IDs. Mention only consequential inference, then give the affected month's expense total and matching budget remainder when present.
+Reply briefly with the number of events and amounts by direction, plus any
+missing facts or material exceptions. Keep IDs, evidence, budgets and account
+balances available on request. Use the successful receipt to locate “刚才那笔”
+even when it was backdated. Check the current row before correcting it.

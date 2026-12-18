@@ -24,17 +24,36 @@ class Ledger(dict):
     """Transient read token is an attribute and never persisted as user data."""
 
 
-def load(path, currency="CNY", create=True, *, read_only=False):
+def write_token(ledger):
+    """Bind a short record request to the selected book and its rules."""
+    return fingerprint([ledger.location, ledger.get("ledger_id"), ledger["revision"], ledger.file_digest,
+                        ledger.profile_token, ledger.runtime_token])
+
+
+def load(path, currency="CNY", create=True, *, read_only=False, current_only=False):
     path = Path(path)
     if not path.exists() and not create and not (profile.runtime_dir(path) / "pending.json").exists():
         raise FileNotFoundError(path)
     def read():
-        raw = change_history.read(path) if path.exists() else None
-        # The decoder owns this tree. Hash it before normalization adds defaults.
-        token = fingerprint(raw) if raw is not None and not read_only else None
+        # Current-state readers do not consume historical before/after rows.
+        # The portable path retains its canonical token for existing proposals.
+        current = read_only or current_only
+        digest = None
+        if current and path.exists():
+            payload = path.read_bytes()
+            digest = hashlib.sha256(payload).hexdigest()
+            raw = json.loads(payload)
+            if read_only:
+                change_history.verify(path, raw)
+        else:
+            raw = change_history.read(path) if path.exists() else None
+        token = digest if current else fingerprint(raw) if raw is not None else None
         ledger = Ledger(normalize_ledger(raw, currency) if raw is not None else empty_ledger(currency))
-        ledger.read_token = token
+        ledger.location = str(path.resolve())
+        ledger.file_digest = digest
+        ledger.read_token = None if read_only else token
         ledger.read_only = read_only
+        ledger.current_only = current_only
         profile.attach(ledger, path)
         runtime.attach(ledger, path)
         return ledger
@@ -52,8 +71,23 @@ def save(path, ledger):
     path = Path(path)
     with ledger_lock(path):
         transaction.recover(path)
-        current = change_history.read(path) if path.exists() else None
-        if hasattr(ledger, "read_token"):
+        daily = getattr(ledger, "current_only", False)
+        if daily:
+            if ledger.location != str(path.resolve()):
+                raise ConflictError("Ledger path changed since it was read")
+            payload = path.read_bytes() if path.exists() else None
+            digest = hashlib.sha256(payload).hexdigest() if payload is not None else None
+            if digest != ledger.read_token:
+                raise ConflictError("Ledger changed since it was read; reload before writing")
+            current = json.loads(payload) if payload is not None else None
+            if ledger.get("changes") != (current or {}).get("changes"):
+                raise ConflictError("Daily writes cannot replace history")
+            change_history.verify(path, current)
+        else:
+            if isinstance(ledger.get("changes"), dict):
+                raise ConflictError("Reload the portable ledger before editing history")
+            current = change_history.read(path) if path.exists() else None
+        if not daily and hasattr(ledger, "read_token"):
             actual = fingerprint(current) if current is not None else None
             if actual != ledger.read_token:
                 raise ConflictError("Ledger changed since it was read; reload before writing")
@@ -80,20 +114,31 @@ def save(path, ledger):
             for key in sorted(before.keys() | after.keys()):
                 if before.get(key) != after.get(key):
                     changes.append({"collection": collection, "id": key, "before": copy.deepcopy(before.get(key)), "after": copy.deepcopy(after.get(key))})
-        ledger.setdefault("changes", []).append({**getattr(ledger, "operation", {}),
+        change_history.append(path, ledger, {**getattr(ledger, "operation", {}),
             "id": getattr(ledger, "operation", {}).get("id") or "op_" + uuid.uuid4().hex,
             "revision": ledger["revision"], "at": ledger["updated_at"], "changes": changes})
         bundle = {"ledger": ledger, "runtime": runtime_document}
         if document is not None:
             bundle["profile"] = document
-        committed = transaction.commit(path, bundle)
+        from ..services import history
+        config = history.settings(path)
+        deferred = (daily and getattr(ledger, "background_history", False)
+                    and config["mode"] != "off" and config.get("sync") != "after-write"
+                    and (document is not None or profile.profile_path(path).is_file()))
+        committed = transaction.commit(path, bundle, current_only=daily, defer_snapshot=deferred)
         if hasattr(ledger, "read_token"):
-            ledger.read_token = fingerprint(ledger)
+            if daily:
+                ledger.file_digest = ledger.read_token = hashlib.sha256(path.read_bytes()).hexdigest()
+            else:
+                ledger.read_token = fingerprint(ledger)
             profile.attach(ledger, path)
             runtime.attach(ledger, path)
-        from ..services import history
         try:
-            status = history.record(path, committed=committed)
+            if deferred:
+                history.start_worker(path)
+                status = {"state": "queued", "revision": ledger["revision"], "remote_synced": False}
+            else:
+                status = history.record(path, committed=committed)
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             status = {"state": "pending", "message": str(exc)}
         history.queue_auto_sync(path)

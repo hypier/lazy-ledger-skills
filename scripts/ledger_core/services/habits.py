@@ -9,7 +9,7 @@ from ledger_core.domain.model import now_iso, ledger_preferences
 from ledger_core.domain.metrics import account_balances
 from ledger_core.domain.semantics import counts_as
 from ledger_core.storage import repository
-from ledger_core.services.profile import active_rule
+from ledger_core.services.profile import active_rule, unconfirmed_legacy_rule
 
 from ledger_core.domain.vocabulary import (ACCOUNT_TYPE_TO_METHOD, HABIT_PHRASES, MAX_LEARNABLE_PHRASE, MEMORY_MAX_AGE_DAYS, MEMORY_TX_GAP, METHOD_LABELS, NOISY_MERCHANT_RE)
 from ledger_core.services.common import (default_account)
@@ -84,9 +84,9 @@ def habit_match_score(habit, text, merchant=None):
     if not phrase:
         return None
     in_text = phrase in (text or "")
-    merchant_hit = bool(merchant) and (
-        habit.get("merchant") == merchant or phrase == merchant
-    )
+    # A merchant attached to a narrower phrase is a value to fill, not a
+    # license to apply the same price to everything sold by that merchant.
+    merchant_hit = bool(merchant) and phrase == merchant
     if not in_text and not merchant_hit:
         return None
     return (
@@ -99,7 +99,7 @@ def habit_match_score(habit, text, merchant=None):
 def match_habit(ledger, text, merchant=None):
     ranked = []
     for habit in ensure_habits(ledger or {}):
-        if not isinstance(habit, dict) or not active_rule(habit):
+        if not isinstance(habit, dict) or habit.get("source") != "manual" or not active_rule(habit):
             continue
         score = habit_match_score(habit, text, merchant)
         if score is not None:
@@ -113,27 +113,37 @@ def match_habit(ledger, text, merchant=None):
 def apply_habit_to_proposal(proposal, habit, *, amount_from_habit=False):
     if not habit or habit.get("source") != "manual":
         return proposal
-    phrase = habit.get("phrase")
-    if amount_from_habit and not is_learnable_phrase(phrase) and habit.get("source") != "manual":
-        amount_from_habit = False
+    fields = []
     proposal["_habit"] = {
         "id": habit.get("id"),
-        "phrase": phrase,
+        "phrase": habit.get("phrase"),
         "amount_from_habit": bool(amount_from_habit),
+        "fields": fields,
     }
     if amount_from_habit and habit.get("amount") is not None:
+        fields.append("amount")
         proposal["amount"] = round(float(habit["amount"]), 2)
         confidence = proposal.get("confidence")
         if confidence is None or confidence > 0.9:
             proposal["confidence"] = 0.9
-    if not proposal.get("merchant") and habit.get("merchant") and is_learnable_phrase(habit.get("merchant")):
+    if not proposal.get("merchant") and habit.get("merchant"):
+        fields.append("merchant")
         proposal["merchant"] = habit["merchant"]
-    if (not proposal.get("category") or proposal.get("category") == "其他") and habit.get("category"):
+    if habit.get("type"):
+        fields.append("type")
+        proposal["type"] = habit["type"]
+        if proposal["type"] == "income":
+            proposal["category"] = "收入"
+        elif proposal["type"] == "transfer":
+            proposal["category"] = "转账"
+    if habit.get("category"):
+        fields.append("category")
         proposal["category"] = habit["category"]
-    if not proposal.get("method") and habit.get("method"):
-        proposal["method"] = habit["method"]
-    if not proposal.get("account") and not proposal.get("account_id"):
+    if not proposal.get("method") and not proposal.get("account") and not proposal.get("account_id"):
+        if habit.get("method"):
+            proposal["method"] = habit["method"]
         if habit.get("account") or habit.get("account_id"):
+            fields.append("account_id")
             proposal["account"] = habit.get("account")
             if habit.get("account_id"):
                 proposal["account_id"] = habit["account_id"]
@@ -171,7 +181,7 @@ def apply_usage_defaults(proposal, ledger):
     # Only an explicitly configured default is eligible. Balances are not evidence
     # of which account actually paid, even for a large purchase.
     configured = default_account(ledger) if ledger is not None else None
-    if configured and not proposal.get("account") and not proposal.get("account_id") and not proposal.get("method"):
+    if configured and proposal.get("type") != "transfer" and not proposal.get("account") and not proposal.get("account_id") and not proposal.get("method"):
         proposal["account"] = configured["name"]
         proposal["account_id"] = configured["id"]
         proposal["account_reason"] = "使用已确认的默认账户"
@@ -224,6 +234,8 @@ def build_usage_profile(ledger, summary=None):
     stable = []
     variable = []
     for habit in sort_habits(ensure_habits(ledger)):
+        if habit.get("source") == "manual" and not active_rule(habit):
+            continue
         phrase = habit.get("phrase")
         if not is_learnable_phrase(phrase) and habit.get("source") != "manual":
             continue
@@ -290,8 +302,17 @@ def build_usage_profile(ledger, summary=None):
 def refresh_usage_profile(ledger, *, force=False, summary=None):
     prefs = ledger_preferences(ledger or {})
     current = prefs.get("usage_profile")
-    tx_count = len(ledger.get("transactions") or [])
-    token = repository.fingerprint({"transactions": ledger.get("transactions"), "habits": ledger.get("habits"), "default": prefs.get("default_account_id")})
+    # Track the inputs to build_usage_profile, not large original statements or
+    # field evidence. An in-place edit must invalidate the cache even at the same count.
+    configured = default_account(ledger)
+    token = repository.fingerprint({
+        "transactions": [(counts_as(tx, "expense"), tx.get("category"), tx.get("occurred_at"),
+                          "饭" in str(tx.get("note") or "")) for tx in ledger["transactions"] if isinstance(tx, dict)],
+        "habits": [(h.get("phrase"), h.get("category"), h.get("merchant"), h.get("amount"),
+                    h.get("source"), h.get("count"), h.get("pinned"), h.get("amount_locked"),
+                    active_rule(h)) for h in ensure_habits(ledger) if isinstance(h, dict)],
+        "default": (configured["id"], configured["name"], configured.get("type")) if configured else None,
+    })
     if (
         not force
         and not summary
@@ -300,11 +321,8 @@ def refresh_usage_profile(ledger, *, force=False, summary=None):
         and current.get("summary")
     ):
         return False
-    kept_summary = summary if summary else (current.get("summary") if isinstance(current, dict) and current.get("tx_count") == tx_count else None)
-    prefs["usage_profile"] = build_usage_profile(ledger, summary=kept_summary if summary else None)
+    prefs["usage_profile"] = build_usage_profile(ledger, summary=summary)
     prefs["usage_profile"]["input_token"] = token
-    if summary:
-        prefs["usage_profile"]["summary"] = summary
     return True
 
 
@@ -478,7 +496,8 @@ def seed_habits_if_needed(ledger):
     prefs = ledger_preferences(ledger or {})
     pruned = prune_noisy_learned_habits(ledger)
     if prefs.get("habits_seeded") and not pruned:
-        return refresh_usage_profile(ledger)
+        # All mutation callers refresh the profile once after changing rows.
+        return False
     if ledger.get("transactions"):
         rebuild_learned_habits(ledger)
     prefs["habits_seeded"] = True
@@ -493,6 +512,14 @@ def upsert_habit(ledger, phrase, tx=None, **fields):
     habit = find_habit(ledger, phrase)
     if habit and habit.get("source") == "manual" and fields.get("source") == "learned":
         return habit
+    if habit and fields.get("source") == "manual" and (
+        habit.get("source") != "manual" or unconfirmed_legacy_rule(habit)
+    ):
+        # Only the fields supplied by the user may cross from an observation
+        # into the profile. Preserve the reference and lifecycle of the rule.
+        for key in ("amount", "account", "account_id", "method", "merchant", "type", "category"):
+            habit.pop(key, None)
+        habit.update(amount_locked=False, count=0, recent_amounts=[])
     ts = now_iso()
     created = False
     if habit is None:
@@ -551,7 +578,7 @@ def upsert_habit(ledger, phrase, tx=None, **fields):
             habit["amount"] = round(float(fields["amount"]), 2)
             if fields.get("amount_locked") or habit.get("source") == "manual":
                 habit["amount_locked"] = True
-    elif not habit.get("amount_locked"):
+    elif habit.get("source") != "manual" and not habit.get("amount_locked"):
         habit["amount"] = typical_amount(
             habit.get("recent_amounts") or [],
             locked_amount=habit.get("amount"),

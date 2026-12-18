@@ -1,0 +1,211 @@
+"""Public read-only views, exercised only with synthetic ledgers."""
+import copy
+import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+from ledger_core.domain.model import empty_ledger
+from ledger_core.domain.semantics import settle
+from ledger_core.services import checkup, findings
+from ledger_core.services.inspections import build_review_queue
+from ledger_core.storage.repository import Ledger
+
+
+def tx(key, amount, day="2026-10-10", kind="expense", **extra):
+    return {"id": key, "amount": amount, "occurred_at": day, "type": kind, "account_id": "acc_bank",
+            "currency": "CNY", "category": "其他", **extra}
+
+
+class CheckupTest(unittest.TestCase):
+    def setUp(self):
+        self.ledger = Ledger(empty_ledger())
+        self.ledger.profile = {}
+        self.rows = self.ledger["transactions"]
+        clock = patch.object(checkup, "local_today", return_value=datetime.datetime(2026, 10, 18))
+        self.now = clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_filter_after_matching_keeps_cross_period_evidence_and_decisions(self):
+        self.rows.extend([
+            tx("a", 10, "2026-09-30", merchant="店", account_id="acc_cash", source="manual"),
+            tx("b", 10, "2026-10-01", merchant="店", sources=[
+                {"provider": "wechat", "transaction_id": "wx001", "raw": {"name": "PRIVATE"}}]),
+            tx("unrelated", 3, confidence=0.2),
+        ])
+        args = {"month": "2026-10", "account": "银行卡", "source": "wechat", "details": True}
+        result = checkup.checkup(self.ledger, **args)
+        self.assertEqual(result["coverage"]["count"], 1)
+        issue = result["groups"][0]["items"][0]
+        self.assertEqual(set(issue["ids"]), {"a", "b"})
+        self.assertNotIn("PRIVATE", json.dumps(issue))
+        self.assertEqual(len(issue["rows"]), 2)
+        self.assertEqual(issue["if_confirmed"]["delta"], -10)
+        decision = next(i for i in build_review_queue(self.ledger) if i["key"] == issue["key"])
+        self.ledger["review_queue"] = [findings.transition(decision, "dismissed")]
+        self.assertEqual(checkup.checkup(self.ledger, **args)["issue_count"], 0)
+        self.assertTrue(checkup.checkup(self.ledger, code="low_confidence")["issue_count"])
+
+    def test_credit_payment_is_high_priority_and_reopens_on_changed_evidence(self):
+        self.rows.extend([tx("card", 800, note="信用卡还款"), tx("candidate", 1500, confidence=0.3)])
+        result = checkup.checkup(self.ledger, limit=1)
+        self.assertGreaterEqual(result["group_count"], 2)
+        self.assertEqual(result["groups"][0]["code"], "credit_repayment")
+        item = next(i for i in build_review_queue(self.ledger) if i["code"] == "credit_repayment")
+        self.ledger["review_queue"] = [findings.transition(item, "resolved")]
+        self.assertEqual(checkup.checkup(self.ledger, code="credit_repayment")["issue_count"], 0)
+        self.rows[0]["amount"] = 850
+        changed = checkup.checkup(self.ledger, code="credit_repayment")["groups"][0]["items"][0]
+        self.assertEqual(changed["if_confirmed"], {"metric": "expense", "delta": -850})
+        self.assertIn("reopened", changed)
+
+    def test_pending_category_decision_is_shared_with_workbench(self):
+        from ledger_core.services.workbench import review_issues
+        self.rows.append(tx("missing", 12, category="微信转账支出（待分类）", confidence=0.4))
+        pending = checkup.checkup(self.ledger, code="pending_category")
+        self.assertEqual(pending["issue_count"], 1)
+        self.assertEqual(checkup.checkup(self.ledger, code="low_confidence")["issue_count"], 0)
+        item = next(i for i in build_review_queue(self.ledger) if i["code"] == "pending_category")
+        self.ledger["review_queue"] = [findings.transition(item, "dismissed")]
+        self.assertEqual(checkup.checkup(self.ledger, code="pending_category")["issue_count"], 0)
+        self.assertEqual(review_issues(self.ledger, self.rows, "all"), [])
+
+    def test_unconfirmed_opening_and_previous_observation_stay_distinct(self):
+        self.rows.extend([tx("a", 10), tx("b", 20, day="2026-10-14")])
+        self.ledger["imports"] = [{"provider": "user-confirmed-cash-balance",
+                                   "observed_on": "2026-10-12", "user_confirmed_scopes": True,
+                                   "observations": [{"account_id": "acc_bank", "confirmed_cash_balance": 50}]}]
+        result = checkup.checkup(self.ledger, account="acc_bank")
+        account, = result["current_accounts"]
+        self.assertEqual(account["balance"], -30)
+        self.assertFalse(account["opening_confirmed"])
+        self.assertEqual(account["observation"]["amount"], 50)
+        self.assertEqual(account["later_ids"], ["b"])
+        self.assertFalse(any(group["code"] == "negative_balance" for group in result["groups"]))
+
+    def test_group_follows_partial_settlement_without_promoting_nearby_rows(self):
+        advance = tx("advance", 900, tags=["出差"], advance="open")
+        paid = tx("settled", 600, day="2026-11-01", kind="income")
+        settle(advance, paid)
+        self.rows.extend([advance, paid, tx("own", 300, x_project="出差"),
+                          tx("weak", 60, note="出差？"), tx("other", 100)])
+        snapshot = copy.deepcopy(self.ledger)
+        result = checkup.group(self.ledger, query="出差", month="2026-10")
+        self.assertEqual([item["id"] for item in result["candidates"]], ["weak"])
+        self.assertEqual([row["id"] for row in result["confirmed"] if row["outside_period"]], ["settled"])
+        self.assertEqual(result["cash_paid"], 1200)
+        self.assertEqual(result["personal_spending"], 300)
+        self.assertEqual(result["advanced"], 900)
+        self.assertEqual(result["reimbursed"], 600)
+        self.assertEqual(result["outstanding"], 300)
+        self.assertEqual(result["net_outflow"], 600)
+        self.assertEqual(result["totals"]["income"], 0)
+        modified = checkup.group(self.ledger, query="出差", include=["weak"], exclude=["own"])
+        self.assertEqual(modified["personal_spending"], 60)
+        self.assertEqual(snapshot, self.ledger)
+
+    def test_group_alias_member_and_partial_refund_from_a_later_month(self):
+        self.ledger["preferences"]["merchant_aliases"] = {"简写": "测试商店"}
+        self.rows.extend([
+            tx("purchase", 100, merchant="简写", x_member="甲", tags=["家庭"]),
+            tx("refund", 25, "2026-11-03", kind="refund", related_transaction_id="purchase", relation="refund"),
+            tx("other", 150, merchant="测试商店", x_member="乙"),
+        ])
+        suggestions = checkup.group(self.ledger)["suggestions"]
+        self.assertIn({"by": "merchant", "value": "测试商店", "count": 2}, suggestions)
+        result = checkup.group(self.ledger, merchant="测试商店", member="甲", start="2026-10-01", end="2026-10-31")
+        self.assertEqual(result["personal_spending"], 75)
+        self.assertEqual(result["net_outflow"], 75)
+        self.assertEqual(checkup.group(self.ledger, include=["refund"])["net_outflow"], 75)
+        self.assertEqual(checkup.month_check(self.ledger)["totals"]["refund"], 0)
+
+    def test_conflicting_identity_not_double_counted_and_distinct_orders_retained(self):
+        self.rows.extend([tx("a", 28, tags=["午饭"], wechat_transaction_id="wx1", merchant="餐厅"),
+                          tx("b", 28, tags=["午饭"], merchant="餐厅", sources=[{"provider": "wechat", "transaction_id": "wx2"}])])
+        self.assertEqual(checkup.checkup(self.ledger, code="duplicate_suspected")["issue_count"], 0)
+        self.assertEqual(checkup.group(self.ledger, tag="午饭")["cash_paid"], 56)
+        self.rows[1]["sources"][0]["transaction_id"] = "wx1"
+        result = checkup.group(self.ledger, tag="午饭")
+        self.assertEqual(result["cash_paid"], 0)
+        self.assertEqual(len(result["candidates"]), 2)
+        self.assertEqual(checkup.checkup(self.ledger, code="source_conflict")["issue_count"], 1)
+
+    def test_month_to_date_category_and_label_changes_reconcile_to_the_cent(self):
+        self.rows.extend([
+            tx("old", 3800.01, "2026-09-04", category="外食"),
+            tx("previous_late", 2000, "2026-09-25"),
+            tx("meal", 3600.01, category="外食"), tx("fix", 800, category="其他", tags=["一次性"]),
+            tx("late", 500, "2026-10-19"),
+            tx("refund", 10, kind="refund", related_transaction_id="old", relation="refund"),
+            tx("transfer", 900, kind="transfer", to_account_id="acc_cash"),
+            tx("advance", 750, advance="open"), tx("passthrough", 360, excluded_from_totals=True),
+        ])
+        self.ledger["budgets"] = [{"id": "cap", "amount": 3700, "month": "2026-10", "category": "餐饮"}]
+        snapshot = copy.deepcopy(self.ledger)
+        result = checkup.month_check(self.ledger, month="2026-10", details=True)
+        comparison = result["comparison"]
+        self.assertEqual(comparison["previous_period"]["end"], "2026-09-18")
+        self.assertEqual(comparison["delta"]["expense"], 600)
+        self.assertEqual(sum(item["delta"] for item in comparison["by_category"]), 600)
+        self.assertEqual({c["label"]: c["delta"] for c in comparison["by_kind"]}, {"one_off": 800, "other": -200})
+        self.assertEqual(result["net_spending"], 4390.01)
+        self.assertEqual(result["refunds"][0]["related_transaction_id"], "old")
+        self.assertEqual(result["budgets"][0]["remaining"], 99.99)
+        self.assertEqual(result["remaining_days"], 13)
+        self.assertEqual(checkup.month_check(self.ledger, exclude=["fix"])["comparison"]["delta"]["expense"], -200)
+        self.assertEqual(snapshot, self.ledger)
+
+    def test_short_previous_month_omits_unmatched_days_only_from_comparison(self):
+        self.now.return_value = datetime.datetime(2024, 3, 30)
+        self.rows.extend([tx("a", 100, "2024-02-29"), tx("b", 130, "2024-03-29"), tx("c", 600, "2024-03-30")])
+        result = checkup.month_check(self.ledger)
+        self.assertEqual(result["totals"]["expense"], 730)
+        self.assertEqual(result["comparison"]["delta"]["expense"], 30)
+        self.assertEqual(result["comparison"]["period"]["end"], "2024-03-29")
+        past = checkup.month_check(self.ledger, month="2024-02")
+        self.assertEqual(past["comparison"]["previous_period"]["end"], "2024-01-31")
+        self.assertIsNone(past["comparison"]["delta"])
+        self.assertTrue(past["comparison"]["limitations"])
+
+    def test_profile_income_coverage_and_subscription_flags(self):
+        self.ledger.profile = {"reporting": {"version": 1, "income_label": "家庭收入", "income_adjustments": [
+            {"id": "work", "member": "甲", "label": "工作走账", "sign": -1,
+             "match": {"type": "expense", "category": "工作走账", "excluded_from_totals": True}}]}}
+        self.rows.extend([
+            tx("before", 15, "2026-09-07", merchant="商店", tags=["订阅"]),
+            tx("current", 20, merchant="商店", tags=["订阅"]),
+            tx("income", 3000, kind="income"), tx("work", 2500, excluded_from_totals=True, category="工作走账"),
+        ])
+        result = checkup.month_check(self.ledger)
+        self.assertEqual(result["totals"]["income"], 500)
+        self.assertEqual(result["subscription_checks"][0]["delta"], 5)
+        self.assertIn("manual", result["coverage"]["unverified_providers"])
+        self.rows.append(tx("extra", 20, merchant="商店", tags=["订阅"]))
+        self.assertIn("多笔", checkup.month_check(self.ledger)["subscription_checks"][0]["reason"])
+
+    def test_cli_explicit_synthetic_path_is_read_only(self):
+        self.rows.extend([tx("a", 12, "2025-01-01", tags=["早餐"])])
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = Path(folder) / "fixture.json"
+            ledger.write_text(json.dumps(self.ledger))
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "LAZY_LEDGER_FILE": str(ledger)}
+            def run(*args):
+                return subprocess.run([str(SCRIPTS / "ledger"), *args, "--ledger", str(ledger)],
+                                      cwd=folder, env=env, text=True, capture_output=True)
+            before = ledger.read_bytes()
+            for command in (["checkup", "--details"], ["group", "--tag", "早餐"], ["month-check", "--month", "2025-01"]):
+                completed = run(*command, "--json")
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertTrue(json.loads(completed.stdout)["read_only"])
+            self.assertNotEqual(run("checkup", "--month", "2025-01", "--start", "2025-01-15").returncode, 0)
+            self.assertNotEqual(run("group", "--include", "unknown").returncode, 0)
+            self.assertNotEqual(run("month-check", "--month", "2025-01", "--exclude", "unknown").returncode, 0)
+            self.assertEqual(ledger.read_bytes(), before)
+            self.assertFalse((Path(folder) / "fixture-runtime").exists())

@@ -3,7 +3,15 @@
 Every role starts with `context --task ...`. It includes ledger identity, revision,
 schema and semantics versions, profile and capability tokens, coverage, extension
 summaries and local Git status. Reload after relevant changes. Context does not
-load converter source into every task; `schema show` exposes the full manifest.
+load converter source into every task. `schema show` exposes the full manifest.
+
+`context --task record` omits report components, extension descriptions and
+observation statistics. It supplies active rules, current prose, account
+choices and a `write_token` binding the resolved path, ledger identity, file
+contents, revision, profile and runtime. An explicit “已替代历史…仅供追溯”
+level-two heading starts an archive in the profile. The complete document
+still participates in conflict detection. Read the full document when
+reviewing old rules or changing preferences.
 
 `capabilities.presentation.openui` is discovered from the installed component
 catalog, including versions, data refs and read-only status. It is overlaid in

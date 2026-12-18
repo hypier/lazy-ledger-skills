@@ -17,6 +17,8 @@ from ledger_core.services import common
 from ledger_core.services import habits
 from ledger_core.services import interpretation
 from ledger_core.services import presentation
+from ledger_core.services.mutations import DuplicateTransaction
+from ledger_core.storage.repository import write_token
 from ledger_core.storage.documents import ledger_lock
 
 
@@ -92,6 +94,8 @@ def _invoke(func, args, *, revision=None):
         from ledger_core.services.history import flush_auto_sync
         flush_auto_sync(args.ledger)
         return 200, result if result is not None else {"ok": True}
+    except DuplicateTransaction as exc:
+        return 409, {"error": "likely_duplicate", "candidates": exc.candidates}
     except SystemExit as exc:
         return (409 if exc.code == 2 else 400), {"error": str(exc.code)}
     except ValueError as exc:
@@ -216,9 +220,17 @@ def make_handler(ledger_path):
                 return _send(self, 200, body=content, content_type=content_type)
             from ledger_core.services import workbench
 
-            ledger = common.load_ledger(ledger_path, create=True)
             try:
-                payload = workbench.payload(ledger, query)
+                ledger = common.load_ledger(ledger_path, create=True, read_only=True)
+                token = write_token(ledger) if ledger.file_digest else None
+                if path == "/api/workbench/checkup":
+                    from ledger_core.services.checkup import checkup
+                    month = query.get("month")
+                    result = checkup(ledger, month=None if month == "all" else month)
+                    return _send(self, 200, {**result, "write_token": token})
+                rows_only = bool(token and self.headers.get("X-Ledger-Version") == token)
+                payload = workbench.payload(ledger, query, rows_only=rows_only)
+                payload["write_token"] = token
             except (ValueError, SystemExit) as exc:
                 return _send(self, 400, {"error": str(exc)})
             return _send(self, 200, payload)
@@ -227,7 +239,7 @@ def make_handler(ledger_path):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
-            if path == "/app" or path in WORKBENCH_ASSETS or path == "/api/workbench":
+            if path in {"/app", "/api/workbench", "/api/workbench/checkup"} or path in WORKBENCH_ASSETS:
                 return self._workbench_read(path, query)
             if path in {"/", "/settings"}:
                 from ledger_core.services import reports
@@ -310,6 +322,24 @@ def make_handler(ledger_path):
                 payload = proposals[0] if len(proposals) == 1 else {"count": len(proposals), "proposals": proposals}
                 _send(self, 200, payload)
                 return
+            if path == "/api/workbench/preview":
+                if not self._workbench_origin():
+                    return _send(self, 403, {"error": "forbidden_origin"})
+                if not isinstance(body, dict) or not isinstance(body.get("text"), str) or not body["text"].strip():
+                    return _send(self, 400, {"error": "请填写记账内容"})
+                try:
+                    ledger = common.load_ledger(ledger_path, create=True, read_only=True)
+                    rows = interpretation.parse_text_transactions(
+                        body["text"], ledger=ledger, currency=ledger["currency"], require_amount=False)
+                    if not rows:
+                        return _send(self, 400, {"error": "请填写记账内容"})
+                except (ValueError, SystemExit) as exc:
+                    return _send(self, 400, {"error": str(exc)})
+                fields = ("amount", "category", "type", "merchant", "occurred_at", "advance",
+                          "account", "to_account", "account_reason")
+                return _send(self, 200, {"revision": ledger["revision"],
+                             "write_token": write_token(ledger) if ledger.file_digest else None,
+                             "rows": [{key: row.get(key) for key in fields} for row in rows]})
             if path in {"/api/workbench/transactions", "/api/workbench/budgets"}:
                 if not self._workbench_origin():
                     return _send(self, 403, {"error": "forbidden_origin"})
@@ -322,11 +352,31 @@ def make_handler(ledger_path):
                     operation_id = body.get("operation_id")
                     if not isinstance(operation_id, str) or not operation_id or len(operation_id) > 100:
                         return _send(self, 400, {"error": "operation_id_required"})
-                    fields = set(body) - {"expected_revision", "operation_id"}
+                    if type(body.get("allow_duplicate", False)) is not bool or (
+                            "context_token" in body and not isinstance(body["context_token"], str)):
+                        return _send(self, 400, {"error": "invalid_confirmation"})
+                    fields = set(body) - {"expected_revision", "operation_id", "allow_duplicate", "context_token"}
                     if fields - (TRANSACTION_EDITS | {"text"}) or not _valid_transaction_fields(body, fields):
                         return _send(self, 400, {"error": "unsupported_transaction_fields"})
-                    status, payload = _invoke(commands.add_transaction, _add_args(ledger_path, body))
-                    if status == 400 and payload.get("error") == "Stale proposal revision; reload context":
+                    args = _add_args(ledger_path, body)
+                    args.background_history = True
+                    args.context_token = body.get("context_token")
+                    # Confirmation of one candidate must never bypass duplicate checks on a whole batch.
+                    if args.text and args.allow_duplicate:
+                        try:
+                            ledger = common.load_ledger(ledger_path, create=True, read_only=True)
+                            if operation_id not in ledger.get("operations", {}):
+                                if ledger.file_digest and args.context_token != write_token(ledger):
+                                    return _send(self, 409, {"error": "stale_revision"})
+                                rows = interpretation.parse_text_transactions(
+                                    args.text, ledger=ledger, currency=ledger["currency"])
+                                if len(rows) != 1:
+                                    return _send(self, 400, {"error": "请单独确认重复的那一笔"})
+                        except (ValueError, SystemExit) as exc:
+                            return _send(self, 400, {"error": str(exc)})
+                    status, payload = _invoke(commands.add_transaction, args)
+                    if status == 400 and payload.get("error") in {
+                            "Stale proposal revision; reload context", "Ledger or rules changed; reload context"}:
                         status, payload = 409, {"error": "stale_revision"}
                 else:
                     if (set(body) - {"expected_revision", "amount", "month", "category"}

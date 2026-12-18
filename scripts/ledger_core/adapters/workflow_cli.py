@@ -89,7 +89,21 @@ def dispatch(args):
         if args.command == "report" and args.action in {"ui-spec", "data", "compose", "validate", "watch"}:
             generation_dispatch(args)
             return
-        if args.command == "metadata-migrate":
+        if args.command in {"checkup", "group", "month-check"}:
+            from ..services import checkup
+            from ..storage import repository
+            ledger = repository.load(args.ledger, create=False, read_only=True)
+            if args.command == "month-check":
+                result = checkup.month_check(ledger, month=args.month, exclude=args.exclude, details=args.details)
+            elif args.command == "group":
+                result = checkup.group(ledger, month=args.month, start=args.start, end=args.end, tag=args.tag,
+                                       merchant=args.merchant, member=args.member, query=args.query,
+                                       include=args.include, exclude=args.exclude)
+            else:
+                result = checkup.checkup(ledger, month=args.month, start=args.start, end=args.end,
+                                         account=args.account, source=args.source, code=args.code,
+                                         limit=args.limit, details=args.details)
+        elif args.command == "metadata-migrate":
             result = migrations.apply(args.ledger, read(args.input)) if args.apply else migrations.prepare(args.ledger, read(args.input))
         elif args.command == "proposal":
             if args.action == "prepare":
@@ -148,6 +162,33 @@ def add_commands(sub):
         parser.add_argument("--ledger", required=True)
         parser.set_defaults(func=dispatch)
         return parser
+
+    for name, help_text in (
+        ("checkup", "Rank unresolved findings with evidence (read only)"),
+        ("group", "Inspect a temporary group with linked refunds and repayments (read only)"),
+        ("month-check", "Compare recorded spending over matching monthly periods (read only)"),
+    ):
+        p = leaf(sub, name, help_text)
+        p.add_argument("--json", action="store_true", help="JSON is the default output")
+        p.add_argument("--month", help="YYYY-MM")
+        if name != "month-check":
+            p.add_argument("--start", help="Inclusive YYYY-MM-DD, instead of --month")
+            p.add_argument("--end", help="Inclusive YYYY-MM-DD, instead of --month")
+        if name != "checkup":
+            p.add_argument("--exclude", action="append", default=[], help="Omit a transaction ID for this view only")
+        if name != "group":
+            p.add_argument("--details", action="store_true", help="Include supporting transaction rows")
+        if name == "checkup":
+            p.add_argument("--account", help="Account name or ID")
+            p.add_argument("--source", help="Statement provider or source")
+            p.add_argument("--code", help="Review finding code")
+            p.add_argument("--limit", type=int, default=3, help="Maximum number of finding groups")
+        if name == "group":
+            p.add_argument("--tag", help="Exact tag or project")
+            p.add_argument("--merchant", help="Exact merchant or confirmed alias")
+            p.add_argument("--member", help="Household member")
+            p.add_argument("--query", help="Search for a project or tag, showing weaker text matches separately")
+            p.add_argument("--include", action="append", default=[], help="Select a transaction ID explicitly")
     group = sub.add_parser("proposal", help="Prepare, commit and undo versioned proposals").add_subparsers(dest="action", required=True)
     for name in ("prepare", "commit"):
         p = leaf(group, name, name + " a proposal")

@@ -1,11 +1,21 @@
 """Natural-language event interpretation; no persistence."""
 import re
+from datetime import datetime
 from ledger_core.domain.model import default_currency
+from ledger_core.domain.money import decimal_amount
 from ledger_core.domain.metrics import tx_day, compact_candidate
+from ledger_core.domain.sources import REPAYMENT_FEES, repayment_exception, source_ids, transfer_hint
 
-from ledger_core.domain.vocabulary import (ACCOUNT_KEYWORDS, ADVANCE_KEYWORDS, AMOUNT_RE, CATEGORY_KEYWORDS, CHINESE_DIGITS, DATE_TOKEN_RE, FALLBACK_MERCHANTS, INCOME_ONLY_CATEGORIES, KNOWN_MERCHANTS, METHOD_KEYWORDS, ORIGINAL_PRICE_RE, PAID_AMOUNT_RE, RED_PACKET_EXPENSE_KEYWORDS, RED_PACKET_INCOME_KEYWORDS, REIMBURSE_EXPECTED_KEYWORDS, REIMBURSE_INCOME_KEYWORDS, REPAYMENT_INCOME_KEYWORDS, TAG_KEYWORDS, TOTAL_HINTS, TRANSFER_VERBS, TYPE_KEYWORDS, TYPE_LABELS, TYPE_LINE_MAP)
-from ledger_core.services.common import (apply_account_fields, apply_aliases_to_text, infer_transfer_route, parse_when, preferred_category, safe_amount, unique_tags)
-from ledger_core.services.habits import (apply_habit_to_proposal, apply_usage_defaults, match_habit, seed_habits_if_needed)
+from ledger_core.domain.vocabulary import (
+    ACCOUNT_KEYWORDS, ADVANCE_KEYWORDS, AMOUNT_RE, CARD_SUFFIX_RE, CATEGORY_KEYWORDS,
+    CHINESE_DIGITS, CLOCK_RE, DATE_TOKEN_RE, FALLBACK_MERCHANTS, INCOME_ONLY_CATEGORIES,
+    KNOWN_MERCHANTS, METHOD_KEYWORDS, MISSING_AMOUNT_RE, ORIGINAL_PRICE_RE, PAID_AMOUNT_RE, QUANTITY_RE,
+    RED_PACKET_EXPENSE_KEYWORDS, RED_PACKET_INCOME_KEYWORDS, REIMBURSE_EXPECTED_KEYWORDS,
+    REIMBURSE_INCOME_KEYWORDS, REPAYMENT_INCOME_KEYWORDS, TAG_KEYWORDS, TOTAL_AMOUNT_RE,
+    TRANSFER_VERBS, TYPE_KEYWORDS, TYPE_LABELS, TYPE_LINE_MAP,
+)
+from ledger_core.services.common import (apply_account_fields, apply_aliases_to_text, infer_transfer_route, parse_when, preferred_category, safe_amount, unique_tags, visible_accounts)
+from ledger_core.services.habits import apply_habit_to_proposal, apply_usage_defaults, match_habit
 
 
 def classify_event_detailed(text):
@@ -34,6 +44,18 @@ def classify_event_detailed(text):
             "reasons": reasons,
         }
 
+    exception = repayment_exception(text)
+    if exception in REPAYMENT_FEES:
+        return decide("repayment_fee", "expense", "其他", rule="repayment_exception", match=exception)
+    if exception:
+        return decide("unconfirmed_repayment", None, None, confidence=0,
+                      rule="repayment_exception", match=exception)
+    route = infer_transfer_route(text)
+    if route:
+        return decide("own_account_transfer", "transfer", "转账", {}, 0.9,
+                      "TRANSFER_ROUTE_RE", "->".join(str(part) for part in route if part))
+    if transfer_hint(text):
+        return decide("own_account_transfer", "transfer", "转账", confidence=0.8)
     for keyword in REPAYMENT_INCOME_KEYWORDS:
         if keyword in text:
             return decide("repayment_arrival", "income", "收入", {"reimburse": True}, 0.9,
@@ -64,12 +86,6 @@ def classify_event_detailed(text):
             # as ordinary spending.
             return decide("advance_out", "expense", "其他", {"advance": True}, 0.7,
                           "ADVANCE_KEYWORDS", keyword)
-    # An explicit route between two of the user's own accounts is a transfer,
-    # even when the wording is "转100到" rather than the literal "还信用卡".
-    route = infer_transfer_route(text)
-    if route:
-        return decide("own_account_transfer", "transfer", "转账", {}, 0.9,
-                      "TRANSFER_ROUTE_RE", "->".join(str(part) for part in route if part))
     for tx_type, keywords in TYPE_KEYWORDS.items():
         for keyword in keywords:
             if keyword in text:
@@ -156,7 +172,12 @@ def parse_amount_line(line):
 def chinese_amount(value):
     """Convert the common short Chinese money forms used in chat."""
     if value.isdigit():
-        return float(value)
+        return int(value)
+    if "万" in value:
+        large, small = value.split("万", 1)
+        if not large or "万" in small:
+            raise SystemExit("Ambiguous amount")
+        return chinese_amount(large) * 10000 + (chinese_amount(small) if small else 0)
     total = 0
     current = 0
     units = {"十": 10, "百": 100, "千": 1000}
@@ -168,47 +189,58 @@ def chinese_amount(value):
             current = 0
         else:
             return None
-    return float(total + current) if total or current else None
+    return total + current
+
+
+def _transaction_time(text, date_token, without_date):
+    value = parse_when(date_token)
+    clock = CLOCK_RE.search(without_date)
+    if not clock:
+        return value
+    hour = int(chinese_amount(clock["hour"]))
+    if re.search(r"昨晚|今晚|前晚|昨夜|下午|傍晚|晚上|夜里", text) and hour < 12:
+        hour += 12
+    elif hour == 12 and "凌晨" in text:
+        hour = 0
+    minute = 30 if clock["half"] else int(clock["minute"] or clock["minutes"] or 0)
+    try:
+        return datetime.fromisoformat(value).replace(
+            hour=hour, minute=minute, second=int(clock["second"] or 0)
+        ).isoformat(timespec="seconds")
+    except ValueError as exc:
+        raise SystemExit("Invalid transaction time") from exc
+
+
+def _money_tokens(text):
+    # Keep character offsets stable so splitting never rewrites the user's evidence.
+    masked = text
+    for pattern in (DATE_TOKEN_RE, CLOCK_RE, CARD_SUFFIX_RE, QUANTITY_RE, ORIGINAL_PRICE_RE):
+        masked = pattern.sub(lambda m: " " * len(m[0]), masked)
+    matches = list(AMOUNT_RE.finditer(masked))
+    for label in (PAID_AMOUNT_RE, TOTAL_AMOUNT_RE):
+        labeled = [m for m in matches if label.search(masked[:m.start()])]
+        if labeled:
+            return masked, labeled
+    return masked, matches
 
 
 def extract_amount(text):
-    chinese = re.search(r"(?:实付|券后|合计|一共|总计|总共|共计|花了|用了)\s*(?:[为是:：]?\s*)?([零〇一二两三四五六七八九十百千]+)\s*(?:元|块|块钱)", text)
-    if chinese:
-        value = chinese_amount(chinese.group(1))
-        if value is not None:
-            cleaned = f"{text[:chinese.start()]} {text[chinese.end():]}"
-            return round(value, 2), cleaned
-    # A labeled total is semantic evidence, so prefer its number over a
-    # nearby quantity (for example, “合计38元，买了2杯咖啡”).
-    labeled_total = re.search(
-        r"(?:实付|券后|合计|一共|总计|总共|共计)(?:花了|用了)?\s*(?:[为是:：]?\s*)?(\d+(?:\.\d{1,2})?)\s*(?:元|块|块钱)?",
-        text,
-    )
-    if labeled_total and not re.search(r"(?:实付|券后)", text[: labeled_total.start()]):
-        value = round(float(labeled_total.group(1)), 2)
-        cleaned = f"{text[:labeled_total.start()]} {text[labeled_total.end():]}"
-        # Remove other numeric tokens only after retaining the labeled total.
-        cleaned = AMOUNT_RE.sub(" ", cleaned)
-        return value, cleaned
-    paid = PAID_AMOUNT_RE.search(text)
-    cleaned = ORIGINAL_PRICE_RE.sub(" ", text)
-    if paid:
-        cleaned = PAID_AMOUNT_RE.sub(" ", cleaned)
-        cleaned = AMOUNT_RE.sub(" ", cleaned)
-        return round(float(paid.group(1)), 2), cleaned
-    matches = list(AMOUNT_RE.finditer(cleaned))
+    cleaned, matches = _money_tokens(text)
     if not matches:
         return None, cleaned
-    values = [match.group(1) for match in matches]
-    if len(values) > 1:
-        if any(hint in text for hint in TOTAL_HINTS):
-            match = matches[-1]
-            cleaned = f"{cleaned[:match.start()]} {cleaned[match.end():]}"
-            return round(float(match.group(1)), 2), cleaned
-        raise SystemExit(f"Multiple amounts found: {', '.join(values)}")
+    if len(matches) > 1:
+        raise SystemExit("Multiple amounts found: " + ", ".join(m[0] for m in matches))
     match = matches[0]
-    cleaned = f"{cleaned[:match.start()]} {cleaned[match.end():]}"
-    return round(float(match.group(1)), 2), cleaned
+    whole = match["whole"].replace(",", "")
+    if not whole[0].isdigit():
+        whole = chinese_amount(whole)
+    jiao = chinese_amount(match["jiao"] or "0")
+    fen = chinese_amount(match["fen"] or match["fen_only"] or "0")
+    try:
+        amount = decimal_amount(whole) + decimal_amount(10 * jiao + fen) / 100
+    except ValueError as exc:
+        raise SystemExit("Invalid amount") from exc
+    return float(amount), AMOUNT_RE.sub(" ", cleaned)
 
 
 def strip_known_tokens(text):
@@ -237,7 +269,10 @@ def infer_merchant(cleaned_text, category, original_text=""):
     parts = [part for part in parts if part != category]
     # A single leftover character is a fragment of the original phrase (给, 的,
     # 买), not a merchant name; prefer the fallback list over it.
-    parts = [part for part in parts if len(part) > 1]
+    parts = [part for part in parts if len(part) > 1 and part not in {
+        "买了", "花了", "用了", "一共", "合计", "总计", "实付", "的卡", "付了", "付的",
+        "早上", "晚上", "上午", "下午",
+    }]
     if parts:
         return parts[0]
     for merchant in FALLBACK_MERCHANTS:
@@ -250,20 +285,25 @@ def split_line_by_amounts(line):
     line = line.strip()
     if not line:
         return []
-    if PAID_AMOUNT_RE.search(line) or any(hint in line for hint in TOTAL_HINTS):
-        return [line]
-    date_token = extract_date_token(line)
-    working = line.replace(date_token, " ", 1) if date_token else line
-    working = ORIGINAL_PRICE_RE.sub(" ", working)
-    matches = list(AMOUNT_RE.finditer(working))
+    _, matches = _money_tokens(line)
+    matches = sorted([*matches, *MISSING_AMOUNT_RE.finditer(line)], key=lambda m: m.start())
     if len(matches) <= 1:
         return [line]
+    date_token = extract_date_token(line[:matches[0].start()])
     items = []
+    start = 0
     for index, match in enumerate(matches):
-        start = 0 if index == 0 else matches[index - 1].end()
-        piece = working[start:match.end()].strip()
+        end = len(line)
+        if index < len(matches) - 1:
+            between = line[match.end():matches[index + 1].start()]
+            separator = re.search("[，,]", between)
+            end = match.end() + (separator.end() if separator else 0)
+        piece = line[start:end].strip(" ，,")
+        start = end
         if piece:
-            items.append(f"{date_token} {piece}".strip() if date_token else piece)
+            if date_token and not extract_date_token(piece):
+                piece = f"{date_token} {piece}"
+            items.append(piece)
     return items or [line]
 
 
@@ -339,27 +379,36 @@ def parse_text_transaction(text, ledger=None, currency="CNY", source="text", con
     if not raw_text:
         raise SystemExit("Text is required")
     raw_text = apply_aliases_to_text(ledger, raw_text)
-    if ledger is not None:
-        seed_habits_if_needed(ledger)
     date_token = extract_date_token(raw_text)
     date_text_removed = raw_text.replace(date_token, " ", 1) if date_token else raw_text
     amount, amount_removed = extract_amount(date_text_removed)
     decision = classify_event_detailed(raw_text)
+    if decision["event"] == "unconfirmed_repayment":
+        raise SystemExit("还款未成功或已退回，请先核对实际扣款和退款记录")
     tx_type = decision["type"]
     event_category = decision["category"]
     event_flags = decision["flags"]
-    merchant = infer_merchant(amount_removed, infer_category(raw_text, tx_type), raw_text)
-    category = preferred_category(ledger, merchant, event_category or infer_category(raw_text, tx_type))
+    merchant = infer_merchant(amount_removed, event_category, raw_text)
+    merchant_category = preferred_category(ledger, merchant, None) if tx_type == "expense" else None
+    category = merchant_category or event_category or "其他"
     if tx_type == "expense" and re.search(r"(?:转账-?转给|转账给|转给)", raw_text):
         category = "人情往来"
-    method = infer_method(raw_text)
-    account = infer_account(raw_text, method)
+    # The debt instrument in a fee description does not identify the payer.
+    funding_text = re.sub(r"信用卡|贷记卡|花呗|白条", "", raw_text) if decision["event"] == "repayment_fee" else raw_text
+    method = infer_method(funding_text)
+    account = infer_account(funding_text, method)
     tags = infer_tags(raw_text)
     habit = match_habit(ledger, raw_text, merchant)
+    # Spending is the parser's default. A positive signal for a different
+    # direction (refund, transfer, repayment, etc.) outranks a recurring rule.
+    explicit_direction = decision["event"] not in {"spending", "unknown_spending"} or "支出" in raw_text
+    if habit and explicit_direction and (tx_type != habit.get("type", "expense") or event_flags):
+        habit = None
     amount_from_habit = False
     if amount is None:
         can_fill = (
             habit
+            and not MISSING_AMOUNT_RE.search(raw_text)
             and habit.get("amount") is not None
             and habit.get("source") == "manual"
             and habit.get("amount_locked", False)
@@ -382,7 +431,7 @@ def parse_text_transaction(text, ledger=None, currency="CNY", source="text", con
         "amount": amount,
         "currency": default_currency(currency or (ledger or {}).get("currency")),
         "category": category,
-        "occurred_at": parse_when(date_token),
+        "occurred_at": _transaction_time(raw_text, date_token, date_text_removed),
         "source": source,
         "confidence": confidence,
         "tags": tags,
@@ -409,12 +458,35 @@ def parse_text_transaction(text, ledger=None, currency="CNY", source="text", con
         proposal["account_from_text"] = True
     if event_flags.get("advance"):
         proposal["advance"] = "open"
+    suffixes = CARD_SUFFIX_RE.findall(raw_text)
+    if suffixes and habit:
+        habit = {k: v for k, v in habit.items() if k not in ("account", "account_id", "method")}
     apply_habit_to_proposal(proposal, habit, amount_from_habit=amount_from_habit)
+    if proposal["type"] != tx_type:
+        proposal["event"] = {"name": proposal["type"], "confidence": proposal["confidence"],
+                             "reasons": [{"rule": "confirmed_rule", "match": habit["phrase"]}]}
+        proposal["explained_by"] = "confirmed_rule: " + habit["phrase"]
+    if merchant_category and proposal["category"] == merchant_category:
+        proposal["_merchant_category"] = True
+    if suffixes:
+        # A specific card must not debit a generic card or the default wallet.
+        digits = re.search(r"\d{4}", suffixes[0])[0]
+        candidates = [a for a in visible_accounts(ledger or {}) if a.get("type") in {"bank", "credit"}
+                      and digits in re.findall(r"(?<!\d)\d{4}(?!\d)", a["name"])]
+        for key in ("account", "account_id", "method", "account_from_text"):
+            proposal.pop(key, None)
+        if len(suffixes) == len(candidates) == 1 and proposal["type"] != "transfer":
+            proposal["account_id"] = candidates[0]["id"]
+            proposal["account_from_text"] = True
+            return apply_account_fields(proposal, ledger, infer_route=False)
+        proposal["_unresolved_card"] = True
+        proposal["account_reason"] = "卡号尾数无法唯一确定付款账户"
+        return proposal
     apply_usage_defaults(proposal, ledger)
     return apply_account_fields(proposal, ledger)
 
 
-def parse_text_transactions(text, ledger=None, currency="CNY", source="text"):
+def parse_text_transactions(text, ledger=None, currency="CNY", source="text", *, require_amount=True):
     raw_text = (text or "").strip()
     if not raw_text:
         raise SystemExit("Text is required")
@@ -429,7 +501,8 @@ def parse_text_transactions(text, ledger=None, currency="CNY", source="text"):
         item_source = source
         confidence = None
     return [
-        parse_text_transaction(item, ledger=ledger, currency=currency, source=item_source, confidence=confidence)
+        parse_text_transaction(item, ledger=ledger, currency=currency, source=item_source,
+                               confidence=confidence, require_amount=require_amount)
         for item in items
     ]
 
@@ -442,24 +515,21 @@ def likely_duplicate_candidates(transactions, tx):
     candidates = []
     if not isinstance(tx, dict):
         return candidates
-    tx_external_id = normalized_text(tx.get("wechat_transaction_id"))
+    references = source_ids(tx)
+    providers = {provider for provider, _ in references}
     tx_amount = round(safe_amount(tx.get("amount")), 2)
     tx_merchant = normalized_text(tx.get("merchant"))
     tx_note = normalized_text(tx.get("note"))
     for existing in transactions:
         if not isinstance(existing, dict):
             continue
-        existing_external_id = normalized_text(existing.get("wechat_transaction_id"))
-        # Distinct authoritative statement references are separate source rows,
-        # even when date, amount, and merchant happen to match.
-        tx_statement_ref = normalized_text(tx.get("credit_statement_ref") or tx.get("bank_statement_ref"))
-        existing_statement_ref = normalized_text(existing.get("credit_statement_ref") or existing.get("bank_statement_ref"))
-        if tx_statement_ref and existing_statement_ref and tx_statement_ref != existing_statement_ref:
-            continue
-        if tx_external_id and existing_external_id:
-            if tx_external_id == existing_external_id:
+        if references:
+            other = source_ids(existing)
+            if references & other:
                 candidates.append(compact_candidate(existing))
-            continue
+                continue
+            if any(provider in providers for provider, _ in other):
+                continue
         if tx.get("type") and existing.get("type") and tx.get("type") != existing.get("type"):
             continue
         existing_amount = round(safe_amount(existing.get("amount")), 2)
@@ -480,6 +550,17 @@ def likely_duplicate_candidates(transactions, tx):
 def merge_overrides(proposal, args):
     merged = dict(proposal)
     if args.type:
+        if args.type != merged["type"]:
+            if merged.get("_habit", {}).get("amount_from_habit") and args.amount is None:
+                raise SystemExit("An explicit amount is required when changing direction")
+            merged["category"] = {"income": "收入", "transfer": "转账"}.get(args.type, "其他")
+            merged.pop("advance", None)
+            merged.pop("to_account", None)
+            merged.pop("to_account_id", None)
+            merged.pop("_merchant_category", None)
+            if args.type == "transfer" and merged.get("account_reason"):
+                for key in ("account", "account_id", "method", "account_reason"):
+                    merged.pop(key, None)
         merged["type"] = args.type
     if args.category:
         merged["category"] = args.category
@@ -487,15 +568,19 @@ def merge_overrides(proposal, args):
         merged["merchant"] = args.merchant
     if args.note is not None:
         merged["note"] = args.note
-    if args.method:
+    if args.account is not None or args.method:
+        if args.account is not None:
+            merged.pop("_unresolved_card", None)
+        merged.pop("account_id", None)
+        merged.pop("account_reason", None)
         merged["method"] = args.method
-    if args.account is not None:
         merged["account"] = args.account
     if getattr(args, "related_transaction_id", None) is not None:
         merged["related_transaction_id"] = args.related_transaction_id
     if getattr(args, "relation", None) is not None:
         merged["relation"] = args.relation
     if getattr(args, "to_account", None):
+        merged.pop("to_account_id", None)
         merged["to_account"] = args.to_account
     if args.tags:
         merged["tags"] = unique_tags(merged.get("tags"), args.tags)
@@ -503,6 +588,15 @@ def merge_overrides(proposal, args):
         merged["occurred_at"] = parse_when(args.date or args.occurred_at)
     if args.amount is not None:
         merged["amount"] = args.amount
+    if "_habit" in merged:
+        used = merged["_habit"]
+        fields = [name for name in used["fields"]
+                  if getattr(args, "account" if name == "account_id" else name, None) is None
+                  and merged.get(name) == proposal.get(name)]
+        if fields:
+            merged["_habit"] = {**used, "fields": fields, "amount_from_habit": "amount" in fields}
+        else:
+            merged.pop("_habit")
     if args.source:
         merged["source"] = args.source
     if args.confidence is not None:

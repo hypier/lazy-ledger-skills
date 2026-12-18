@@ -20,8 +20,9 @@ from __future__ import annotations
 from ledger_core.domain import money
 
 import datetime
-from collections import defaultdict
+from collections import Counter, defaultdict
 from ledger_core.domain.semantics import counts_as
+from ledger_core.domain.sources import category_confirmed, source_ids, transaction_day
 
 # Severity ordering used when the caller only wants the top few findings.
 SEVERITY = {"alert": 0, "warn": 1, "info": 2, "praise": 3}
@@ -236,58 +237,60 @@ def find_habit_merchants(transactions, today, currency="CNY"):
 DUPLICATE_HABIT_REPEATS = 4
 
 
-def _repeated_amount(transactions, subject, amount):
-    """Whether ``subject`` is routinely charged this exact amount."""
-    hits = [
-        row
-        for row in transactions
-        if _counts(row)
-        and (row.get("merchant") == subject or row.get("category") == subject)
-        and abs(_amount(row) - amount) <= DUPLICATE_AMOUNT_TOLERANCE
-    ]
-    return len(hits) >= DUPLICATE_HABIT_REPEATS
-
-
 def find_duplicate_suspected(transactions, today, currency="CNY"):
-    """Rows that look like the same purchase entered twice.
-
-    This outranks every other finding: an outlier might be a real expense, but a
-    duplicate is definitely an error, and it inflates a total the user trusts.
-    Detection is deliberately strict -- same amount to the cent, compatible
-    merchant, within two days, and not a recurring habit -- because a false
-    accusation of double-entry is worse than a missed one.
-    """
-    counted = [
-        row for row in transactions if _counts(row) and row.get("type") in (None, "expense")
-    ]
+    """Compare nearby payments, respecting separate orders and routine purchases."""
+    counted = [row for row in transactions if _counts(row)]
     counted.sort(key=lambda row: (_day(row), _amount(row)))
+    frequencies = Counter()
+    buckets = defaultdict(list)
+    for index, row in enumerate(counted):
+        cents = round(_amount(row) * 100)
+        merchant, category = row.get("merchant"), row.get("category")
+        for subject in {merchant, category} - {None, ""}:
+            frequencies[subject, cents] += 1
+        # Match a named merchant directly; fall back to the category only
+        # when at least one side has no merchant information.
+        if merchant:
+            buckets["merchant", merchant.strip(), cents].append(index)
+        if category:
+            buckets["category", category, cents].append(index)
+            if not merchant:
+                buckets["unnamed", category, cents].append(index)
+
     findings = []
     reported = set()
     for index, row in enumerate(counted):
         if row.get("id") in reported:
             continue
-        for other in counted[index + 1 :]:
-            if other.get("id") in reported:
+        day = transaction_day(row)
+        merchant, category = row.get("merchant"), row.get("category")
+        subject = merchant or category
+        if not day or not subject:
+            continue
+        amount = _amount(row)
+        cents = round(amount * 100)
+        prices = range(cents - 1, cents + 2)
+        if sum(frequencies[subject, price] for price in prices) >= DUPLICATE_HABIT_REPEATS:
+            continue
+        keys = [("merchant", merchant.strip()), ("unnamed", category)] if merchant else [("category", category)]
+        matches = sorted(i for key in keys for price in prices for i in buckets.get((*key, price), ()) if i > index)
+        refs = source_ids(row)
+        providers = {provider for provider, _ in refs}
+        for i in matches:
+            other = counted[i]
+            other_day = transaction_day(other)
+            if not other_day or other.get("id") in reported:
                 continue
-            first, second = _day(row), _day(other)
-            if not first or not second:
-                continue
-            try:
-                gap = abs(
-                    (datetime.date.fromisoformat(second) - datetime.date.fromisoformat(first)).days
-                )
-            except ValueError:
-                continue
+            gap = abs((day - other_day).days)
             if gap > DUPLICATE_WITHIN_HOURS // 24:
-                continue
-            amount = _amount(row)
+                break
             if abs(amount - _amount(other)) > DUPLICATE_AMOUNT_TOLERANCE:
                 continue
-            if not _same_subject(row, other):
+            # Shared references are handled by the source conflict check;
+            # different IDs in one channel are separate orders.
+            if providers and any(p in providers for p, _ in source_ids(other)):
                 continue
-            subject = row.get("merchant") or row.get("category")
-            if subject and _repeated_amount(transactions, subject, amount):
-                continue
+            first, second = _day(row), _day(other)
             reported.add(row.get("id"))
             reported.add(other.get("id"))
             label = row.get("merchant") or row.get("note") or row.get("category") or "一笔"
@@ -310,19 +313,6 @@ def find_duplicate_suspected(transactions, today, currency="CNY"):
             )
             break
     return findings
-
-
-def _same_subject(first, second):
-    """Whether two rows are plausibly the same purchase."""
-    first_merchant = (first.get("merchant") or "").strip()
-    second_merchant = (second.get("merchant") or "").strip()
-    if first_merchant and second_merchant:
-        return first_merchant == second_merchant
-    # Without a merchant, fall back to the category: two ¥48 meals two days
-    # apart at unrelated places are not the same purchase.
-    first_category = first.get("category") or ""
-    second_category = second.get("category") or ""
-    return bool(first_category) and first_category == second_category
 
 
 def find_missing_recurring(transactions, today, currency="CNY"):
@@ -401,7 +391,7 @@ def find_category_drift(transactions, today, currency="CNY"):
         merchant = (row.get("merchant") or "").strip()
         category = row.get("category")
         day = _day(row)
-        if not merchant or not category or not day:
+        if not merchant or not category or not day or category_confirmed(row):
             continue
         by_merchant[merchant][category].add(day[:7])
 
@@ -482,6 +472,7 @@ def find_missing_details(transactions, today, currency="CNY"):
         and month_key(row) == this_month
         and not row.get("merchant")
         and (row.get("category") or "其他") == "其他"
+        and not category_confirmed(row)
     ]
     if len(missing) < 3:
         return []

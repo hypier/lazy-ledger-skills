@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Argument parsing only; business services live in ledger_core."""
 import argparse
+import json
 import sys
 from ledger_core.adapters import commands
 from ledger_core.domain import vocabulary
@@ -85,6 +86,12 @@ def build_parser():
     p_record.add_argument("--id", default=None)
     p_record.add_argument("--operation-id", default=None)
     p_record.add_argument("--expected-revision", type=int, default=None)
+    p_record.add_argument("--context-token", help="write_token from context --task record")
+    p_record.add_argument("--items", type=json.loads, default=argparse.SUPPRESS,
+                          help="Resolved JSON array of independent transactions, without reparsing text")
+    p_record.add_argument("--original", default=argparse.SUPPRESS, help="Original evidence for --items")
+    p_record.add_argument("--background-history", action="store_true",
+                          help="Durably queue a local snapshot and return before Git finishes")
     p_record.add_argument("--allow-duplicate", action="store_true")
     p_record.add_argument("--json", action="store_true", help="Print the full payload instead of the reply")
     p_record.set_defaults(func=commands.record_command)
@@ -369,10 +376,17 @@ def build_parser():
     return parser
 
 def main(argv=None):
+    from ledger_core.services.mutations import DuplicateTransaction
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.func(args)
-    if getattr(args, "ledger", None) and args.command not in {"context", "serve", "history"}:
+    try:
+        args.func(args)
+    except DuplicateTransaction as exc:
+        print(json.dumps({"error": "likely_duplicate", "candidates": exc.candidates,
+                          "message": "Likely duplicate transaction. Pass --allow-duplicate to add anyway."},
+                         ensure_ascii=False, indent=2), file=sys.stderr)
+        raise
+    if getattr(args, "ledger", None) and args.command not in {"context", "serve", "history", "checkup", "group", "month-check"}:
         from ledger_core.services.history import flush_auto_sync
         result = flush_auto_sync(args.ledger)
         if result:

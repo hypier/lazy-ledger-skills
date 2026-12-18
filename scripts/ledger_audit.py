@@ -3,67 +3,23 @@
 
 import argparse
 import json
-import re
 from collections import Counter, defaultdict
-from datetime import date
-from difflib import SequenceMatcher
 from pathlib import Path
 
-
-REFERENCE_FIELDS = {
-    "wechat_transaction_id": "wechat",
-    "wechat_merchant_order_id": "wechat",
-    "bank_statement_ref": "bank",
-    "credit_statement_ref": "credit",
-    "derived_ref": "derived",
-}
-
-
-def normalized_merchant(transaction):
-    value = (
-        transaction.get("merchant")
-        or transaction.get("bank_counterparty")
-        or transaction.get("credit_statement_description")
-        or transaction.get("note")
-        or ""
-    )
-    return re.sub(r"[\W_]+", "", str(value).lower(), flags=re.UNICODE)
-
-
-def merchant_similarity(left, right):
-    left_value = normalized_merchant(left)
-    right_value = normalized_merchant(right)
-    if not left_value or not right_value:
-        return 0.0
-    if left_value == right_value:
-        return 1.0
-    if left_value in right_value or right_value in left_value:
-        return 0.95
-    return SequenceMatcher(None, left_value, right_value).ratio()
-
-
-def transaction_day(transaction):
-    value = str(transaction.get("occurred_at") or "")[:10]
-    try:
-        return date.fromisoformat(value)
-    except ValueError:
-        return None
+from ledger_core.domain.sources import (CandidateIndex, REFERENCE_FIELDS, REFERENCE_NAMES,
+                                        merchant_similarity, normalized_merchant, source_ids,
+                                        transaction_day)
 
 
 def source_families(transaction):
-    return {
-        family
-        for field, family in REFERENCE_FIELDS.items()
-        if str(transaction.get(field) or "").strip()
-    }
+    return {provider for provider, _ in source_ids(transaction)}
 
 
 def shared_reference(left, right):
-    for field in REFERENCE_FIELDS:
-        left_value = str(left.get(field) or "").strip()
-        right_value = str(right.get(field) or "").strip()
-        if left_value and left_value == right_value:
-            return field, left_value
+    common = source_ids(left) & source_ids(right)
+    if common:
+        provider, value = min(common)
+        return REFERENCE_NAMES.get(provider, provider), value
     return None
 
 
@@ -81,12 +37,12 @@ def compact(transaction):
 
 def reference_report(transactions):
     report = {}
-    for field in REFERENCE_FIELDS:
-        groups = defaultdict(list)
-        for transaction in transactions:
-            value = str(transaction.get(field) or "").strip()
-            if value:
-                groups[value].append(transaction.get("id"))
+    grouped = {field: defaultdict(list) for field in REFERENCE_FIELDS}
+    for transaction in transactions:
+        for provider, value in source_ids(transaction):
+            field = REFERENCE_NAMES.get(provider, "source:" + provider)
+            grouped.setdefault(field, defaultdict(list))[value].append(transaction.get("id"))
+    for field, groups in grouped.items():
         duplicates = [
             {"value": value, "ids": ids}
             for value, ids in sorted(groups.items())
@@ -123,12 +79,8 @@ def source_confirmed_groups(transactions):
             continue
         if len(set.intersection(*families)) == 0:
             continue
-        has_shared_reference = any(
-            shared_reference(left, right)
-            for index, left in enumerate(rows)
-            for right in rows[index + 1 :]
-        )
-        if has_shared_reference:
+        references = [ref for row in rows for ref in source_ids(row)]
+        if len(references) != len(set(references)):
             continue
         confirmed.append(
             {
@@ -145,39 +97,18 @@ def source_confirmed_groups(transactions):
 
 def cross_source_candidates(transactions, window_days=1, threshold=0.82):
     candidates = []
+    nearby = CandidateIndex(transactions)
     for index, left in enumerate(transactions):
         left_day = transaction_day(left)
         if left_day is None:
             continue
-        try:
-            left_amount = round(float(left.get("amount") or 0), 2)
-        except (TypeError, ValueError):
-            continue
-        for right in transactions[index + 1 :]:
-            if left.get("type") != right.get("type"):
+        left_families = source_families(left)
+        for other, right in nearby.nearby(left, window_days):
+            if other <= index or left_families.intersection(source_families(right)):
                 continue
-            right_day = transaction_day(right)
-            if right_day is None:
-                continue
-            day_delta = abs((left_day - right_day).days)
-            if day_delta > window_days:
-                continue
-            try:
-                right_amount = round(float(right.get("amount") or 0), 2)
-            except (TypeError, ValueError):
-                continue
-            if left_amount != right_amount:
-                continue
-            if shared_reference(left, right):
-                continue
-
+            day_delta = abs((left_day - transaction_day(right)).days)
             similarity = merchant_similarity(left, right)
             if similarity < threshold:
-                continue
-
-            left_families = source_families(left)
-            right_families = source_families(right)
-            if left_families and right_families and left_families.intersection(right_families):
                 continue
 
             candidates.append(

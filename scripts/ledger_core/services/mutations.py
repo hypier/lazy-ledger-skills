@@ -1,6 +1,5 @@
 """Shared mutation services used by CLI and HTTP."""
 import hashlib
-import json
 import math
 import re
 import sys
@@ -11,7 +10,7 @@ from ledger_core.domain.metrics import month_key, category_entries
 from ledger_core.domain.money import decimal_amount
 from ledger_core.storage import repository
 
-from ledger_core.domain.vocabulary import (VALID_ACCOUNT_TYPES, VALID_METHODS, VALID_TYPES)
+from ledger_core.domain.vocabulary import (INCOME_ONLY_CATEGORIES, VALID_ACCOUNT_TYPES, VALID_METHODS, VALID_TYPES)
 from ledger_core.services.analysis import (affected_balances, link_unmatched_refunds, month_snapshot, settle_advances)
 from ledger_core.services.common import (account_names, coerce_tags, find_account, find_transaction, learn_merchant_category, load_ledger, mutating, parse_when, payload_from_proposal, save_ledger, tx_sort_key, validate_category, validate_confidence, validate_month)
 from ledger_core.services.habits import (ensure_habits, find_habit, learn_habits_from_transaction, refresh_usage_profile, seed_habits_if_needed, upsert_habit, write_habit_memory)
@@ -21,13 +20,58 @@ from ledger_core.services.presentation import (default_bill_month, find_bill)
 
 @mutating
 def add_transaction_result(args):
-    return add_to_ledger(args, load_ledger(args.ledger, args.currency))
+    return add_to_ledger(args, load_ledger(args.ledger, args.currency, current_only=True))
+
+
+class DuplicateTransaction(SystemExit):
+    def __init__(self, candidates):
+        self.candidates = candidates
+        super().__init__(2)
+
+
+def _resolved_items(args):
+    """One already interpreted event per row. Never re-split its evidence."""
+    if not args.operation_id or args.expected_revision is None or not args.context_token:
+        raise SystemExit("--items requires --operation-id, --expected-revision and --context-token")
+    if not isinstance(args.items, list) or not args.items or not getattr(args, "original", "").strip():
+        raise SystemExit("--items requires a nonempty array and --original evidence")
+    fields = {"amount", "type", "category", "merchant", "note", "method", "account", "to_account",
+              "occurred_at", "date", "tags", "confidence", "advance", "excluded_from_totals"}
+    if any(getattr(args, k, None) is not None for k in fields | {"text", "id", "relation", "related_transaction_id"}) or any(
+            (args.remember, args.exclude_from_totals, args.include_in_totals, args.not_mine)):
+        raise SystemExit("Supply transaction fields on each item, not as global overrides")
+    rows = []
+    for index, item in enumerate(args.items, 1):
+        if not isinstance(item, dict) or set(item) - fields or not {"type", "amount"} <= item.keys():
+            raise SystemExit(f"Item {index} needs type, amount and supported fields only")
+        for key, value in item.items():
+            valid = (str, int, float) if key in {"confidence", "amount"} else (str,)
+            if key == "tags" and isinstance(value, list) and all(isinstance(t, str) for t in value):
+                continue
+            if key == "excluded_from_totals":
+                valid = (bool,)
+            if type(value) not in valid or isinstance(value, str) and not value.strip():
+                raise SystemExit(f"Invalid {key} on item {index}")
+        if item["type"] not in VALID_TYPES or ("date" in item and "occurred_at" in item):
+            raise SystemExit(f"Invalid type or conflicting dates on item {index}")
+        if "to_account" in item and item["type"] != "transfer":
+            raise SystemExit("Only transfers may have a destination account")
+        if item["type"] == "transfer" and not {"account", "to_account"} <= item.keys():
+            raise SystemExit(f"Item {index} needs both transfer accounts")
+        if (item.get("category") in INCOME_ONLY_CATEGORIES and item["type"] != "income"
+                or item.get("category") == "转账" and item["type"] != "transfer"):
+            raise SystemExit(f"Category conflicts with type on item {index}")
+        row = dict(item)
+        row["occurred_at"] = parse_when(row.pop("date", row.get("occurred_at")))
+        rows.append(row)
+    return rows
 
 
 def add_to_ledger(args, ledger):
     """Add and save using the calling command's locked ledger."""
     operation_id = getattr(args, "operation_id", None)
-    request = {k: v for k, v in vars(args).items() if k not in {"func", "ledger", "json", "command", "expected_revision", "operation_id"}}
+    request = {k: v for k, v in vars(args).items() if k not in {
+        "func", "ledger", "json", "command", "expected_revision", "operation_id", "context_token", "background_history"}}
     request_hash = repository.fingerprint(request)
     if operation_id and operation_id in ledger.get("operations", {}):
         receipt = ledger["operations"][operation_id]
@@ -37,14 +81,24 @@ def add_to_ledger(args, ledger):
     expected = getattr(args, "expected_revision", None)
     if expected is not None and ledger["revision"] != expected:
         raise SystemExit("Stale proposal revision; reload context")
+    if getattr(args, "context_token", None) is not None and args.context_token != repository.write_token(ledger):
+        raise SystemExit("Ledger or rules changed; reload context")
+    ledger.background_history = getattr(args, "background_history", False)
+    if hasattr(args, "original") and not hasattr(args, "items"):
+        raise SystemExit("--original requires --items")
     seed_habits_if_needed(ledger)
-    if args.text:
+    if hasattr(args, "items"):
+        proposals = _resolved_items(args)
+    elif args.text:
         proposals = parse_text_transactions(
             args.text,
             ledger=ledger,
             currency=args.currency or ledger.get("currency"),
             source=args.source,
+            require_amount=args.amount is None,
         )
+        if len(proposals) > 1 and args.amount is not None:
+            raise SystemExit("A single --amount cannot override multiple transactions")
         if len(proposals) == 1:
             proposals = [merge_overrides(proposals[0], args)]
         elif any(
@@ -89,8 +143,12 @@ def add_to_ledger(args, ledger):
                 "advance": getattr(args, "advance", None),
             }
         ]
+    if not proposals:
+        raise SystemExit("At least one transaction is required")
+    if args.allow_duplicate and len(proposals) != 1:
+        raise SystemExit("Confirm a duplicate on a single item only")
     added = []
-    known = list(ledger["transactions"])
+    before = {}
     for index, proposal in enumerate(proposals):
         if proposal.get('amount') in (None, ''):
             from ledger_core.storage.documents import atomic_write_json
@@ -98,33 +156,32 @@ def add_to_ledger(args, ledger):
             atomic_write_json(runtime_dir(args.ledger)/'work'/'drafts'/(request_hash+'.json'),
                               {'version':1, 'reason':'missing_amount', 'request':request, 'candidate':proposal})
         tx = payload_from_proposal(ledger, proposal, args, tx_id=args.id if index == 0 else None)
-        tx['field_evidence'] = {}
-        for field in ('amount','type','category','merchant','occurred_at','account_id','to_account_id'):
-            if tx.get(field) is None: continue
-            argument = {'occurred_at':'date','account_id':'account','to_account_id':'to_account'}.get(field,field)
-            explicit = getattr(args, argument, None) is not None
-            kind = 'user' if explicit else 'confirmed_rule' if proposal.get('_habit') and field == 'amount' else 'parsed_text' if args.text else 'default'
-            tx['field_evidence'][field] = {'kind':kind, 'value':tx[field], 'input':args.text if args.text else request,
-                                           'profile_token':getattr(ledger,'profile_token',None)}
+        tx["field_evidence"] = {}
+        item = args.items[index] if hasattr(args, "items") else None
+        evidence = {"operation_id": operation_id, "item": index + 1} if item else args.text or request
+        for field in ("amount", "type", "category", "merchant", "occurred_at", "account_id", "to_account_id"):
+            if tx.get(field) is None:
+                continue
+            key = {"account_id": "account", "to_account_id": "to_account"}.get(field, field)
+            if item:
+                kind = "interpreted" if key in item or (key == "occurred_at" and "date" in item) else "default"
+            elif getattr(args, key, None) is not None or (key == "occurred_at" and args.date):
+                kind = "user"
+            elif field in proposal.get("_habit", {}).get("fields", []) or (field == "category" and proposal.get("_merchant_category")):
+                kind = "confirmed_rule"
+            else:
+                kind = "parsed_text" if args.text else "default"
+            tx["field_evidence"][field] = {"kind": kind, "value": tx[field], "input": evidence,
+                                           "profile_token": getattr(ledger, "profile_token", None)}
         if any(isinstance(row, dict) and row.get("id") == tx["id"] for row in ledger["transactions"]):
             raise SystemExit(f"Transaction id already exists: {tx['id']}")
-        duplicates = likely_duplicate_candidates(known, tx)
+        duplicates = likely_duplicate_candidates(ledger["transactions"], tx)
         if duplicates and not args.allow_duplicate:
-            print(
-                json.dumps(
-                    {
-                        "error": "likely_duplicate",
-                        "message": "Likely duplicate transaction. Pass --allow-duplicate to add anyway.",
-                        "candidates": duplicates,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                file=sys.stderr,
-            )
-            raise SystemExit(2)
+            raise DuplicateTransaction(duplicates)
+        month = month_key(tx["occurred_at"])
+        if month not in before and getattr(args, "command", None) == "record":
+            before[month] = month_snapshot(ledger, month)["totals"]
         ledger["transactions"].append(tx)
-        known.append(tx)
         if getattr(args, "remember", False):
             if not tx.get("merchant"):
                 raise SystemExit("--remember needs a transaction with a merchant")
@@ -138,8 +195,12 @@ def add_to_ledger(args, ledger):
     refund_links = link_unmatched_refunds(ledger, ledger["transactions"], added)
     # Settle an open advance when the reimbursement that pays it back arrives.
     advance_settlements = settle_advances(ledger, ledger["transactions"], added)
-    month = month_key(added[0].get("occurred_at")) if added else month_key(now_iso())
-    payload = {"added": added, "count": len(added), "month": month_snapshot(ledger, month)}
+    months = [month_snapshot(ledger, key) for key in dict.fromkeys(month_key(tx["occurred_at"]) for tx in added)]
+    payload = {"added": added, "count": len(added), "month": months[0]}
+    if before:
+        payload["before"] = before[months[0]["key"]]
+    if len(months) > 1:
+        payload["months"] = [{**m, "before": before[m["key"]]} if before else m for m in months]
     if refund_links:
         payload["refund_links"] = refund_links
     if advance_settlements:
@@ -148,6 +209,7 @@ def add_to_ledger(args, ledger):
     if used:
         payload["used_habits"] = used
     if operation_id:
+        payload["operation_id"] = operation_id
         ledger.setdefault("operations", {})[operation_id] = {"request_hash": request_hash, "result": payload}
     save_ledger(args.ledger, ledger)
     return {**payload, "revision": ledger["revision"], "balances": affected_balances(ledger, added),
@@ -224,6 +286,9 @@ def update_command(args):
         else:
             validate_category(ledger, args.category)
             tx["category"] = args.category
+            if tx["category"] == before.get("category"):
+                # Confirming a proposal can leave its value unchanged.
+                tx.setdefault("field_evidence", {})["category"] = {"kind": "user", "value": args.category}
     if getattr(args, "remember", False):
         if not tx.get("merchant"):
             raise SystemExit("--remember needs a transaction with a merchant")
@@ -407,6 +472,8 @@ def habit_set_command(args):
     if not phrase:
         raise SystemExit("Provide --phrase, or --id of an existing habit")
     account = find_account(ledger, args.account) if args.account else None
+    if args.account and not account:
+        raise SystemExit(f"Unknown account: {args.account}. Available: {account_names(ledger)}")
     fields = {
         "source": "manual",
         "merchant": args.merchant,
@@ -429,7 +496,7 @@ def habit_set_command(args):
     if args.id and habit:
         fields["id"] = habit["id"]
     habit = upsert_habit(ledger, phrase, **{key: value for key, value in fields.items() if value is not None or key == "amount" and args.clear_amount})
-    if args.merchant and args.category:
+    if args.merchant == phrase and args.category:
         learn_merchant_category(ledger, args.merchant, args.category)
     refresh_usage_profile(ledger, force=True)
     save_ledger(args.ledger, ledger)

@@ -6,6 +6,7 @@ from decimal import Decimal
 from .model import ensure_accounts
 from .money import decimal_amount
 from .semantics import counts_as, nature_of, settlement_of
+from .sources import category_confirmed
 
 WEEKDAY_LABELS = ("一", "二", "三", "四", "五", "六", "日")
 
@@ -330,7 +331,7 @@ def summarize(transactions, period=None, previous_transactions=None, previous_pe
             low_confidence = confidence is not None and float(confidence) < 0.85
         except (TypeError, ValueError):
             low_confidence = True
-        if low_confidence or (category_value == "其他"):
+        if (low_confidence or category_value == "其他") and not category_confirmed(tx):
             needs_review.append(compact_candidate(tx))
     totals = {key: float(round(value, 2)) for key, value in totals.items()}
     totals["net"] = round(totals["income"] + totals["refund"] - totals["expense"], 2)

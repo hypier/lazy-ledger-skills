@@ -1,6 +1,6 @@
 ---
 name: lazy-ledger
-description: Maintain local personal ledgers as an intelligent financial butler. Use for 记账、账单导入与对账、预算、收支分析、月报、往来款和记账习惯, including discussing how to classify transactions and remembering confirmed preferences.
+description: Maintain local personal ledgers as an intelligent financial butler. Use for 记账、账单导入与对账、账目体检、智能归集、月度支出体检、预算、收支分析、月报、往来款和记账习惯, including discussing how to classify transactions and remembering confirmed preferences.
 metadata:
   version: 3.2.1
 ---
@@ -19,6 +19,9 @@ The host chooses this skill; you choose its procedures and script commands.
 | Intent | Context task and reference | Outcome |
 |---|---|---|
 | Record actual income, spending, refunds or transfers; correct a row | `record`; [record.md](references/record.md) | Write the authorized facts using the core |
+| Check existing records for mistakes | `audit` and `checkup` · [proactive-review.md](references/proactive-review.md) | Rank unresolved issues and show the evidence |
+| Collect a trip, project or related payments | `analyze` and `group` · [analysis.md](references/analysis.md) | Show confirmed rows, linked payments, candidates and outstanding amounts |
+| Explain this month's spending changes | `analyze` and `month-check` · [analysis.md](references/analysis.md) | Compare like periods and quantify the main drivers |
 | Import a statement or reconcile multiple sources | `import`; [reconcile-imports.md](references/reconcile-imports.md) | Extract, deduplicate and reconcile before applying |
 | Set or change a budget | `budget`; [budget.md](references/budget.md) | Apply the specified amount and period |
 | Explain spending, income, balances or how an event should be booked | `analyze`; [analysis.md](references/analysis.md), [bookkeeping-rules.md](references/bookkeeping-rules.md) | Explain with evidence; a question alone does not authorize editing rows |
@@ -45,8 +48,10 @@ Keep personal runtime files outside the installed skill when possible.
 Before every task:
 
 1. Run `ledger context --task record|import|budget|analyze|report|audit`.
-2. Read the returned `profile_path`, including the user's prose. Its marked JSON
-   block contains confirmed executable rules. Observations are not permissions.
+2. For routine recording, read `profile` and `profile_notes` in that response.
+   Use the same absolute ledger path for the write. Open the full `profile_path`
+   for other tasks, rule changes, ambiguous scope, historical questions, or if
+   notes are absent from the response. Only confirmed rules authorize defaults.
 3. Check schema, revision, profile token, capabilities, and coverage. If versions
    are unsupported, stop the affected operation and explain the migration need.
 4. Load only the relevant specialist reference below. Use the write receipt
@@ -87,11 +92,12 @@ All roles share [ledger-schema.md](references/ledger-schema.md),
 - Record a clear request immediately. Missing amount requires clarification
   unless an active user-confirmed fixed-price rule applies. Unknown account
   may stay unassigned. Transfers require two known accounts.
-- Use `record --json` or `add` with `--expected-revision` and a unique
-  `--operation-id`. Reuse that ID for retries. For a mixed batch needing
-  per-row overrides, prepare one proposal and commit it once with `--receipt`.
-  Check the returned rows, affected balances, revision and local history
-  status as described in [record.md](references/record.md).
+- Submit already understood events in one `record --items` call with the
+  original evidence, revision, context token, unique operation ID,
+  `--background-history --json`. Keep an unresolved independent row in
+  conversation and ask only for its missing fact. Retry identical requests
+  with the same ID. Check the receipt using [record.md](references/record.md).
+  Keep the returned row IDs for follow-up corrections.
 - Correct a transaction without turning the correction into a lasting habit.
   Use `prefer`, `habit set`, or `profile apply` only for an explicit user rule.
 - During bookkeeping conversations, notice potentially recurring practices and

@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -394,4 +394,178 @@ test('live workbench records a row, preserves edit fields, rejects stale edits a
   await frozen.goto(pathToFileURL(path.join(folder, 'frozen.html')).href);
   await expect(frozen.locator('[data-metric="expense"] .amount')).toContainText('741.00');
   await expect(frozen.getByRole('button', { name: /记一笔/ })).toHaveCount(0);
+});
+
+test('quick entry previews on device, blocks missing details and saves both rows once', async t => {
+  const page = await browser.newPage({ viewport: {width: 390, height: 850} });
+  t.after(() => page.close());
+  const before = await ledger();
+  await openMonth(page, '2026-11');
+  await button(page, '记一笔').click();
+  const dialog = page.getByRole('dialog');
+  const text = field(dialog, '一句话记账');
+  await expect(text).toBeFocused();
+  for (const [phrase, hint] of [['还信用卡 500', '转出和转入账户'], ['午饭忘了多少钱', '请补充金额']]) {
+    await text.fill(phrase);
+    await button(dialog, '预览流水').click();
+    await expect(dialog.getByRole('alert')).toContainText(hint);
+    await expect(button(dialog, '确认记入 1 笔')).toBeDisabled();
+  }
+  await text.fill('刷尾号5678的信用卡加油300');
+  await button(dialog, '预览流水').click();
+  await expect(dialog.getByRole('listitem')).toContainText('卡号尾数无法唯一确定付款账户');
+  await text.fill('早餐 12，打车 36');
+  await button(dialog, '预览流水').click();
+  await expect(dialog.getByRole('listitem')).toHaveCount(2);
+  await expect(dialog.getByRole('listitem').first()).toContainText('¥12.00');
+  await expect(dialog.getByRole('listitem').last()).toContainText('¥36.00');
+  assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  assert.deepEqual(await ledger(), before);
+  const posting = responseFor(page, 'POST', 'transactions');
+  await button(dialog, '确认记入 2 笔').click();
+  const response = await posting;
+  assert.ok(response.ok());
+  const receipt = await response.json();
+  assert.deepEqual(receipt.added.map(x => x.amount), [12, 36]);
+  const after = await ledger();
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.transactions.length, before.transactions.length + 2);
+  await expect(page.getByText('已保存 2 笔流水。')).toBeVisible();
+  await expect(field(page, '月份')).toHaveValue(receipt.month.key);
+});
+
+test('a possible duplicate keeps its draft and needs an explicit choice for one transaction', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const before = await ledger();
+  await openMonth(page, '2026-11');
+  for (const action of ['同一笔，不再记', '确实是另一笔']) {
+    await button(page, '记一笔').click();
+    const dialog = page.getByRole('dialog');
+    await field(dialog, '日期').fill('2026-11-04');
+    await field(dialog, '金额').fill('22.45');
+    await field(dialog, '对方').fill('十一月交通');
+    const conflict = responseFor(page, 'POST', 'transactions');
+    await button(dialog, '保存流水').click();
+    const payload = await (await conflict).json();
+    assert.equal(payload.error, 'likely_duplicate');
+    assert.equal(payload.candidates[0].id, 'tx_fixture_november');
+    await expect(dialog.getByRole('alert')).toContainText('发现相似流水');
+    await expect(field(dialog, '金额')).toHaveValue('22.45');
+    await expect(dialog).toContainText('¥22.45');
+    assert.deepEqual(await ledger(), before);
+    await button(dialog, action).click();
+    await expect(dialog).toBeHidden();
+  }
+  const after = await ledger();
+  assert.equal(after.transactions.length, before.transactions.length + 1);
+  assert.equal(after.transactions.filter(row => row.merchant === '十一月交通').length, 2);
+});
+
+test('checking the ledger is read only and filtering one page never blocks opening a draft', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const before = await ledger();
+  await openMonth(page, '2026-11');
+  await button(page, '对账').click();
+  const checkup = responseFor(page, 'GET', 'checkup');
+  await button(page, '检查账目').click();
+  assert.ok((await checkup).ok());
+  await expect(page.getByText(/已检查 .* 笔流水/)).toBeVisible();
+  await button(page, '流水').click();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  await page.route('**/api/workbench?**', async route => {
+    await gate;
+    await route.continue();
+  });
+  const filtering = page.waitForRequest(url => url.url().includes('query='));
+  const filtered = page.waitForResponse(response => response.url().includes('query='));
+  await field(page, '搜索').fill('tx_fixture_november');
+  const request = await filtering;
+  assert.ok(request.headers()['x-ledger-version']);
+  await button(page, '记一笔').click();
+  await field(page, '一句话记账').fill('茶 9');
+  release();
+  const result = await (await filtered).json();
+  assert.equal(result.rows_only, true);
+  assert.equal(result.monthly_report, undefined);
+  assert.equal(result.transactions.total, 1);
+  await expect(field(page, '一句话记账')).toHaveValue('茶 9');
+  await button(page, '取消').click();
+  assert.deepEqual(await ledger(), before);
+});
+
+test('stale previews preserve input and require fresh confirmation, including duplicate retries', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await openMonth(page, '2026-10');
+  await button(page, '记一笔').click();
+  const dialog = page.getByRole('dialog');
+  const text = field(dialog, '一句话记账');
+  const phrase = '2026-10-28 测试咖啡店 16.25';
+  await text.fill(phrase);
+  await button(dialog, '预览流水').click();
+  await expect(button(dialog, '确认记入 1 笔')).toBeEnabled();
+  const before = await ledger();
+  const post = data => page.request.post(origin + '/api/workbench/transactions', { data });
+  const other = await post({ expected_revision: before.revision, operation_id: 'other-client',
+    date: '2026-10-30', amount: 989, type: 'expense', merchant: '另一窗口' });
+  assert.ok(other.ok());
+  const stale = responseFor(page, 'POST', 'transactions');
+  await button(dialog, '确认记入 1 笔').click();
+  assert.equal((await (await stale).json()).error, 'stale_revision');
+  await expect(text).toHaveValue(phrase);
+  await button(dialog, '保留草稿，重新核对').click();
+  await button(dialog, '预览流水').click();
+  await button(dialog, '确认记入 1 笔').click();
+  await expect(dialog).toBeHidden();
+  await button(page, '记一笔').click();
+  await text.fill(phrase);
+  await button(dialog, '预览流水').click();
+  await button(dialog, '确认记入 1 笔').click();
+  await expect(dialog.getByRole('alert')).toContainText('发现相似流水');
+  const confirm = responseFor(page, 'POST', 'transactions');
+  await button(dialog, '确实是另一笔').click();
+  const confirmed = await confirm;
+  assert.ok(confirmed.ok());
+  const retry = await post(confirmed.request().postDataJSON());
+  assert.ok((await retry.json()).replayed);
+  assert.equal((await ledger()).transactions.length, before.transactions.length + 3);
+});
+
+test('partial reads require a matching book, profile and month, and duplicate overrides cannot cover batches', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const request = page.request;
+  const base = origin + '/api/workbench';
+  const before = await ledger();
+  const snapshot = await (await request.get(base + '?month=2026-10')).json();
+  const headers = { 'X-Ledger-Version': snapshot.write_token };
+  const filtered = await (await request.get(base + '?month=2026-10&rows_month=2026-10', { headers })).json();
+  assert.equal(filtered.rows_only, true);
+  assert.deepEqual(filtered.transactions, snapshot.transactions);
+  for (const [month, token] of [['2026-11', snapshot.write_token], ['2026-10', 'unknown']]) {
+    const full = await (await request.get(base + '?month=' + month + '&rows_month=2026-10', {
+      headers: { 'X-Ledger-Version': token },
+    })).json();
+    assert.equal(full.monthly_report.month, month);
+  }
+  const batch = { text: '早餐 13，打车 29', allow_duplicate: true, expected_revision: before.revision,
+    operation_id: 'never-accept-entire-batch', context_token: snapshot.write_token };
+  assert.equal((await request.post(base + '/transactions', { data: batch })).status(), 400);
+  assert.equal((await request.post(base + '/transactions', { data: { ...batch, allow_duplicate: 'false' } })).status(), 400);
+  assert.equal((await request.post(base + '/preview', { data: { text: '；' } })).status(), 400);
+  const profile = path.join(folder, 'fixture-runtime', 'user-profile.md');
+  const original = await readFile(profile, 'utf8');
+  t.after(() => writeFile(profile, original));
+  await writeFile(profile, original + '\n测试补充\n');
+  const reloaded = await (await request.get(base + '?month=2026-10&rows_month=2026-10', { headers })).json();
+  assert.equal(reloaded.monthly_report.month, '2026-10');
+  assert.notEqual(reloaded.write_token, snapshot.write_token);
+  assert.equal(reloaded.revision, before.revision);
+  const stale = await request.post(base + '/transactions', { data: { ...batch, text: '早餐 13', allow_duplicate: false } });
+  assert.equal((await stale.json()).error, 'stale_revision');
+  assert.deepEqual(await ledger(), before);
 });

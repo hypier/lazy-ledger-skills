@@ -6,6 +6,9 @@ import re
 from datetime import datetime
 from pathlib import Path
 from ..domain.money import decimal_amount, money_sum
+from ..domain.sources import (CandidateIndex, distinct_sources, merchant_similarity,
+                              reference_value, source_ids, transfer_hint)
+from ..domain.vocabulary import VALID_METHODS
 from ..storage import repository
 from ..storage.documents import atomic_write_json
 from .profile import runtime_dir
@@ -32,8 +35,9 @@ def cell(row, name):
 
 
 def source_key(source):
-    if source.get("provider") and source.get("transaction_id"):
-        return (source["provider"], source["transaction_id"])
+    identity = reference_value(source.get("transaction_id"))
+    if source.get("provider") and identity:
+        return (source["provider"], identity)
     return (source.get("file_hash"), source.get("row"))
 
 
@@ -72,7 +76,7 @@ def parse_file(filename, *, provider=None, currency="CNY"):
         if not any(str(v or "").strip() for v in row.values()):
             continue
         evidence = {"file_hash": file_hash, "row": line_number, "provider": provider,
-                    "transaction_id": cell(row, "id") or None, "raw": row}
+                    "transaction_id": reference_value(cell(row, "id")) or None, "raw": row}
         try:
             if None in row:
                 raise ValueError("Unexpected extra columns")
@@ -96,14 +100,28 @@ def parse_file(filename, *, provider=None, currency="CNY"):
             excluded = any(word in status for word in ("交易关闭", "已关闭", "交易失败", "已撤销", "交易取消", "已取消"))
             successes = {"支付成功", "交易成功", "退款成功", "对方已收钱", "已存入零钱", "转账成功", "收款成功", "已转账", "已收款", "还款成功", "提现已到账", "成功", "success", "completed"}
             pending = not excluded and (kind is None or refund_original or bool(status and status not in successes))
+            # A debit/credit is a statement direction. It need not represent
+            # household consumption/earnings. Reconcile control totals against
+            # the original direction even when the event is a transfer.
+            source_type = kind
+            if kind in {"income", "expense"} and transfer_hint(
+                " ".join((cell(row, "note"), cell(row, "merchant"), row.get("交易类型") or ""))
+            ):
+                kind = "transfer"
+            destination = kind == "transfer" and (source_type == "income" or direction == "还款")
             candidate = {"type": kind or "expense", "amount": float(amount), "currency": row.get("currency") or currency,
                          "occurred_at": occurred, "merchant": cell(row, "merchant"), "note": cell(row, "note"),
-                         "category": row.get("category") or ("收入" if kind == "income" else "其他"),
+                         "category": row.get("category") or {"income": "收入", "transfer": "转账"}.get(kind, "其他"),
                          "source": "import", "sources": [evidence],
                          "field_evidence": {key: {"kind": "source", **evidence, "original": cell(row, name)}
                                             for key, name in (("amount", "amount"), ("occurred_at", "date"), ("type", "direction"), ("merchant", "merchant"))}}
-            if cell(row, "method"):
-                candidate["method"] = cell(row, "method")
+            method = cell(row, "method")
+            if method in VALID_METHODS:
+                candidate["method"] = method
+            elif method:
+                # Keep the full funding description in the source cells.
+                candidate["method"] = {"零钱": "wechat", "零钱通": "wechat", "余额宝": "alipay",
+                                       "现金": "cash", "银行卡": "bank", "信用卡": "card"}.get(method, "other")
             if provider in {"wechat", "alipay"}:
                 candidate["payment_channel"] = provider
             if row.get("account"):
@@ -121,7 +139,9 @@ def parse_file(filename, *, provider=None, currency="CNY"):
             for key in row:
                 if key.startswith("x_") and row[key]:
                     candidate[key] = row[key]
-            rows.append({"line": line_number, "candidate": candidate, "state": "excluded" if excluded else "review" if pending else "ready", "status": status})
+            rows.append({"line": line_number, "candidate": candidate, "source_type": source_type,
+                         "statement_account": "to_account" if destination else "account",
+                         "state": "excluded" if excluded else "review" if pending else "ready", "status": status})
         except (ValueError, TypeError, KeyError) as exc:
             errors.append({"line": line_number, "error": str(exc), "source": evidence})
     header = "\n".join(lines[:start])
@@ -136,17 +156,58 @@ def parse_file(filename, *, provider=None, currency="CNY"):
             "declared_totals": declared_totals}
 
 
+def _bind_accounts(ledger, item, account, existing):
+    """Use only exact ledger identities; never replace a conflicting assignment."""
+    row = item["candidate"]
+    evidence = row["sources"][0]
+    method = cell(evidence["raw"], "method")
+    # A platform export may name a specific funding card. Generic route
+    # labels such as 银行卡 do not identify an individual account.
+    named_card = None
+    if method and evidence["provider"] in {"wechat", "alipay"} and method not in {"银行卡", "信用卡", "储蓄卡", "借记卡"}:
+        if any(a["name"] == method and a.get("type") in {"bank", "credit"} for a in ledger["accounts"]):
+            named_card = method
+    for field in ("account", "to_account"):
+        key = field + "_id"
+        supplied = account if item["statement_account"] == field else None
+        values = [value for value in (row.get(key), row.get(field), supplied) if value]
+        if named_card and field == "account":
+            values.append(named_card)
+        if not values:
+            continue
+        matches = [a for a in ledger["accounts"] if all(v in (a["id"], a["name"]) for v in values)]
+        if len(matches) != 1:
+            return "Unknown, ambiguous or inconsistent statement account"
+        match = matches[0]
+        prior = (existing or {}).get(key) or (existing or {}).get(field)
+        if prior and prior not in (match["id"], match["name"]):
+            return "Statement account conflicts with stored transaction; verify the funding account"
+        row[key], row[field] = match["id"], match["name"]
+        if named_card and field == "account":
+            row["method"] = "card" if match["type"] == "credit" else "bank"
+            row["field_evidence"][field] = {"kind": "source", "value": named_card, "original": method}
+        if supplied:
+            row["field_evidence"][field] = {"kind": "user", "value": supplied}
+    if row["type"] == "transfer":
+        route = [row.get(key) or (existing or {}).get(key) for key in ("account_id", "to_account_id")]
+        if not all(route) or route[0] == route[1]:
+            return "Repayment or transfer requires two confirmed, distinct accounts"
+    return None
+
+
 def prepare(path, filename, *, provider=None, account=None, expected_count=None, expected_total=None, links=None, distinct=None, confirmed_image=False):
     ledger = repository.load(path, create=False)
     source = parse_file(filename, provider=provider, currency=ledger["currency"])
     links, distinct = links or {}, set(distinct or [])
-    seen = {}
+    seen, conflicts = {}, set()
+    by_id = {row["id"]: row for row in ledger["transactions"]}
+    index = CandidateIndex(ledger["transactions"])
     for row in ledger["transactions"]:
-        for evidence in row.get("sources", []):
-            seen[source_key(evidence)] = row
-        for field, family in (("wechat_transaction_id", "wechat"), ("bank_statement_ref", "bank"), ("credit_statement_ref", "credit")):
-            if row.get(field):
-                seen[(family, row[field])] = row
+        identities = source_ids(row) | {source_key(evidence) for evidence in row.get("sources", [])}
+        for identity in identities:
+            if identity in seen and seen[identity]["id"] != row["id"]:
+                conflicts.add(identity)
+            seen[identity] = row
     operations, dispositions, review = [], [], []
     updates = {}
     for item in source["rows"]:
@@ -157,36 +218,52 @@ def prepare(path, filename, *, provider=None, account=None, expected_count=None,
         if item["state"] != "ready":
             dispositions.append({"line": line, "state": item["state"], "status": item["status"]})
             if item["state"] == "review":
-                review.append({"line": line, "reason": "Unsupported or unfinished source event"})
+                review.append({"line": line, "source": row["sources"][0], "reason": "Unsupported or unfinished source event"})
             continue
-        if account:
-            row["account"] = account
-            row["field_evidence"]["account"] = {"kind": "user", "value": account}
         evidence = row["sources"][0]
+        if source_key(evidence) in conflicts:
+            review.append({"line": line, "source": evidence, "reason": "This source identifies multiple stored transactions"})
+            continue
         existing = seen.get(source_key(evidence))
         linked = links.get(str(line))
         if linked:
-            existing = next((t for t in ledger["transactions"] if t["id"] == linked), None)
+            if existing and existing["id"] != linked:
+                review.append({"line": line, "source": evidence, "reason": "This source already belongs to a different transaction"})
+                continue
+            existing = by_id.get(linked)
             if not existing:
                 raise ValueError("Explicit source link points to a missing transaction")
+            if linked in updates or distinct_sources(existing, row):
+                review.append({"line": line, "source": evidence, "reason": "Distinct source orders cannot share this transaction", "id": linked})
+                continue
+        conflict = _bind_accounts(ledger, item, account, existing)
+        if conflict:
+            review.append({"line": line, "source": evidence, "reason": conflict,
+                           "id": existing["id"] if existing else None, "statement_account": item["statement_account"]})
+            continue
         if existing:
             same = all(existing.get(k, ledger["currency"] if k == "currency" else None) == row.get(k) for k in ("amount", "currency", "type"))
             if not same:
                 review.append({"line": line, "reason": "Source identity conflicts with stored financial values", "id": existing["id"]})
                 continue
-            if linked and evidence not in existing.get("sources", []):
-                update = updates.setdefault(existing["id"], {**existing, "sources": list(existing.get("sources", []))})
-                update["sources"].append(evidence)
+            additions = {key: row[key] for key in ("account_id", "to_account_id") if row.get(key) and not existing.get(key)}
+            if linked and (additions or evidence not in existing.get("sources", [])):
+                update = {**existing, **additions, "sources": list(existing.get("sources", []))}
+                if evidence not in update["sources"]:
+                    update["sources"].append(evidence)
+                updates[linked] = update
+                seen[source_key(evidence)] = update
                 dispositions.append({"line": line, "state": "linked", "id": existing["id"]})
             else:
                 dispositions.append({"line": line, "state": "existing", "id": existing["id"]})
             continue
         candidates = []
-        for tx in ledger["transactions"]:
-            same_provider = any(s.get("provider") == evidence["provider"] and s.get("transaction_id") for s in tx.get("sources", []))
-            if same_provider and evidence.get("transaction_id"):
-                continue  # different authoritative source IDs may be genuine repeat purchases
-            if tx.get("type") == row["type"] and tx.get("amount") == row["amount"] and tx.get("occurred_at", "")[:10] == row["occurred_at"][:10] and tx.get("merchant") == row["merchant"]:
+        for _, tx in index.nearby(row):
+            if distinct_sources(tx, row):
+                continue
+            if merchant_similarity(tx, row) >= 0.82 or (
+                tx.get("occurred_at", "")[:10] == row["occurred_at"][:10] and not tx.get("merchant") and not row["merchant"]
+            ):
                 candidates.append(tx["id"])
         if candidates and str(line) not in distinct:
             review.append({"line": line, "reason": "Possible overlapping source; link or mark as a distinct purchase", "candidates": candidates})
@@ -205,7 +282,7 @@ def prepare(path, filename, *, provider=None, account=None, expected_count=None,
     if expected_total is not None and decimal_amount(expected_total) != decimal_amount(total):
         mismatches.append({"kind": "total", "expected": expected_total, "actual": total})
     for kind, expected in source["declared_totals"].items():
-        actual = money_sum(item["candidate"]["amount"] for item in source["rows"] if item["candidate"]["type"] == kind and item["state"] != "excluded")
+        actual = money_sum(item["candidate"]["amount"] for item in source["rows"] if item["source_type"] == kind and item["state"] != "excluded")
         if decimal_amount(expected) != decimal_amount(actual):
             mismatches.append({"kind": kind, "expected": expected, "actual": actual})
     from ..domain.model import now_iso

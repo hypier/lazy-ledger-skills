@@ -20,6 +20,12 @@ Phrase rules may set `enabled: false` or `expires_on: YYYY-MM-DD`. They remain i
 the document but inactive rules must not fill fields. Deleting a confirmed rule
 removes permission to apply it; observations cannot regrant that permission.
 
+Some legacy rules carry a price alongside an explicit `amount_locked: false`.
+Old clients could have copied unrelated observed fields into that same rule.
+The recorder skips the entire ambiguous rule until its intended scope is
+confirmed. The original profile remains intact. Confirming a category alone
+must never grant a fixed price, payment account or income direction.
+
 `habits` and `preferences.usage_profile` remain compatibility caches in the
 ledger for compatibility. `habit list` computes an observation view
 without saving. `habit rebuild` explicitly refreshes it. `habit memory` creates
