@@ -1,48 +1,32 @@
-"""Tests for economic-event semantics: type/category consistency and refund links.
+"""Economic events through the SQLite write and read boundaries.
 
-These cover the design fixes for:
-  - reimbursement language recorded as income instead of inflating expenses
-  - advance/loan language flagged so it is not treated as ordinary spending
-  - the type/category consistency invariant reported by doctor
-  - own-account transfer detection, including an amount between the accounts
-  - confident refund matches persisted as related_transaction_id
+The client still interprets language. It must supply confirmed routes, split
+references and accounting decisions. Legacy advances are tested through the
+offline synthetic converter, since there is no online advance workflow.
 """
 
+from contextlib import closing
 import json
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
+from sqlite_entry_case import LedgerCase, ScratchCase, account, purchase
+import test_sqlite_migration_fixture as legacy
+
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "scripts"
-WRAPPER = SCRIPTS / "ledger"
-
-sys.path.insert(0, str(SCRIPTS))
-from ledger_core.domain import model  # noqa: E402
-from ledger_core.services import common, interpretation  # noqa: E402
-
-
-def ledger_path(cwd):
-    return Path(cwd) / "data" / "ledgers" / "default" / "ledger.json"
+sys.path.insert(0, str(ROOT))
+from ledger_core import db
+from ledger_core.domain import model
+from ledger_core.services import analysis, common, inspections, interpretation
+from tools import migrate_v2
+from tools.v2_source import Rejected
 
 
-def run(*args, cwd, check=True):
-    result = subprocess.run(
-        [str(WRAPPER), *args],
-        cwd=str(cwd),
-        text=True,
-        capture_output=True,
-    )
-    if check and result.returncode != 0:
-        raise AssertionError(
-            f"command failed: {result.args}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-        )
-    return result
+ZERO = dict(expense=0, income=0, refund=0, net=0)
 
 
-class EventClassificationTest(unittest.TestCase):
+class EventClassificationTest(LedgerCase):
     """Reimbursement arriving is income, not an expense."""
 
     def test_reimbursement_phrases_are_income(self):
@@ -55,18 +39,11 @@ class EventClassificationTest(unittest.TestCase):
                 self.assertEqual(category, "收入", text)
 
     def test_reimbursement_does_not_inflate_expenses(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            run("add", "--text", "报销回来300", cwd=tmp)
-            ledger = json.loads(ledger_path(tmp).read_text())
-            tx = ledger["transactions"][0]
-            self.assertEqual(tx["type"], "income")
-            self.assertEqual(tx["category"], "收入")
-
-            summary = run("summary", "--range", "this-month", "--json", cwd=tmp)
-            totals = json.loads(summary.stdout)["totals"]
-            self.assertEqual(totals["expense"], 0.0)
-            self.assertEqual(totals["income"], 300.0)
+        event = interpretation.parse_text_transaction("报销回来300", ledger=model.empty_ledger())
+        tx, = self.record(purchase(str(event["amount"]), kind=event["type"], category=event["category"]))
+        self.assertEqual((tx["kind"], tx["category"]), ("income", "收入"))
+        totals = self.query("summary", "--start", "2032-11-01", "--end", "2032-12-01")["totals"]
+        self.assertEqual(totals, dict(income=30000, expense=0, refund=0, net=30000))
 
     def test_advance_language_is_not_income_and_is_flagged(self):
         for text in ("垫付800", "借给小王200", "代付500"):
@@ -103,7 +80,7 @@ class RepaymentDetectionTest(unittest.TestCase):
                 self.assertEqual(interpretation.infer_type(text), "transfer", text)
 
 
-class TransferDetectionTest(unittest.TestCase):
+class TransferDetectionTest(LedgerCase):
     def test_common_transfer_phrases(self):
         for text in ("还信用卡2000", "微信提现500", "从微信转100到支付宝", "从银行卡转500到微信"):
             with self.subTest(text=text):
@@ -129,237 +106,258 @@ class TransferDetectionTest(unittest.TestCase):
         self.assertEqual(common.infer_transfer_route("提现到银行卡500"), (None, "银行卡"))
 
     def test_withdrawal_records_as_transfer(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            before = ledger_path(tmp).read_bytes()
-            ambiguous = run("add", "--text", "微信提现500", cwd=tmp, check=False)
-            self.assertIn("transfer_accounts_required", ambiguous.stderr)
-            self.assertEqual(ledger_path(tmp).read_bytes(), before)
-            run("add", "--text", "微信提现到银行卡500", cwd=tmp)
-            ledger = json.loads(ledger_path(tmp).read_text())
-            tx = ledger["transactions"][0]
-            self.assertEqual(tx["type"], "transfer")
-            self.assertEqual(tx["account"], "微信零钱")
-            self.assertEqual(tx["to_account"], "银行卡")
-
-            summary = run("summary", "--range", "this-month", "--json", cwd=tmp)
-            totals = json.loads(summary.stdout)["totals"]
-            # A transfer is not spending.
-            self.assertEqual(totals["expense"], 0.0)
+        self.save("account", account("wallet", name="微信零钱", type="wallet"), account("bank", name="银行卡"))
+        before = self.snapshot()
+        withdrawal = purchase("500", kind="transfer", account_id="wallet")
+        self.reject(self.request("record", withdrawal), "route_mismatch")
+        self.assertEqual(self.snapshot(), before)
+        tx, = self.record(dict(withdrawal, to_account_id="bank"))
+        self.assertEqual((tx["kind"], tx["account_id"], tx["to_account_id"]), ("transfer", "wallet", "bank"))
+        self.assertEqual(tx["allocations"][0]["kind"], "neutral")
+        self.assertEqual({a["id"]: a["balance"] for a in self.query("accounts")["rows"]},
+                         {"wallet": -50000, "bank": 50000})
+        self.assertEqual(self.query("summary")["totals"], ZERO)
 
 
-class CategoryTypeConsistencyTest(unittest.TestCase):
+class CategoryTypeConsistencyTest(LedgerCase):
     def test_doctor_flags_income_category_on_expense(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            path = ledger_path(tmp)
-            ledger = json.loads(path.read_text())
-            ledger["transactions"].append(
-                {
-                    "id": "tx_bad_1",
-                    "type": "expense",
-                    "amount": 50,
-                    "currency": "CNY",
-                    "category": "收入",
-                    "occurred_at": "2026-10-01T12:00:00+08:00",
-                    "source": "text",
-                    "created_at": "2026-10-01T12:00:00+08:00",
-                    "updated_at": "2026-10-01T12:00:00+08:00",
-                }
-            )
-            path.write_text(json.dumps(ledger, ensure_ascii=False))
-
-            result = run("doctor", "--json", cwd=tmp, check=False)
-            report = json.loads(result.stdout)
-            self.assertFalse(report["ok"])
-            codes = [issue["code"] for issue in report["issues"]]
-            self.assertIn("category_type_mismatch", codes)
+        # The historical diagnostic still checks the label. The new writer
+        # enforces the economic direction independently of a free-text label.
+        old = model.empty_ledger()
+        old["transactions"].append(dict(id="bad", type="expense", amount=50, currency="CNY", category="收入",
+                                        occurred_at="2032-11-01", source="text", created_at="2032-11-01",
+                                        updated_at="2032-11-01"))
+        report = inspections.doctor_report(old)
+        self.assertFalse(report["ok"])
+        self.assertIn("category_type_mismatch", [i["code"] for i in report["issues"]])
+        bad = purchase("50", category="收入", allocations=[dict(part="one", kind="income", cents=5000)])
+        self.reject(self.request("record", bad), "invalid_allocation")
+        self.assertEqual(self.query()["total"], 0)
+        self.assertEqual(self.query("summary")["totals"], ZERO)
 
     def test_clean_ledger_stays_ok(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            run("add", "--text", "昨天微信星巴克38", cwd=tmp)
-            result = run("doctor", "--json", cwd=tmp)
-            report = json.loads(result.stdout)
-            self.assertTrue(report["ok"], report)
+        old = model.empty_ledger()
+        old["transactions"] = [legacy.tx("coffee", "expense", 38, "11-01", None, merchant="Cafe", category="餐饮",
+                                         currency="CNY", created_at="2032-11-01", updated_at="2032-11-01")]
+        self.assertTrue(inspections.doctor_report(old)["ok"])
+        self.save("account", account())
+        self.record(purchase("38", merchant="Cafe", account_id="H", category="餐饮"))
+        with closing(db.connect(self.db, readonly=True)) as conn:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual(self.query("summary")["totals"], dict(income=0, expense=3800, refund=0, net=-3800))
+        self.assertEqual(self.query("accounts")["totals"]["net_assets"], -3800)
 
 
-class RefundLinkTest(unittest.TestCase):
+class RefundLinkTest(LedgerCase):
+    def setUp(self):
+        super().setUp()
+        self.save("account", account())
+        self.coffee = purchase("38", merchant="Cafe", account_id="H")
+        self.refund = dict(self.coffee, kind="refund", occurred_at="2032-11-03")
+
+    def linked(self, expense):
+        return dict(self.refund, original_id=expense["id"],
+                    allocations=[dict(kind="refund", part="credit", cents=3800, parent_tx=expense["id"],
+                                      parent_part=expense["allocations"][0]["part"])])
+
+    def unmatched(self):
+        return self.sql("SELECT id FROM transactions WHERE kind='refund' AND original_id IS NULL")
+
     def test_confident_refund_is_linked_to_its_expense(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            run("add", "--text", "昨天微信星巴克38", cwd=tmp)
-            result = run("add", "--text", "今天星巴克退款38", cwd=tmp)
-            payload = json.loads(result.stdout)
-            self.assertTrue(payload.get("refund_links"), payload)
-
-            ledger = json.loads(ledger_path(tmp).read_text())
-            expense = next(tx for tx in ledger["transactions"] if tx["type"] == "expense")
-            refund = next(tx for tx in ledger["transactions"] if tx["type"] == "refund")
-            self.assertEqual(refund["related_transaction_id"], expense["id"])
-            self.assertEqual(refund["relation"], "refund")
+        expense, = self.record(self.coffee)
+        candidate = legacy.tx(expense["id"], "expense", 38, "11-01", merchant="Cafe")
+        suggested = analysis.match_refund_to_expense(legacy.tx("r", "refund", 38, "11-03", merchant="Cafe"),
+                                                      [candidate])
+        self.assertEqual(suggested["id"], expense["id"])
+        self.reject(self.request("record", dict(self.refund, original_id=expense["id"])), "invalid_reference")
+        receipt = self.save("record", self.linked(expense))
+        refund, = self.query("transactions", "--start", "2032-11-03")["rows"]
+        self.assertEqual(refund["original_id"], expense["id"])
+        part, = refund["allocations"]
+        self.assertEqual((part["kind"], part["parent_tx"], part["parent_part"]),
+                         ("refund", expense["id"], expense["allocations"][0]["part"]))
+        self.assertEqual(receipt["stats_delta"]["refund"], 3800)
+        self.assertEqual(self.query("summary")["totals"], dict(income=0, expense=3800, refund=3800, net=0))
 
     def test_linked_refund_is_no_longer_reported_unmatched(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            run("add", "--text", "昨天微信星巴克38", cwd=tmp)
-            run("add", "--text", "今天星巴克退款38", cwd=tmp)
-            result = run("show", cwd=tmp)
-            self.assertNotIn("未对上的退款", result.stdout)
+        expense, = self.record(self.coffee)
+        self.record(self.linked(expense))
+        self.assertEqual(self.unmatched(), [])
+        self.assertEqual(self.query("summary")["counts"]["refund"], 1)
+        self.reject(self.request("delete", tx_id=expense["id"]), "refund_exists")
 
     def test_orphan_refund_is_still_surfaced(self):
-        # With no matching expense there is nothing to link, so it must be reported.
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            run("add", "--text", "今天星巴克退款38", cwd=tmp)
-            result = run("show", cwd=tmp)
-            self.assertIn("未对上的退款", result.stdout)
+        refund, = self.record(self.refund)
+        self.assertEqual(self.unmatched(), [{"id": refund["id"]}])
+        self.assertEqual(self.query("summary")["totals"], dict(income=0, expense=0, refund=3800, net=3800))
+        self.assertEqual(self.query("accounts")["totals"]["net_assets"], 3800)
 
     def test_ambiguous_refunds_are_not_linked(self):
-        # Two identical candidate expenses: the match is not deterministic, so
-        # the relation must be left for the user rather than guessed.
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            run("add", "--text", "前天微信星巴克38", cwd=tmp)
-            run("add", "--text", "昨天微信星巴克38", "--allow-duplicate", cwd=tmp)
-            result = run("add", "--text", "今天星巴克退款38", cwd=tmp)
-            payload = json.loads(result.stdout)
-            self.assertFalse(payload.get("refund_links"))
-
-            ledger = json.loads(ledger_path(tmp).read_text())
-            refund = next(tx for tx in ledger["transactions"] if tx["type"] == "refund")
-            self.assertIsNone(refund.get("related_transaction_id"))
+        first, second = self.record(self.coffee, dict(self.coffee, occurred_at="2032-11-02"))
+        candidates = [legacy.tx(row["id"], "expense", 38, day, merchant="Cafe")
+                      for row, day in ((first, "11-01"), (second, "11-02"))]
+        self.assertIsNone(analysis.match_refund_to_expense(legacy.tx("r", "refund", 38, "11-03"), candidates))
+        refund, = self.record(self.refund)
+        self.assertEqual(self.unmatched(), [{"id": refund["id"]}])
+        self.assertIsNone(refund["allocations"][0]["parent_tx"])
+        self.assertEqual(self.query("summary")["totals"]["net"], -3800)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def settled(amount):
+    return [legacy.tx("advance", "expense", amount, "11-01", advance="settled",
+                      advance_settlements=[dict(transaction_id="repaid", amount=amount)]),
+            legacy.tx("repaid", "income", amount, "12-01", relation="reimbursement",
+                      related_transaction_id="advance")]
 
 
-class AdvanceStateTest(unittest.TestCase):
-    """An advance is money owed back, so it must not inflate spending."""
+class HistoricalEvents(ScratchCase):
+    """Each destination starts absent. Convert the actual frozen package format."""
+    def convert(self, rows, filename="history.json"):
+        pkg = legacy.package()
+        pkg["ledger"].update(imports=[], identity_aliases={}, transactions=rows)
+        pkg["confirmed"].update(rows={}, merge={}, changes=["archive:retired", "role:" + legacy.W])
+        path = self.root / filename
+        digest = legacy.seal(path, pkg)
+        result = migrate_v2.migrate(path, digest, self.db)
+        self.assertEqual(result["revision"], 1)
+        self.revision = 1
+        return result
 
-    def _add(self, tmp, *args):
-        result = run("add", *args, cwd=tmp)
-        return json.loads(result.stdout)["added"][0]
 
+class AdvanceStateTest(HistoricalEvents):
     def test_advance_marked_open_and_excluded_from_expense(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            self._add(tmp, "--text", "垫付800")
-            self._add(tmp, "--text", "昨天星巴克38")
-            summary = json.loads(run("summary", "--range", "this-month", "--json", cwd=tmp).stdout)
-            # Only the coffee is real spending; the 800 is recoverable.
-            self.assertEqual(summary["totals"]["expense"], 38.0)
+        # A later reimbursement supplies the evidence to convert. In November
+        # the cash has already left but only the coffee belongs in expenses.
+        rows = settled(800)
+        rows.append(legacy.tx("coffee", "expense", 38, "11-03"))
+        self.convert(rows)
+        november = self.query("summary", "--end", "2032-12-01")
+        self.assertEqual(november["totals"], dict(income=0, expense=3800, refund=0, net=-3800))
+        self.assertEqual(november["counts"]["expense"], 1)
+        home, = self.query("accounts", "--account-id", "H", "--end", "2032-12-01")["rows"]
+        self.assertEqual((home["outflow"], home["inflow"]), (83800, 0))
+        self.assertEqual(self.query("budget", "--start", "2032-11-01", "--end", "2032-12-01")["rows"][0]["spent"],
+                         3800)
 
     def test_explicit_advance_flag(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            tx = self._add(tmp, "--text", "给公司买显示器1200", "--advance")
-            self.assertEqual(tx.get("advance"), "open")
+        # An unresolved advance must block conversion rather than become spending.
+        with self.assertRaises(Rejected) as error:
+            self.convert([legacy.tx("monitor", "expense", 1200, "11-01", advance="open")])
+        self.assertEqual(error.exception.args[1]["check"], "open_advance")
+        self.assertFalse(self.db.exists())
+        self.initialize()
+        self.reject(self.request("record", purchase("1200", advance="open")), "invalid_request")
+        self.assertEqual(self.query("summary")["totals"], ZERO)
 
     def test_advance_settles_when_reimbursement_arrives(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            advance = self._add(tmp, "--text", "垫付800")
-            result = run("add", "--text", "报销回来800", cwd=tmp)
-            payload = json.loads(result.stdout)
-            self.assertEqual(len(payload["advance_settlements"]), 1)
-
-            ledger = json.loads(ledger_path(tmp).read_text())
-            by_id = {tx["id"]: tx for tx in ledger["transactions"]}
-            self.assertEqual(by_id[advance["id"]]["advance"], "settled")
-            income = next(tx for tx in ledger["transactions"] if tx["type"] == "income")
-            self.assertEqual(income["related_transaction_id"], advance["id"])
-            self.assertEqual(income["relation"], "reimbursement")
-
-            # Reimbursed money in and out nets to zero.
-            summary = json.loads(run("summary", "--range", "this-month", "--json", cwd=tmp).stdout)
-            self.assertEqual(summary["totals"]["net"], 0.0)
+        rows = settled(800)
+        advance = legacy.tx("advance", "expense", 800, "11-01", advance="open")
+        repaid = legacy.tx("repaid", "income", 800, "12-01", note="报销回来800")
+        self.assertEqual(analysis.match_income_to_advance(repaid, [advance])["id"], "advance")
+        wrong = [rows[0], dict(rows[1], related_transaction_id="other"), legacy.tx("other", "expense", 800, "11-02")]
+        with self.assertRaises(Rejected) as error:
+            self.convert(wrong, "mismatched.json")
+        self.assertEqual(error.exception.args[1]["check"], "advance_link")
+        self.assertFalse(self.db.exists())
+        self.convert(rows)
+        actual = self.sql("SELECT t.id,t.kind,a.kind AS allocation,t.cents FROM transactions t "
+                          "JOIN allocations a ON t.id=a.tx_id ORDER BY t.day")
+        self.assertEqual(actual, [dict(id="advance", kind="expense", allocation="neutral", cents=80000),
+                                  dict(id="repaid", kind="income", allocation="neutral", cents=80000)])
+        self.assertEqual(self.query("summary")["totals"], ZERO)
+        home, = self.query("accounts", "--account-id", "H")["rows"]
+        self.assertEqual((home["inflow"], home["outflow"], home["balance"]), (80000, 80000, 10000))
 
     def test_ambiguous_reimbursement_does_not_settle(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            self._add(tmp, "--text", "垫付800")
-            # Two possible advances of the same size: refuse to guess.
-            self._add(tmp, "--text", "给部门垫付800", "--allow-duplicate")
-            payload = json.loads(run("add", "--text", "报销回来800", cwd=tmp).stdout)
-            self.assertNotIn("advance_settlements", payload)
-            open_rows = json.loads(run("advance", "list", "--json", cwd=tmp).stdout)
-            self.assertEqual(open_rows["count"], 2)
+        advances = [legacy.tx(k, "expense", 800, day, advance="open") for k, day in (("a", "11-01"), ("b", "11-02"))]
+        income = legacy.tx("incoming", "income", 800, "11-03", note="报销回来800")
+        self.assertIsNone(analysis.match_income_to_advance(income, advances))
+        self.assertEqual(len(analysis.open_advances(advances)), 2)
+        with self.assertRaises(Rejected) as error:
+            self.convert([*advances, income])
+        self.assertEqual(error.exception.args[1]["check"], "open_advance")
+        self.assertFalse(self.db.exists())
 
     def test_writeoff_turns_advance_into_spending(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            advance = self._add(tmp, "--text", "借给小王200")
-            run("advance", "writeoff", "--id", advance["id"], cwd=tmp)
-            summary = json.loads(run("summary", "--range", "this-month", "--json", cwd=tmp).stdout)
-            self.assertEqual(summary["totals"]["expense"], 200.0)
-            self.assertEqual(json.loads(run("advance", "list", "--json", cwd=tmp).stdout)["count"], 0)
+        self.convert([legacy.tx("loan", "expense", 200, "11-30", advance="written_off",
+                                written_off_amount=200, writeoff_transaction_id="loss"),
+                      legacy.tx("loss", "expense", 200, "12-02", None, balance_effect=False,
+                                relation="writeoff", related_transaction_id="loan", category="loss")])
+        self.assertEqual(self.query("summary", "--end", "2032-12-01")["totals"], ZERO)
+        self.assertEqual(self.query("summary", "--start", "2032-12-01")["totals"]["expense"], 20000)
+        row, = self.query()["rows"]
+        self.assertEqual((row["id"], row["day"], row["allocations"][0]["recognized_on"]),
+                         ("loan", "2032-11-30", "2032-12-02"))
+        account_row, = self.query("accounts", "--account-id", "H", "--start", "2032-12-01")["rows"]
+        self.assertEqual((account_row["outflow"], account_row["period_outflow"]), (20000, 0))
 
     def test_advance_list_hides_settled_by_default(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            advance = self._add(tmp, "--text", "垫付500")
-            income = self._add(tmp, "--amount", "500", "--type", "income")
-            run("advance", "settle", "--id", advance["id"], "--by", income["id"], cwd=tmp)
-            self.assertEqual(json.loads(run("advance", "list", "--json", cwd=tmp).stdout)["count"], 0)
-            all_rows = json.loads(run("advance", "list", "--all", "--json", cwd=tmp).stdout)
-            self.assertEqual(all_rows["count"], 1)
+        rows = settled(500)
+        self.assertEqual(analysis.open_advances(rows), [])
+        self.convert(rows)
+        self.assertEqual(self.query("summary")["count"], 0)
+        self.assertEqual(self.query("work_funds")["totals"]["open_count"], 0)
+        self.assertEqual(self.sql("SELECT id,cents FROM transactions WHERE kind='expense' AND excluded_from_totals=1"),
+                         [{"id": "advance", "cents": 50000}])
+        self.assertEqual(self.query()["total"], 2)
 
 
-class NotMineAliasTest(unittest.TestCase):
-    """`--not-mine` is the plain-language form of a totals exclusion."""
-
+class NotMineAliasTest(LedgerCase):
     def test_not_mine_excludes_from_totals(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            payload = json.loads(run("add", "--text", "同事聚餐 代付600", "--not-mine", cwd=tmp).stdout)
-            self.assertTrue(payload["added"][0].get("excluded_from_totals"))
-            summary = json.loads(run("summary", "--range", "this-month", "--json", cwd=tmp).stdout)
-            self.assertEqual(summary["totals"]["expense"], 0.0)
+        self.save("account", account())
+        row = purchase("600", account_id="H", excluded_from_totals=True)
+        self.reject(self.request("record", row), "invalid_allocation")
+        tx, = self.record(dict(row, allocations=[dict(part="closed", kind="neutral", cents=60000)]))
+        self.assertTrue(tx["excluded_from_totals"])
+        self.assertEqual(self.query("summary")["totals"], ZERO)
+        self.assertEqual(self.query("accounts")["totals"]["net_assets"], -60000)
 
 
-class SemanticsSeparationTest(unittest.TestCase):
-    """`not-mine` and `advance` are different answers and must not merge."""
-
+class SemanticsSeparationTest(LedgerCase):
     def test_not_mine_is_not_an_open_advance(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            tx = json.loads(run("add", "--text", "聚餐代付600", "--not-mine", cwd=tmp).stdout)["added"][0]
-            self.assertIsNone(tx.get("advance"))
-            self.assertTrue(tx.get("excluded_from_totals"))
-            self.assertEqual(json.loads(run("advance", "list", "--json", cwd=tmp).stdout)["count"], 0)
+        self.save("account", account())
+        received, = self.record(purchase("600", kind="income", account_id="H", excluded_from_totals=True,
+                                        work_source="org", allocations=[dict(part="c", kind="custody", cents=60000)]))
+        row, = self.record(purchase("600", occurred_at="2032-11-02", account_id="H", work_source="org",
+                                    excluded_from_totals=True, allocations=[
+                                        dict(part="p", kind="pay", cents=60000,
+                                             parent_tx=received["id"], parent_part="c")]))
+        self.assertNotIn("advance", row)
+        self.assertTrue(row["excluded_from_totals"])
+        totals = self.query("work_funds")["totals"]
+        self.assertEqual((totals["open_count"], totals["custody_open"], totals["pay"]), (0, 0, 60000))
+        self.assertEqual(self.query("summary")["totals"], ZERO)
 
     def test_single_character_fragment_is_not_a_merchant(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            tx = json.loads(run("add", "--text", "给公司垫付差旅1500", cwd=tmp).stdout)["added"][0]
-            self.assertNotEqual(tx.get("merchant"), "给")
-            self.assertEqual(tx.get("advance"), "open")
+        proposal = interpretation.parse_text_transaction("给公司垫付差旅1500", ledger=model.empty_ledger())
+        self.assertNotEqual(proposal.get("merchant"), "给")
+        self.assertEqual(proposal["advance"], "open")
+        self.reject(self.request("record", purchase("1500", advance=proposal["advance"])), "invalid_request")
+        self.assertEqual(self.query()["total"], 0)
 
 
-class ReviewQueueTest(unittest.TestCase):
-    """The review queue persists so a review session can span calls."""
-
+class ReviewQueueTest(LedgerCase):
     def test_queue_persists_and_resolves(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            tx = json.loads(run("add", "--text", "星巴克 咖啡38", "--confidence", "0.6", cwd=tmp).stdout)["added"][0]
-            refreshed = json.loads(run("review", "refresh", "--json", cwd=tmp).stdout)
-            self.assertEqual(refreshed["added"], 0)  # detected and persisted by the write
-            self.assertEqual(refreshed["open_count"], 1)
-
-            # A fresh command still sees the queued item, proving persistence.
-            nxt = json.loads(run("review", "next", "--json", cwd=tmp).stdout)
-            self.assertEqual(nxt["item"]["transaction_id"], tx["id"])
-
-            run("review", "resolve", "--id", tx["id"], "--code", "low_confidence", cwd=tmp)
-            self.assertIsNone(json.loads(run("review", "next", "--json", cwd=tmp).stdout)["item"])
-
-            # Re-running the scan must not resurrect a resolved item.
-            again = json.loads(run("review", "refresh", "--json", cwd=tmp).stdout)
-            self.assertEqual(again["added"], 0)
-            self.assertEqual(again["open_count"], 0)
+        # Confidence stays with the client. A confirmed classification is
+        # persisted on the original row, and subsequent reads see no pending row.
+        old = model.empty_ledger()
+        old["transactions"] = [legacy.tx("coffee", "expense", 38, "11-01", None, merchant="Cafe",
+                                        category="餐饮", confidence=0.6)]
+        flagged = [i for i in inspections.build_review_queue(old) if i["code"] == "low_confidence"]
+        self.assertEqual([i["transaction_id"] for i in flagged], ["coffee"])
+        pending = "餐饮（待分类）"
+        tx, = self.record(purchase("38", merchant="Cafe", category=pending))
+        for _ in range(2):
+            result = self.query("transactions", "--category", pending)
+            self.assertEqual([r["id"] for r in result["rows"]], [tx["id"]])
+        req = self.confirmed(self.request("edit", dict(tx_id=tx["id"], category="餐饮")))
+        self.assertEqual(self.query("transactions", "--category", pending)["total"], 1)
+        self.commit(req)
+        self.assertTrue(self.write(req)["replayed"])
+        self.assertEqual(self.query("transactions", "--category", pending)["total"], 0)
+        actual, = self.query()["rows"]
+        self.assertEqual((actual["id"], actual["category"], actual["cents"]), (tx["id"], "餐饮", 3800))
 
 
 class LedgerCompatTest(unittest.TestCase):
@@ -372,7 +370,7 @@ class LedgerCompatTest(unittest.TestCase):
         self.assertEqual(normalized["review_queue"], [])
 
 
-class ReimbursementTenseTest(unittest.TestCase):
+class ReimbursementTenseTest(HistoricalEvents):
     """"公司报销" means money is coming; "打过来了" means it arrived.
 
     Treating the bare word 报销 as arrival booked a taxi fare the user had just
@@ -399,61 +397,79 @@ class ReimbursementTenseTest(unittest.TestCase):
                 self.assertEqual(category, "收入", text)
 
     def test_advance_then_reimbursement_nets_to_zero(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            run("add", "--text", "打车26，公司报销", cwd=tmp)
-            run("add", "--text", "报销回来26", cwd=tmp)
-
-            ledger = json.loads(ledger_path(tmp).read_text())
-            advance = next(tx for tx in ledger["transactions"] if tx["type"] == "expense")
-            self.assertEqual(advance.get("advance"), "settled")
-
-            totals = json.loads(run("summary", "--range", "this-month", "--json", cwd=tmp).stdout)["totals"]
-            self.assertEqual(totals["expense"], 0.0)
-            self.assertEqual(totals["income"], 0.0)
-            self.assertEqual(totals["net"], 0.0)
+        rows = settled(26)
+        rows[0]["note"] = "打车26，公司报销"
+        rows[1]["note"] = "报销回来26"
+        for row in rows:
+            self.assertEqual(interpretation.infer_type(row["note"]), row["type"])
+        self.convert(rows)
+        for month in ("2032-11-01", "2032-12-01"):
+            self.assertEqual(self.query("summary", "--start", month)["totals"], ZERO)
+        self.assertEqual(self.sql("SELECT kind,cents FROM transactions ORDER BY day"),
+                         [dict(kind="expense", cents=2600), dict(kind="income", cents=2600)])
+        self.assertEqual(self.query("work_funds")["totals"]["open_count"], 0)
 
 
-class RecordCommandTest(unittest.TestCase):
-    """``record`` writes like ``add`` and answers in words, not JSON."""
+class RecordCommandTest(HistoricalEvents):
+    """The client explains evidence. SQLite returns a reviewed structured receipt."""
 
     def test_reply_states_what_was_written_and_why(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            result = run("record", "--text", "打车26，公司报销", cwd=tmp)
-            self.assertIn("记好了", result.stdout)
-            self.assertIn("垫付", result.stdout)
-            self.assertIn("26", result.stdout)
-            # The reason must quote the word that fired, not the rule name.
-            self.assertIn("报销", result.stdout)
-            self.assertNotIn("REIMBURSE", result.stdout)
+        text = "打车26，公司报销"
+        decision = interpretation.classify_event_detailed(text)
+        self.assertTrue(decision["flags"]["advance"])
+        self.assertIn("报销", decision["reasons"][-1]["match"])
+        # The historical fare was an advance. Only its later reimbursement
+        # allows the pair to be converted without charging the household.
+        rows = settled(26)
+        rows[0]["note"] = text
+        receipt = self.convert(rows)
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["counts"]["transactions"], 2)
+        row, = self.query("transactions", "--end", "2032-12-01")["rows"]
+        self.assertEqual((row["note"], row["kind"], row["cents"]), (text, "expense", 2600))
+        self.assertEqual(row["allocations"][0]["kind"], "neutral")
+        self.assertNotIn("REIMBURSE", json.dumps([receipt, row]))
 
     def test_reply_reports_the_settlement(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            run("record", "--text", "打车26，公司报销", cwd=tmp)
-            result = run("record", "--text", "报销回来26", cwd=tmp)
-            self.assertIn("核销", result.stdout)
+        self.initialize()
+        self.save("account", account())
+        root, = self.record(purchase("26", kind="income", account_id="H", work_source="org",
+                                     excluded_from_totals=True, allocations=[dict(part="c", kind="custody", cents=2600)]))
+        paid, = self.record(purchase("26", account_id="H", occurred_at="2032-11-02"))
+        change = dict(tx_id=paid["id"], work_source="org", excluded_from_totals=True, allocations=[
+            dict(part="p", kind="pay", cents=2600, parent_tx=root["id"], parent_part="c")])
+        receipt = self.save("settle", change)
+        self.assertEqual(receipt["dispositions"][0]["status"], "settle")
+        self.assertEqual(receipt["balance_delta"], {"H": 0})
+        self.assertEqual(receipt["stats_delta"]["custody_open"], -2600)
+        self.assertEqual(receipt["stats_delta"]["expense"], -2600)
+        self.assertEqual(self.query("summary")["totals"], ZERO)
 
     def test_record_and_add_agree_on_the_ledger(self):
-        """Same write path means the two can never drift apart."""
-        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
-            run("init", cwd=tmp_a)
-            run("init", cwd=tmp_b)
-            run("record", "--text", "星巴克38", cwd=tmp_a)
-            run("add", "--text", "星巴克38", cwd=tmp_b)
-
-            def shape(path):
-                tx = json.loads(path.read_text())["transactions"][0]
-                return {key: tx.get(key) for key in ("type", "amount", "category", "merchant", "account")}
-
-            self.assertEqual(shape(ledger_path(tmp_a)), shape(ledger_path(tmp_b)))
+        # The two supported write modes must preserve identical event details.
+        self.initialize()
+        other = self.root / "direct.sqlite"
+        self.cli("init", "--book-id", "demo", db=other)
+        req = self.request("record", purchase("38", merchant="Cafe", category="餐饮"))
+        reviewed = self.commit(self.confirmed(req))
+        direct = self.cli("write", "--stdin", "--direct", db=other,
+                          stdin=dict(req, dry_run=False, mode="direct"))
+        self.assertTrue(direct["saved"])
+        self.assertEqual(reviewed["rows"], direct["rows"])
+        self.assertEqual(reviewed["stats_delta"], direct["stats_delta"])
+        self.assertEqual(self.query(), self.query(db=other))
 
     def test_json_flag_returns_the_payload(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            payload = json.loads(run("record", "--text", "星巴克38", "--json", cwd=tmp).stdout)
-            self.assertEqual(payload["count"], 1)
-            self.assertEqual(payload["added"][0]["nature"], "spending")
-            self.assertEqual(payload["added"][0]["settlement"], "none")
-            self.assertIn("after", payload)
+        self.initialize()
+        receipt = self.save("record", purchase("38", merchant="Cafe"))
+        row, = receipt["rows"]
+        part, = row["allocations"]
+        self.assertEqual((row["kind"], part["kind"], part["cents"]), ("expense", "expense", 3800))
+        self.assertIsNone(part["parent_tx"])
+        self.assertIsNone(row["original_id"])
+        self.assertEqual(receipt["stats_delta"]["expense"], 3800)
+        self.assertEqual(self.query("summary")["totals"]["net"], -3800)
+
+
+if __name__ == "__main__":
+    unittest.main()

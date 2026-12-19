@@ -2,13 +2,11 @@
 import copy
 import datetime
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
-import tempfile
-import unittest
 from unittest.mock import patch
+
+from sqlite_entry_case import ScratchCase, account, purchase
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -24,8 +22,9 @@ def tx(key, amount, day="2026-10-10", kind="expense", **extra):
             "currency": "CNY", "category": "其他", **extra}
 
 
-class CheckupTest(unittest.TestCase):
+class CheckupTest(ScratchCase):
     def setUp(self):
+        super().setUp()
         self.ledger = Ledger(empty_ledger())
         self.ledger.profile = {}
         self.rows = self.ledger["transactions"]
@@ -228,21 +227,29 @@ class CheckupTest(unittest.TestCase):
         self.assertIn("多笔", checkup.month_check(self.ledger)["subscription_checks"][0]["reason"])
 
     def test_cli_explicit_synthetic_path_is_read_only(self):
-        self.rows.extend([tx("a", 12, "2025-01-01", tags=["早餐"])])
-        with tempfile.TemporaryDirectory() as folder:
-            ledger = Path(folder) / "fixture.json"
-            ledger.write_text(json.dumps(self.ledger))
-            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "LAZY_LEDGER_FILE": str(ledger)}
-            def run(*args):
-                return subprocess.run([str(SCRIPTS / "ledger"), *args, "--ledger", str(ledger)],
-                                      cwd=folder, env=env, text=True, capture_output=True)
-            before = ledger.read_bytes()
-            for command in (["checkup", "--details"], ["group", "--tag", "早餐"], ["month-check", "--month", "2025-01"]):
-                completed = run(*command, "--json")
-                self.assertEqual(completed.returncode, 0, completed.stderr)
-                self.assertTrue(json.loads(completed.stdout)["read_only"])
-            self.assertNotEqual(run("checkup", "--month", "2025-01", "--start", "2025-01-15").returncode, 0)
-            self.assertNotEqual(run("group", "--include", "unknown").returncode, 0)
-            self.assertNotEqual(run("month-check", "--month", "2025-01", "--exclude", "unknown").returncode, 0)
-            self.assertEqual(ledger.read_bytes(), before)
-            self.assertFalse((Path(folder) / "fixture-runtime").exists())
+        # Use the real executable in an empty directory. No profile discovery
+        # or JSON runtime writes are needed for grouping or reconciliation.
+        self.initialize()
+        self.save("account", account())
+        item, = self.record(purchase("12", occurred_at="2025-01-01", account_id="H", category="早餐"))
+        self.save("reconcile", dict(scope_key=["account", ["H"]], observed_on="2025-01-01", cents=-1199))
+        before = self.db.read_bytes()
+        for view, args in (("reconcile", ["--account-id", "H"]), ("transactions", ["--category", "早餐"]),
+                           ("summary", ["--start", "2025-01-01", "--end", "2025-02-01"])):
+            response = self.cli("query", "--view", view, *args)
+            self.assertEqual(response["revision"], self.revision)
+            data = response["data"]
+            if view == "reconcile":
+                self.assertEqual(data["rows"][0]["latest"]["difference"], 1)
+            elif view == "transactions":
+                self.assertEqual([r["id"] for r in data["rows"]], [item["id"]])
+            else:
+                self.assertEqual((data["count"], data["totals"]["expense"]), (1, 1200))
+        for args in (["--start", "2025-01-15", "--end", "2025-01-01"], ["--include", "unknown"],
+                     ["--exclude", "unknown"]):
+            self.cli("query", "--view", "summary", *args, code=2)
+        self.assertEqual(self.sql("DELETE FROM transactions", code=2)["conflicts"], [{"code": "read_only"}])
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM operations"), [{"n": self.revision}])
+        self.assertFalse((self.root / "book-runtime").exists())
+        self.assertFalse((self.root / "data").exists())
