@@ -1,10 +1,11 @@
 """Version-bound, inspectable changes; only this service applies proposals."""
 import copy
 import uuid
+from ..domain import work_funds
 from ..domain.model import now_iso
 from ..domain.money import decimal_amount
 from ..domain.validation import validate
-from ..storage import repository
+from ..storage import change_history, repository
 from ..storage.documents import ledger_lock, atomic_write_json
 from .profile import runtime_dir
 
@@ -20,6 +21,7 @@ def normalize_row(ledger, row):
     value = copy.deepcopy(row)
     value.setdefault("id", "tx_" + uuid.uuid4().hex)
     value.setdefault("type", "expense")
+    work_funds.normalize(value, ledger.get("identity_aliases", {}))
     value["amount"] = float(decimal_amount(value.get("amount")))
     value.setdefault("currency", ledger["currency"])
     value.setdefault("category", "收入" if value["type"] == "income" else "其他")
@@ -54,6 +56,7 @@ def normalize_row(ledger, row):
 
 def mark_corrections(before, after, evidence):
     fields = {'amount','type','currency','category','merchant','occurred_at','account_id','to_account_id','relation','related_transaction_id','excluded_from_totals'}
+    fields.update(work_funds.FIELDS)
     for field in fields:
         if before.get(field) != after.get(field):
             after.setdefault('field_evidence', {})[field] = {'kind':'correction', 'value':after.get(field),
@@ -65,9 +68,10 @@ def apply_to_copy(ledger, operations):
     return _apply(copy.deepcopy(ledger), operations)
 
 
-def _apply(result, operations):
+def _apply(result, operations, *, undo_of=None):
     """Mutate a private ledger loaded for this operation, never shared state."""
     touched = set()
+    changes = []
     for op in operations:
         collection = op.get("collection", "transactions")
         if collection not in COLLECTIONS or op.get("action") not in {"add", "update", "delete"}:
@@ -85,6 +89,7 @@ def _apply(result, operations):
             raise ValueError("Row changed since the proposal was prepared")
         if before is not None:
             rows.remove(before)
+        after = None
         if op["action"] != "delete":
             after = copy.deepcopy(op["after"])
             if after.get("id") != row_id:
@@ -92,7 +97,12 @@ def _apply(result, operations):
             if collection == "transactions":
                 after = normalize_row(result, after)
             rows.append(after)
+        if collection == "transactions" and before and work_funds.FIELDS & (before.keys() | (after or {}).keys()):
+            changes.append({"before": before, "after": after})
     validate(result)
+    if changes:
+        history = change_history.hydrate(result.location, result).get("changes", ()) if undo_of else ()
+        work_funds.protect_changes(result["transactions"], changes, undo_of=undo_of, history=history)
     return result
 
 
@@ -153,7 +163,7 @@ def stage(ledger, request):
                         mark_corrections(row, op["after"], {"reason":request["reason"], **request.get("evidence", {})})
         operations.append(op)
     before_count = len(ledger["transactions"])
-    _apply(ledger, operations)
+    _apply(ledger, operations, undo_of=request.get("undo_of"))
     proposal = {"version": 1, "id": "proposal_" + uuid.uuid4().hex, "context": context_token(ledger),
                 "reason": request["reason"], "operations": operations, "evidence": request.get("evidence", {}),
                 "undo_of": request.get("undo_of"), "created_at": now_iso(),
@@ -170,7 +180,8 @@ def _transaction_receipt(ledger, operations):
     current = {row["id"]: row for row in ledger["transactions"]}
     touched, details = [], []
     fields = ("id", "occurred_at", "type", "amount", "currency", "category", "merchant",
-              "account_id", "account", "to_account_id", "to_account", "excluded_from_totals", "advance")
+              "account_id", "account", "to_account_id", "to_account", "excluded_from_totals", "advance",
+              "splits", "custody_settlements")
     for op in operations:
         if op.get("collection", "transactions") != "transactions":
             continue
@@ -202,7 +213,7 @@ def commit(path, proposal, *, receipt_details=False):
         reopen = proposal.get("undo_of") and _skipped_lines(ledger, proposal["undo_of"])
         if not proposal["operations"] and not reopen:
             return {"operation_id": proposal["id"], "revision": ledger["revision"], "changed": 0, "saved": False}
-        result = _apply(ledger, proposal["operations"])
+        result = _apply(ledger, proposal["operations"], undo_of=proposal.get("undo_of"))
         if proposal.get("undo_of"):
             touched = [op.get(side) for op in proposal["operations"]
                        if op["collection"] == "transactions" for side in ("before", "after")]

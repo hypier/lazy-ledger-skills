@@ -5,9 +5,11 @@ import re
 import sys
 import uuid
 from datetime import date
+from ledger_core.domain import work_funds
 from ledger_core.domain.model import now_iso, default_currency, ledger_preferences, ensure_accounts
-from ledger_core.domain.metrics import month_key, category_entries
+from ledger_core.domain.metrics import month_key, category_entries, compact_candidate, tx_day
 from ledger_core.domain.money import decimal_amount
+from ledger_core.domain.validation import validate
 from ledger_core.services import continuations
 
 from ledger_core.domain.vocabulary import (INCOME_ONLY_CATEGORIES, VALID_ACCOUNT_TYPES, VALID_METHODS, VALID_TYPES)
@@ -32,7 +34,7 @@ def _resolved_items(args, *, ledger, full_receipt=False):
             (full_receipt or getattr(args, "save_clear", False)) and not getattr(args, "original", "").strip()):
         raise SystemExit("--items requires a nonempty array and --original evidence")
     fields = {"amount", "type", "category", "merchant", "note", "method", "account", "to_account",
-              "occurred_at", "date", "tags", "confidence", "advance", "excluded_from_totals"}
+              "occurred_at", "date", "tags", "confidence", "advance", "excluded_from_totals"} | work_funds.FIELDS
     if any(getattr(args, k, None) is not None for k in fields | {"text", "id", "relation", "related_transaction_id"}) or any(
             (args.remember, args.exclude_from_totals, args.include_in_totals, args.not_mine)):
         raise SystemExit("Supply transaction fields on each item, not as global overrides")
@@ -41,6 +43,10 @@ def _resolved_items(args, *, ledger, full_receipt=False):
         if not isinstance(item, dict) or set(item) - fields or (full_receipt and not {"type", "amount"} <= item.keys()):
             raise SystemExit(f"Item {index} needs type, amount and supported fields only")
         for key, value in item.items():
+            if key in work_funds.FIELDS:
+                if getattr(args, "save_clear", False):
+                    raise ValueError("Work allocations cannot be saved in a partial batch")
+                continue
             if key == "amount" and value is None and getattr(args, "save_clear", False):
                 continue
             valid = (str, int, float) if key in {"confidence", "amount"} else (str,)
@@ -50,6 +56,11 @@ def _resolved_items(args, *, ledger, full_receipt=False):
                 valid = (bool,)
             if type(value) not in valid or isinstance(value, str) and not value.strip():
                 raise SystemExit(f"Invalid {key} on item {index}")
+        if work_funds.FIELDS & item.keys():
+            item = dict(item)
+            work_funds.normalize(item, ledger.get("identity_aliases", {}))
+            if not item.get("account") or not (item.get("date") or item.get("occurred_at")):
+                raise ValueError("Work allocations need an explicit account and date")
         from .record_rules import resolve
         item = resolve(ledger, item, index)
         if item["type"] not in VALID_TYPES or ("date" in item and "occurred_at" in item):
@@ -174,7 +185,7 @@ def add_to_ledger(args, ledger, *, request_hash, compact):
         replaced.append(old)
         ledger["transactions"][index] = corrected
     for line, proposal in indexed:
-        if proposal.get('amount') in (None, ''):
+        if proposal.get('amount') in (None, '') and not getattr(ledger, "preview_only", False):
             from ledger_core.storage.documents import atomic_write_json
             from ledger_core.services.profile import runtime_dir
             atomic_write_json(runtime_dir(args.ledger)/'work'/'drafts'/(request_hash+'.json'),
@@ -182,10 +193,12 @@ def add_to_ledger(args, ledger, *, request_hash, compact):
         tx_id = (continuations.answer_id(ledger, parent, line, proposal["occurred_at"]) if parent
                  else args.id if line == 1 else None)
         tx = payload_from_proposal(ledger, proposal, args, tx_id=tx_id)
+        tx.update({key: proposal[key] for key in work_funds.FIELDS & proposal.keys()})
         tx["field_evidence"] = {}
         item = args.items[line - 1] if hasattr(args, "items") else None
         evidence = {"operation_id": parent or operation_id, "item": line} if item or parent else args.text or request
-        for field in ("amount", "type", "category", "merchant", "occurred_at", "account_id", "to_account_id"):
+        for field in ("amount", "type", "category", "merchant", "occurred_at", "account_id", "to_account_id",
+                      "splits", "custody_settlements"):
             if tx.get(field) is None:
                 continue
             key = {"account_id": "account", "to_account_id": "to_account"}.get(field, field)
@@ -208,6 +221,13 @@ def add_to_ledger(args, ledger, *, request_hash, compact):
         if any(isinstance(row, dict) and row.get("id") == tx["id"] for row in ledger["transactions"]):
             raise SystemExit(f"Transaction id already exists: {tx['id']}")
         duplicates = likely_duplicate_candidates(ledger["transactions"], tx)
+        if not duplicates and work_funds.FIELDS & tx.keys():
+            # Bank transfers often lack a merchant or memo. Offer the existing movement
+            # for allocation before creating a second debit or credit on the same route.
+            duplicates = [compact_candidate(row) for row in ledger["transactions"]
+                          if tx_day(row) == tx_day(tx)
+                          and all(row.get(k) == tx.get(k) for k in ("type", "account_id", "to_account_id"))
+                          and decimal_amount(row["amount"]) == decimal_amount(tx["amount"])]
         if duplicates and not args.allow_duplicate:
             raise DuplicateTransaction(duplicates)
         month = month_key(tx["occurred_at"])
@@ -261,6 +281,10 @@ def add_to_ledger(args, ledger, *, request_hash, compact):
         payload["operation_id"] = operation_id
         ledger.setdefault("operations", {})[operation_id] = {"request_hash": request_hash, "result": payload}
     suggestions = [] if compact else category_suggestions(ledger, transaction_ids=[row["id"] for row in affected])
+    if getattr(ledger, "preview_only", False):
+        validate(ledger)
+        return {**payload, "saved": False, "revision": ledger["revision"],
+                "balances": affected_balances(ledger, affected)}
     save_ledger(args.ledger, ledger, defer_analysis=compact)
     balances = affected_balances(ledger, affected) if any(row.get("account_id") for row in affected) else []
     return {**payload, "revision": ledger["revision"], "balances": balances,
@@ -302,6 +326,14 @@ def update_transaction(ledger, args):
     _, tx = find_transaction(ledger, args.id)
     import copy
     before = copy.deepcopy(tx)
+    allocations = {key: getattr(args, key) for key in work_funds.FIELDS if getattr(args, key, None) is not None}
+    if allocations:
+        allocations["amount"] = tx["amount"] if args.amount is None else args.amount
+        work_funds.normalize(allocations, ledger.get("identity_aliases", {}))
+        if "splits" in allocations:
+            tx["splits"] = allocations["splits"]
+        if "custody_settlements" in allocations:
+            tx["custody_settlements"] = tx.get("custody_settlements", []) + allocations["custody_settlements"]
     linked = tx.get("advance_settlements") or tx.get("writeoff_transaction_id") or any(
         r.get("related_transaction_id") == tx["id"] for r in ledger["transactions"] if isinstance(r, dict))
     linked = linked or tx.get("related_transaction_id")
@@ -411,6 +443,9 @@ def update_transaction(ledger, args):
         raise SystemExit("A transfer needs a source account (--account)")
     if tx.get("type") == "transfer" and not (tx.get("to_account") or tx.get("to_account_id")):
         raise SystemExit("A transfer needs a destination account (--to-account)")
+    if work_funds.FIELDS & tx.keys():
+        validate(ledger)
+        work_funds.protect_changes(ledger["transactions"], [{"before": before, "after": tx}])
     from ledger_core.services.proposals import mark_corrections
     mark_corrections(before, tx, {"kind":"user", "arguments":{k:v for k,v in vars(args).items() if k not in {"func","ledger"} and v is not None}})
     tx["updated_at"] = now_iso()
@@ -428,6 +463,7 @@ def delete_transaction(ledger, args):
         raise SystemExit(2)
     if tx.get("advance_settlements") or tx.get("writeoff_transaction_id") or tx.get("related_transaction_id") or any(r.get("related_transaction_id") == tx["id"] for r in ledger["transactions"] if isinstance(r, dict)):
         raise SystemExit("Linked transaction needs a coordinated correction before deletion")
+    work_funds.protect_changes(ledger["transactions"], [{"before": tx}])
     return ledger["transactions"].pop(index)
 
 
@@ -580,6 +616,9 @@ def add_account(ledger, args):
         raise SystemExit(f"Account already exists: {account['id']}")
     if any(existing.get("name") == name for existing in ensure_accounts(ledger) if isinstance(existing, dict)):
         raise SystemExit(f"Account name already exists: {name}")
+    if getattr(args, "role", None) is not None:
+        work_funds.validate_role(args.role)
+        account["role"] = args.role
     ledger["accounts"].append(account)
     if args.default:
         ledger_preferences(ledger)["default_account_id"] = account["id"]
@@ -590,6 +629,9 @@ def update_account(ledger, args):
     account = find_account(ledger, args.id)
     if not account:
         raise SystemExit(f"Account not found: {args.id}")
+    if getattr(args, "role", None) is not None:
+        work_funds.validate_role(args.role)
+        account["role"] = args.role
     if args.name:
         name = args.name.strip()
         if not name:
@@ -617,6 +659,8 @@ def update_account(ledger, args):
         account["archived"] = True
     if args.unarchive:
         account["archived"] = False
+    if args.archive or getattr(args, "role", None) is not None:
+        work_funds.validate_allocations({a["id"]: a for a in ledger["accounts"]}, ledger["transactions"])
     if args.default:
         ledger_preferences(ledger)["default_account_id"] = account["id"]
     account["updated_at"] = now_iso()

@@ -117,6 +117,8 @@ def align_source_identities(inputs):
                 if row.get(field): row[field] = aliases.get(row[field], row[field])
             for allocation in row.get('advance_settlements', []):
                 allocation['transaction_id'] = aliases.get(allocation['transaction_id'], allocation['transaction_id'])
+            for allocation in row.get('custody_settlements', []):
+                allocation['incoming_id'] = aliases.get(allocation['incoming_id'], allocation['incoming_id'])
         for item in ledger.get('review_queue', []):
             if item.get('transaction_id') in aliases:
                 old = item['transaction_id']; item['transaction_id'] = aliases[old]
