@@ -164,7 +164,7 @@
   .ll-v5 .ve-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .ll-v5 .ve-table tbody tr {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) minmax(0, 36%);
+    grid-template-columns: auto minmax(0, 1fr) minmax(min-content, 36%);
     gap: 5px 10px;
     align-items: center;
     padding: 14px 0;
@@ -176,7 +176,8 @@
   .ll-v5 .ve-table td:first-child strong { font-size: 16px; }
   .ll-v5 .ve-table td:nth-child(4) { grid-column: 1 / 3; color: var(--ve-muted); }
   .ll-v5 .ve-table td:nth-child(5) { grid-column: 3; grid-row: 1; align-self: start; }
-  .ll-v5 .ve-table td:last-child { grid-column: 3; grid-row: 2 / 4; }
+  .ll-v5 .ve-table .ve-number strong { white-space: nowrap; }
+  .ll-v5 .ve-table td:last-child { grid-column: 3; grid-row: 2 / 4; width: auto; }
   .ll-v5 .ve-table td:last-child button { min-height: 44px; padding-right: 0; }
   .ll-v5 .ve-table .ve-type svg { height: 22px; width: 22px; padding: 3px; }
   .ll-v5 .ve-table .category-icon { display: none; }
