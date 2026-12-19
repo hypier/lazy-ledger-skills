@@ -1,21 +1,20 @@
 """Synthetic V5 rows. The read service must never post a split as more cash."""
 import copy
 import json
-import os
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parent)]
+from sqlite_entry_case import ScratchCase
+import test_sqlite_migration_fixture as legacy
+from tools import migrate_v2
 from ledger_core.domain.metrics import account_balances, budget_progress, summarize
 from ledger_core.domain.model import empty_ledger
 from ledger_core.services import analysis, checkup, reports, round3_reads, workbench
 from ledger_core.services.profile import empty_profile
-from ledger_core.storage import repository
 from ledger_core.storage.repository import Ledger
 
 
@@ -51,8 +50,9 @@ def example():
     return book
 
 
-class SplitStatsTest(unittest.TestCase):
+class SplitStatsTest(ScratchCase):
     def setUp(self):
+        super().setUp()
         self.book = example()
         self.rows = self.book["transactions"]
         self.incoming = self.rows[0]
@@ -230,6 +230,16 @@ class SplitStatsTest(unittest.TestCase):
         self.assertEqual(analysis.build_summary(self.book, SimpleNamespace(
             month="2025-02", compare=True, member="宝宝"))["comparison"]["previous_totals"]["income"], 10000)
 
+        # Only the unallocated 10 is a deduction. The separate receipt of 110
+        # is earned once and the household transfer does not affect income.
+        self.convert_example(["in", "first", "last", "old"])
+        jan = self.query("work_funds", "--end", "2025-02-01")
+        self.assertEqual((jan["income"], jan["owned"]), (3010000, 3010000))
+        self.assertEqual(jan["by_income_member"], {"M1": 2010000, "M2": 1000000})
+        self.assertEqual(self.sql("SELECT kind,cents FROM allocations WHERE tx_id='first' ORDER BY kind"),
+                         [dict(kind="deduct", cents=1000), dict(kind="pay", cents=800000)])
+        self.assertEqual(self.query("summary", "--start", "2025-02-01")["count"], 0)
+
     def test_transfer_back_to_work_is_outgoing_even_under_same_legacy_category(self):
         self.legacy_rules()
         for payment_row in self.rows[1:]:
@@ -250,6 +260,11 @@ class SplitStatsTest(unittest.TestCase):
         self.assertEqual(feb["work_accounts"][0]["balance"], -30000)
         self.assertEqual(self.read("transactions", basis="income")["total"], 1)
         self.assertEqual(self.read("transactions", basis="expense")["total"], 0)
+        self.convert_example(["in", "first", "last"])
+        converted = self.query("work_funds", "--start", "2025-02-01")
+        self.assertEqual((converted["income"], converted["totals"]["return"], converted["owned"]),
+                         (0, 2000000, 3000000))
+        self.assertEqual(self.query("summary")["totals"], dict(income=3000000, expense=0, refund=0, net=3000000))
         self.rows[1]["amount"] = 8007
         view = workbench.payload(self.book, {"month": "2025-01", "basis": "non_budget_transfer"})
         self.assertEqual(view["work_funds"]["income"], 30000)
@@ -361,37 +376,66 @@ class SplitStatsTest(unittest.TestCase):
         self.assertEqual(self.read("accounts")["totals"], {"assets": 50001, "liabilities": 50001, "net_assets": 0})
         self.assertEqual(self.read("accounts")["work_funds"]["work_accounts"], [])
 
+    def convert_example(self, work_ids):
+        """Carry the original rows into the offline converter with explicit evidence."""
+        pkg = legacy.package()
+        pkg["profile"] = self.book.profile
+        pkg["ledger"].update(accounts=self.book["accounts"], budgets=self.book["budgets"], imports=[],
+                             identity_aliases={}, transactions=[dict(r, source="manual") for r in self.rows])
+        facts = {key: {"work_source": "org"} for key in work_ids}
+        # The legacy example recorded real timestamps at noon and midnight.
+        facts["in"]["time"] = "2025-01-02T12:00:00+08:00"
+        facts["last"]["time"] = "2025-02-01T00:00:00+08:00"
+        for key in ("old", "move"):
+            if any(row["id"] == key for row in self.rows):
+                facts.setdefault(key, {})["time"] = "2025-01-02T12:00:00+08:00"
+        pkg["confirmed"].update(
+            accounts={a["id"]: {"role": a.get("role", "household"), "owner_id": None}
+                      for a in self.book["accounts"]},
+            members={"M1": "本人", "M2": "宝宝"}, member_ids={"本人": "M1", "宝宝": "M2"},
+            scopes={}, changes=[], merge={}, work_sources={"org": "company"}, rows=facts,
+            issuer_domains={r["id"]: {"bank": "fixture"} for r in self.rows if r.get("bank_statement_ref")})
+        source = self.root / "history.json"
+        result = migrate_v2.migrate(source, legacy.seal(source, pkg), self.db)
+        self.assertEqual(result["revision"], 1)
+
     def test_local_request_reads_one_isolated_revision_without_writing(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "synthetic.json"
-            env = {**os.environ, "HOME": folder, "LAZY_LEDGER_FILE": str(path), "LAZY_LEDGER_HOME": folder,
-                   "PYTHONDONTWRITEBYTECODE": "1", "LAZY_PYTHON": sys.executable}
+        self.convert_example(["in", "first", "last"])
 
-            def call(command, *args):
-                return subprocess.check_output([str(SCRIPTS / "ledger"), command, "--ledger", str(path), *args],
-                                               cwd=folder, env=env)
+        def snapshot():
+            return {p.name: p.read_bytes() for p in self.root.iterdir() if p.is_file()}
 
-            def read(action, **params):
-                return json.loads(call("request", "--input", json.dumps(dict(action=action, **params))))
+        def read(view, *args):
+            response = self.cli("query", "--view", view, *args)
+            self.assertEqual(response["revision"], 1)
+            return response["data"]
 
-            def snapshot():
-                return {p: p.read_bytes() for p in path.parent.rglob("*") if p.is_file()}
-
-            call("init", "--git-mode", "off")
-            fixture = repository.load(path, create=False)
-            self.assertEqual(fixture["git_preference"], "off")
-            for key in ("accounts", "transactions", "budgets"):
-                fixture[key] = self.book[key]
-            repository.save(path, fixture)
-            before = snapshot()
-            view = read("workbench", month="2025-01")
-            accounts = read("accounts", as_of="2025-01-31")
-            member = read("summary", month="2025-01", basis="income", member="宝宝")
-            row, = read("transactions", member="本人", basis="work")["rows"]
-            self.assertEqual(view["revision"], accounts["revision"])
-            self.assertEqual(view["work_funds"], accounts["work_funds"])
-            self.assertEqual((view["totals"]["income"], member["amount"], row["income_effect"]), (30000, 10000, 20000))
-            self.assertEqual(snapshot(), before)
+        jan = ("--start", "2025-01-01", "--end", "2025-02-01")
+        # A first reader can materialize empty SQLite WAL/SHM sidecars.
+        # Check the original files as well as every file after that open.
+        original = snapshot()
+        self.assertEqual(self.sql("SELECT revision,action FROM operations"), [{"revision": 1, "action": "init"}])
+        before = snapshot()
+        self.assertEqual({key: before[key] for key in original}, original)
+        self.assertLessEqual(before.keys() - original.keys(), {"book.sqlite-wal", "book.sqlite-shm"})
+        self.assertEqual(before.get("book.sqlite-wal", b""), b"")
+        work = read("work_funds", *jan)
+        accounts = read("accounts", *jan)
+        member = read("summary", *jan, "--member-id", "M2")
+        row, = read("transactions", "--member-id", "M1")["rows"]
+        self.assertEqual((work["income"], member["totals"]["income"], work["by_income_member"]["M1"]),
+                         (3000000, 1000000, 2000000))
+        self.assertEqual((row["id"], row["cents"], row["refs"]), ("in", 5000000,
+                         [{"namespace": "bank/fixture", "ref": "source-1"}]))
+        self.assertEqual((work["household_balance"], work["totals"]["custody_open"], work["owned"]),
+                         (4200000, 1200000, 3000000))
+        self.assertEqual(accounts["totals"], dict(assets=4200000, liabilities=0, net_assets=4200000,
+                                                 custody_open=1200000, owned=3000000))
+        feb = read("work_funds", "--start", "2025-02-01")
+        self.assertEqual((feb["income"], feb["totals"]["custody_open"], feb["owned"]), (0, 0, 3000000))
+        budget, = read("budget", *jan)["rows"]
+        self.assertEqual((budget["limit"], budget["spent"]), (50000, 0))
+        self.assertEqual(snapshot(), before)
 
 
 if __name__ == "__main__":
