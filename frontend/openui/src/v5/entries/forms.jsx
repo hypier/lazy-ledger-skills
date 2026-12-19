@@ -21,12 +21,13 @@ export function initialFields(row) {
   };
 }
 
-export function formSubmission(row, initial, draft) {
+export function formSubmission(row, initial, draft, splits) {
   const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
     row ? value !== initial[key] : value !== ''));
-  const ready = !!draft.date && positive(draft.amount) && Object.keys(changes).length > 0 &&
+  const ready = !!draft.date && positive(draft.amount) && (!!splits || Object.keys(changes).length > 0) &&
     (draft.type !== 'transfer' || draft.account && draft.to_account && draft.account !== draft.to_account);
-  const fields = row ? { ...changes } : { items: [changes] };
+  const item = splits ? { ...changes, splits } : changes;
+  const fields = row ? { ...item } : { items: [item] };
   if (row && fields.date && row.occurred_at.length > 10) {
     fields.occurred_at = fields.date + row.occurred_at.slice(10);
     delete fields.date;
@@ -39,12 +40,13 @@ function Amount({ value, change, ...props }) {
     {...props} value={value || ''} onChange={event => change(event.target.value)} />;
 }
 
-export function Fields({ view, initial, draft, change, changed, editing }) {
+export function Fields({ view, initial, draft, change, changed, editing, splitting }) {
   const { options } = view;
   const accounts = options.accounts.filter(a => !a.archived || a.id === initial.account || a.id === initial.to_account)
     .map(a => ({ id: a.id, label: a.name }));
   const transfer = draft.type === 'transfer';
   const select = (key, choices, required = false) => <Select value={draft[key]} label={labels[key]} options={choices}
+    disabled={editing && splitting && ['type', 'account', 'to_account'].includes(key)}
     required={required} blank={required ? '请选择' : '未指定'} change={value => change(key, value)} />;
 
   function display(key, value) {
@@ -55,11 +57,11 @@ export function Fields({ view, initial, draft, change, changed, editing }) {
     if (key === 'method') return methods.find(m => m.id === value)?.label || value;
     return value;
   }
-  return <>
+  const fields = <>
     <div className="ve-grid">
-      <label>日期<input type="date" required value={draft.date} onChange={e => change('date', e.target.value)} /></label>
+      <label>日期<input type="date" required disabled={editing && splitting} value={draft.date} onChange={e => change('date', e.target.value)} /></label>
       {select('type', typeOptions.filter(item => item.id !== 'balance_adjustment'), true)}
-      <label>金额<Amount value={draft.amount} required change={value => change('amount', value)} /></label>
+      <label>金额<Amount value={draft.amount} required disabled={editing && splitting} change={value => change('amount', value)} /></label>
       {select('account', accounts, transfer)}
       {transfer && select('to_account', accounts.filter(a => a.id !== draft.account), true)}
       {select('method', methods)}
@@ -67,7 +69,7 @@ export function Fields({ view, initial, draft, change, changed, editing }) {
       <label className={transfer ? undefined : 've-wide'}>对方<input value={draft.merchant} onChange={e => change('merchant', e.target.value)} /></label>
       <label className="ve-wide">备注<textarea rows={2} value={draft.note} onChange={e => change('note', e.target.value)} /></label>
     </div>
-    {transfer && <small>请选择不同的转出和转入账户。</small>}
+    {transfer && <small>{editing && splitting ? '拆分沿用原日期、金额和转账账户。' : '请选择不同的转出和转入账户。'}</small>}
     {editing && !!changed.length && <table className="ve-diff" aria-label="修改前后">
       <thead><tr><th>字段</th><th>修改前</th><th>修改后</th></tr></thead>
       <tbody>{changed.map(key => <tr key={key}>
@@ -75,9 +77,18 @@ export function Fields({ view, initial, draft, change, changed, editing }) {
       </tr>)}</tbody>
     </table>}
   </>;
+  return splitting ? <details className="ve-original">
+    <summary>{editing ? '核对原单与修改备注' : '修改转账信息'}</summary>
+    {fields}
+  </details> : fields;
 }
 
 export function quickSubmission(text, preview) {
+  // A list parser may interpret the total and its parts as separate transactions.
+  if (/拆分|分项|待转款|走账|代管(?!费)|工作所得.*(?:其中|待转|分给)|转入.*其中/.test(text) || preview?.needs_confirmation ||
+      preview?.rows.some(row => row.needs_confirmation || row.splits?.length)) {
+    return { ready: false, confirmSplit: true };
+  }
   if (!preview) return { label: '预览流水', ready: true };
   const { rows } = preview;
   const missing = rows.filter(row => !positive(row.amount)).length;

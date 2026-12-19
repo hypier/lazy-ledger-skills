@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as api from '../../workbench-api.mjs';
 import { Icon, Review, money } from './ui.jsx';
 import { Fields, PendingFields, QuickPreview, formSubmission, initialFields, pendingSubmission, quickSubmission } from './forms.jsx';
+import { SplitDetails, SplitEditor, TransferSummary, checkSplits, matchesSplits, splitFields, workTransfer } from './splits.jsx';
 
 const titles = { new: '记一笔', edit: '编辑流水', delete: '删除流水', undo: '撤销本次操作', resume: '补填金额' };
 const messages = {
@@ -12,6 +13,8 @@ const messages = {
   category_type_mismatch: '分类与流水性质不一致，请重新选择。',
   linked_transaction: '这笔流水有关联记录，请先核对关联流水。',
   operation_id_conflict: '操作编号已使用，请重新核对账本。',
+  split_total_mismatch: '分项合计与转账金额不一致，请重新核对。',
+  invalid_splits: '请核对各项用途、金额和收入成员。',
 };
 
 function Receipt({ result, currency }) {
@@ -27,7 +30,7 @@ function Receipt({ result, currency }) {
     <strong><Icon name="check" />{message}
       {!!receipt.skipped_lines?.length && '已跳过 ' + receipt.skipped_lines.length + ' 笔待补项目。'}
     </strong>
-    {!!totals.length && <p>本批累计{totals.join('，')}。</p>}
+    {!!totals.length && !receiptRows(result).some(row => row.splits?.length) && <p>本批累计{totals.join('，')}。</p>}
     {!!receipt.pending?.length && <p>还有 {receipt.pending.length} 笔待补金额，可在流水页继续填写。</p>}
     {receipt.replayed && <p>已核实原记录，没有重复保存。</p>}
     {receipt.history?.state === 'pending' && <p>本地快照待重试，无需再次记账。</p>}
@@ -40,11 +43,21 @@ function receiptRows({ receipt }) {
   return receipt.added || [receipt.updated || receipt.deleted].filter(Boolean);
 }
 
+function EntryReview({ rows, view, label, source }) {
+  const { currency } = view;
+  const single = rows.length === 1 && rows[0].splits?.length;
+  return <>
+    {single ? <TransferSummary row={{ ...source, ...rows[0] }} view={view} label={label} /> :
+      <Review {...{ rows, currency, label }} />}
+    {rows.map((row, i) => <SplitDetails key={row.id || i} row={row} currency={currency} />)}
+  </>;
+}
+
 function hasVersion(data) {
   return Number.isInteger(data?.revision) && !!data.write_token;
 }
 
-export function EntryDialog({ edit, month, initialView, onStale, onChanged, onClose, navigate, privateMode, onPrivacyChange, refreshKey }) {
+export function EntryDialog({ edit, month, initialView, onStale, onChanged, onClose, navigate, privateMode, onPrivacyChange, refreshKey, previewSplits }) {
   const dialog = useRef(null);
   const lock = useRef(false);
   const operation = useRef(null);
@@ -57,6 +70,9 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
   const [changes, setChanges] = useState({});
   const [answers, setAnswers] = useState({});
   const [text, setText] = useState('');
+  const [original, setOriginal] = useState('');
+  const [parts, setParts] = useState(null);
+  const [splitConflict, setSplitConflict] = useState(false);
   const [preview, setPreview] = useState(null);
   const [duplicates, setDuplicates] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -68,13 +84,24 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
   const quick = kind === 'new' && !!text.trim();
   const pending = view?.pending_entries?.find(item => item.operation_id === edit.operation_id)?.pending || [];
   const draft = { ...initial, ...changes };
+  const previous = splitFields(row?.splits);
+  const items = parts ?? previous;
+  const splitting = !quick && ['new', 'edit'].includes(kind) && !!items.length;
+  const splits = splitFields(items);
+  const changedSplits = splitting && JSON.stringify(previous) !== JSON.stringify(splits);
+  const eligible = workTransfer(view, draft) && (!row ||
+    ['date', 'amount', 'type', 'account', 'to_account'].every(key => initial[key] === draft[key]));
+  const check = splitting && checkSplits(items, draft.amount);
   const submission = quick ? quickSubmission(text, preview) : kind === 'resume' ?
-    pendingSubmission(edit.operation_id, pending, answers) : formSubmission(row, initial, draft);
+    pendingSubmission(edit.operation_id, pending, answers) : formSubmission(row, initial, draft, changedSplits ? splits : null);
+  if (original && !quick && kind === 'new') submission.fields.original = original;
+  const reviewing = changedSplits && !!preview;
   const confirmed = kind === 'delete' || kind === 'undo';
   const saved = !!result && kind !== 'undo';
-  const title = saved ? '操作回执' : titles[kind];
-  const canOverride = duplicates && kind === 'new' && (!quick || preview?.rows.length === 1);
-  const ready = hasVersion(view) && !stale && !busy && (confirmed || submission.ready);
+  const title = saved ? '操作回执' : reviewing ? '拆分预览' : titles[kind];
+  const canOverride = duplicates && kind === 'new' && ((!quick && !changedSplits) || preview?.rows.length === 1);
+  const ready = hasVersion(view) && !stale && !busy && (confirmed || submission.ready && !splitConflict &&
+    (!original || changedSplits) && (!changedSplits || eligible && check.ready && !!previewSplits));
 
   useLayoutEffect(() => {
     const element = dialog.current;
@@ -85,7 +112,7 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
     const element = dialog.current;
     element.scrollTop = 0;
     element.querySelector('[data-focus], input:not(:disabled), select:not(:disabled)')?.focus();
-  }, [kind, saved, privateMode]);
+  }, [kind, saved, privateMode, reviewing]);
 
   useEffect(() => {
     if (edit.kind !== 'new') return;
@@ -108,6 +135,11 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
       next.to_account = '';
     }
     setChanges(Object.fromEntries(Object.entries(next).filter(([field, entry]) => entry !== initial[field])));
+  }
+  function changeParts(next) {
+    reset();
+    setParts(next);
+    if (!next) setSplitConflict(false);
   }
 
   async function run(action) {
@@ -141,6 +173,8 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
       if (editing) {
         const latest = data.transactions.rows.find(item => item.id === row.id);
         if (!latest) throw new Error('原流水已移除，请关闭窗口并核对账本。');
+        if (!changedSplits) setParts(null);
+        else setSplitConflict(JSON.stringify(previous) !== JSON.stringify(splitFields(latest.splits)));
         setInitial(initialFields(latest));
         setRow(latest);
       }
@@ -153,20 +187,27 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
   }
 
   function parse() {
-    if (!ready || !quick || preview) return;
+    if (!ready || (!quick && !changedSplits) || preview) return;
     run(async () => {
-      const parsed = await api.preview(text);
-      if (!hasVersion(parsed) || !parsed.rows?.length) throw new Error('无法核实预览，请重新预览。');
+      const parsed = quick ? await api.preview(text) : await previewSplits({ kind, row }, {
+        ...submission.fields, expected_revision: view.revision, context_token: view.write_token,
+      });
+      if (parsed?.needs_confirmation || parsed?.ready === false) throw new Error('待确认，请核对用途与金额后重新预览。');
+      if (!hasVersion(parsed) || !Array.isArray(parsed.rows) || !parsed.rows.length) throw new Error('无法核实预览，请重新预览。');
       if (parsed.revision !== view.revision || parsed.write_token !== view.write_token) {
         setConflict(true);
         return;
+      }
+      if (changedSplits && (parsed.rows.length !== 1 || parsed.rows[0]?.needs_account || parsed.rows[0]?.needs_confirmation ||
+          (row && parsed.rows[0]?.id !== row.id) || !matchesSplits(parsed.rows[0], draft, splits, view))) {
+        throw new Error('待确认，预览与原单或拆分不一致，请重新核对。');
       }
       setPreview(parsed);
     });
   }
 
   function write(distinct = false) {
-    if (!ready || (quick && !preview) || (duplicates && !(distinct && canOverride))) return;
+    if (!ready || ((quick || changedSplits) && !preview) || (duplicates && !(distinct && canOverride))) return;
     const fields = kind === 'delete' ? { confirm: true } :
       kind === 'undo' ? { apply: true, target_operation_id: result.receipt.operation_id } : submission.fields;
     const body = { ...fields, expected_revision: view.revision, context_token: view.write_token };
@@ -176,7 +217,9 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
     body.operation_id = operation.current.id;
     run(async () => {
       const receipt = await api.write({ kind, row }, body);
-      if (receipt.saved === false || !Number.isInteger(receipt.revision) || receipt.revision <= body.expected_revision ||
+      const invalidSplit = changedSplits && ((kind === 'new' && receipt.count !== 1) ||
+        !matchesSplits(kind === 'new' ? receipt.added[0] : receipt.updated, draft, splits, view));
+      if (receipt.saved === false || !Number.isInteger(receipt.revision) || receipt.revision <= body.expected_revision || invalidSplit ||
           receipt.added?.some(item => !item.id || !item.occurred_at)) {
         throw new Error('未能核实操作回执，请刷新账本后核对。');
       }
@@ -223,7 +266,7 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
       </div>
     </> : saved ? <>
       <Receipt result={result} currency={view.currency} />
-      <Review label="操作明细" rows={receiptRows(result)} currency={view.currency} />
+      <EntryReview label="操作明细" rows={receiptRows(result)} view={view} source={row} />
       {status}
       <div className="ve-actions">
         {result.kind !== 'undo' && <button type="button" disabled={busy} onClick={() => reload('undo')}>撤销本次操作</button>}
@@ -236,7 +279,7 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
         <Receipt result={result} currency={view.currency} />
         <p>将撤销这次操作涉及的全部变更。</p>
       </> : <p>删除后，相关账户余额和统计会随之更新。</p>}
-      <Review label={title} rows={kind === 'undo' ? receiptRows(result) : [row]} currency={view.currency} />
+      <EntryReview label={title} rows={kind === 'undo' ? receiptRows(result) : [row]} view={view} source={row} />
       {status}
       <div className="ve-actions">
         <button type="button" data-focus="" disabled={busy} onClick={() => { reset(); setKind(kind === 'undo' ? 'done' : 'edit'); }}>取消</button>
@@ -245,7 +288,7 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
         </button>
       </div>
     </> : <form aria-label={kind === 'new' ? '新增流水' : title} onSubmit={event => { event.preventDefault(); parse(); }}>
-      {kind === 'new' && <label className="ve-quick">一句话记账
+      {kind === 'new' && !splitting && !original && <label className="ve-quick">一句话记账
         <input placeholder="例如，早餐 12，打车 36" value={text} disabled={busy}
           onChange={e => { reset(); setText(e.target.value); }} />
       </label>}
@@ -258,29 +301,55 @@ export function EntryDialog({ edit, month, initialView, onStale, onChanged, onCl
           <PendingFields items={pending} drafts={answers} change={(line, value) => { reset(); setAnswers({ ...answers, [line]: value }); }} />
           : <p role="status">这些项目已处理，请回到流水核对。</p>
           : quick ? <>
-            <button type="button" className="ve-link" onClick={() => { reset(); setText(''); }}>切换到表单</button>
-            {preview && <QuickPreview preview={preview} submission={submission} currency={view.currency} />}
+            {submission.confirmSplit && <p className="ve-alert" role="alert">待确认。请在表单中填写一笔转账并逐项拆分，避免重复记入总额和分项。</p>}
+            <button type="button" className="ve-link" onClick={() => {
+              if (submission.confirmSplit) setOriginal(text);
+              reset();
+              setText('');
+            }}>切换到表单</button>
+            {preview && !submission.confirmSplit && <QuickPreview preview={preview} submission={submission} currency={view.currency} />}
+          </> : reviewing ? <>
+            <EntryReview label="拆分预览" rows={preview.rows} view={view} source={row} />
+            <small>仅转账变动余额。代管款不计家庭收支、预算或可用资金。</small>
+            <button type="button" className="ve-link" onClick={reset}>返回修改</button>
           </> : <>
-            {!row && <small>输入后先预览，也可以直接填下方表单。</small>}
+            {original && <small>原文 · {original}</small>}
+            {original && !splitting && <small>请选择工作账户转入家庭账户，再添加用途。
+              <button type="button" className="ve-link" onClick={() => { reset(); setText(original); setOriginal(''); }}>修改原文</button>
+            </small>}
+            {!row && !splitting && !original && <small>输入后先预览，也可以直接填下方表单。</small>}
             {!row && !!view.pending_entries?.length && !Object.keys(changes).length &&
               <button className="ve-link" type="button" onClick={() => {
                 onClose();
                 navigate('entries', { month, filters: {} });
               }}>去流水页补填金额</button>}
-            <Fields view={view} initial={initial} draft={draft} change={change} editing={!!row} changed={submission.changed} />
+            {splitting && <TransferSummary label="原始转账" view={view} row={{ ...row, ...draft }} />}
+            <Fields view={view} initial={initial} draft={draft} change={change} editing={!!row} changed={submission.changed} splitting={splitting} />
+            {row?.splits?.length ? <details className="ve-original" open={splitConflict}>
+              <summary>原单用途与关联转出</summary>
+              <SplitDetails row={row} currency={view.currency} view={view} />
+            </details> : row && <SplitDetails row={row} currency={view.currency} view={view} />}
+            {splitConflict && <div role="alert" className="ve-alert">原单拆分已变化，请核对上方最新内容和下方草稿。
+              <button type="button" onClick={() => changeParts(null)}>采用最新拆分</button>
+              <button type="button" onClick={() => setSplitConflict(false)}>保留我的拆分</button>
+            </div>}
+            {(eligible || splitting) && <SplitEditor row={row} items={items} change={changeParts} check={check} view={view}
+              hasTotal={!!draft.date && !!draft.amount}
+              available={!!previewSplits} eligible={eligible} />}
           </>}
       </fieldset>}
       {status}
       <div className="ve-actions">
-        {row && <button type="button" className="ve-remove" disabled={busy || stale || !hasVersion(view)}
+        {row && !reviewing && <button type="button" className="ve-remove" disabled={busy || stale || !hasVersion(view)}
           onClick={() => { reset(); setKind('delete'); }}>删除流水</button>}
         <button type="button" disabled={busy} onClick={close}>
           {canOverride ? '同一笔，不再记' : kind === 'resume' ? '返回' : '取消'}
         </button>
         {canOverride ? <button type="button" className="ve-primary" disabled={!ready} onClick={() => write(true)}>确实是另一笔</button>
-          : quick && !preview ? <button type="submit" className="ve-primary" disabled={!ready}>预览流水</button>
+          : submission.confirmSplit ? null
+          : (quick || changedSplits) && !preview ? <button type="submit" className="ve-primary" disabled={!ready}>{quick ? '预览流水' : '预览拆分'}</button>
           : <button type="button" className="ve-primary" disabled={!ready || !!duplicates} onClick={() => write()}>
-            {busy ? '处理中…' : submission.label || (row ? '确认修改' : '保存流水')}
+            {busy ? '处理中…' : reviewing ? '确认拆分' : submission.label || (row ? '确认修改' : '保存流水')}
           </button>}
       </div>
     </form>}

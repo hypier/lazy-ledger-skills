@@ -3,6 +3,7 @@ import { workbench } from '../../workbench-api.mjs';
 import { CategoryLabel } from '../../category-icons.jsx';
 import { Icon, Select, dateLabel, money, named, types, typeOptions } from './ui.jsx';
 import { EntryDialog } from './editor.jsx';
+import { SplitDetails } from './splits.jsx';
 import './entries.css';
 
 const fields = ['id', 'account', 'account_scope', 'category', 'type', 'source', 'method', 'basis', 'income_group', 'member', 'day'];
@@ -65,7 +66,7 @@ function Filters({ filters, update, options, privateMode, reset, loading, period
     filters.id && '指定流水', filters.day, filters.account_scope &&
       (options?.accounts.find(a => a.id === filters.account_scope)?.name || '未指定账户'),
     filters.basis === 'net_expense' && filters.type === 'expense' ? '支出' : basisNames[filters.basis],
-    filters.income_group, privateText(filters.member, privateMode),
+    filters.income_group, privateMode && filters.member ? '成员' : filters.member,
   ].filter(Boolean).join(' · ');
   const visibleScope = [period === 'all' && '全部月份', scope].filter(Boolean).join(' · ');
 
@@ -110,7 +111,7 @@ function Filters({ filters, update, options, privateMode, reset, loading, period
   </section>;
 }
 
-function Rows({ view, disabled, privateMode, basis, open }) {
+function Rows({ view, disabled, privateMode, basis, open, inspect }) {
   const { transactions, currency, options } = view;
   const display = value => privateText(value, privateMode);
   return <table className="ve-table" aria-label="流水明细">
@@ -118,29 +119,41 @@ function Rows({ view, disabled, privateMode, basis, open }) {
     <tbody>{transactions.rows.map(row => {
       const kind = row.category === '余额调整' ? 'balance_adjustment' : row.type;
       const account = [row.account || '—', row.to_account].filter(Boolean).join(' → ');
-      const name = display(row.merchant || row.note) || row.category || types[kind];
+      const split = !!row.splits?.length;
+      const linked = !!row.custody_settlements?.length;
+      const name = display(row.merchant || row.note) || (split ? '工作款转入' : row.category || types[kind]);
       const sign = kind === 'expense' ? '−' : ['income', 'refund'].includes(kind) ? '+' : '';
-      return <tr key={row.id}>
+      return <tr key={row.id} className={split || linked ? 've-detailed' : undefined}>
         <td>
           <strong>{name}</strong>
           <details>
-            <summary><time dateTime={row.occurred_at}>{row.occurred_at.slice(0, 10)}</time> · 查看来源</summary>
-            <small>{dateLabel(row.occurred_at)}</small>
-            {row.note && row.merchant && <small>{display(row.note)}</small>}
-            {row.method && <small>方式 {options.methods?.find(item => item.id === row.method)?.label || row.method}</small>}
-            {row.member && <small>成员 {display(row.member)}</small>}
-            <small>流水编号 {display(row.id)}</small>
-            {row.sources?.map((source, i) => <small key={i}>{display(source.label)}{source.ref && ' · ' + display(source.ref)}</small>)}
+            <summary><time dateTime={row.occurred_at}>{row.occurred_at.slice(0, 10)}</time> ·
+              {split ? ' 来源与 ' + row.splits.length + ' 项用途' : linked ? ' 来源与关联原单' : ' 查看来源'}</summary>
+            <div className="ve-evidence">
+              <div>
+                <small>{dateLabel(row.occurred_at)}</small>
+                {row.note && row.merchant && <small>{display(row.note)}</small>}
+                {row.method && <small>方式 {options.methods?.find(item => item.id === row.method)?.label || row.method}</small>}
+                {!split && row.member && <small>成员 {display(row.member)}</small>}
+                <small>流水编号 {display(row.id)}</small>
+                {row.sources?.map((source, i) => <small key={i}>{display(source.label)}{source.ref && ' · ' + display(source.ref)}</small>)}
+                {split && row.income_effect != null && <small>计入收入 <span className="ve-value">
+                  {privateMode ? '••••' : money(row.income_effect, currency)}
+                </span></small>}
+              </div>
+              <SplitDetails {...{ row, currency, view, privateMode, inspect }} />
+            </div>
           </details>
         </td>
         <td><span className={'ve-type ve-' + kind}><Icon name={kind} />{types[kind] || kind}</span></td>
         <td><CategoryLabel category={row.category} />
-          {['income', 'work'].includes(basis) && row.income_effect != null &&
+          {!split && ['income', 'work'].includes(basis) && row.income_effect != null &&
             <small>{row.income_label} {privateMode ? '••••' : money(row.income_effect, currency)}</small>}
         </td>
         <td>{account}</td>
         <td className="ve-number"><strong>{privateMode ? '••••' : sign + money(row.amount, currency)}</strong>
-          {row.excluded_from_totals && <small>排除在收支之外</small>}
+          {split ? <small>转账总额</small> : linked ? <small>含代管转出</small> :
+            row.excluded_from_totals && <small>排除在收支之外</small>}
         </td>
         <td><button type="button" className="ve-link" aria-description={name} disabled={disabled}
           onClick={() => open({ kind: 'edit', row })}><Icon name="edit" />编辑</button></td>
@@ -204,7 +217,8 @@ export function Entries(props) {
     </section>}
     {transactions && <div aria-busy={loading}>
       {transactions.rows.length > 0 ? <>
-        <Rows view={view} open={setEdit} disabled={loading} privateMode={privateMode} basis={filters.basis} />
+        <Rows view={view} open={setEdit} disabled={loading} privateMode={privateMode} basis={filters.basis}
+          inspect={id => navigate('entries', { month: 'all', filters: { id } })} />
         <nav className="ve-pager" aria-label="流水翻页">
           <button type="button" disabled={loading || transactions.page <= 1} onClick={() => pageTo(transactions.page - 1)}><Icon name="left" />上一页</button>
           <span>第 {transactions.page} 页，共 {transactions.pages} 页</span>

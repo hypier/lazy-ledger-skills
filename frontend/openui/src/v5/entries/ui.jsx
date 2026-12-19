@@ -30,9 +30,9 @@ export function dateLabel(value) {
   return value ? value.slice(0, 10) + (time && !['00:00:00', '23:59:59'].includes(time) ? ' ' + time : '') : '—';
 }
 
-export function Select({ label, value, options, change, blank = '全部', required }) {
+export function Select({ label, value, options, change, blank = '全部', required, disabled }) {
   return <label>{label}
-    <select aria-label={label} value={value || ''} onChange={event => change(event.target.value)} required={required}>
+    <select aria-label={label} value={value || ''} onChange={event => change(event.target.value)} required={required} disabled={disabled}>
       <option value="">{blank}</option>
       {value && !options.some(item => item.id === value) && <option value={value}>{value}</option>}
       {options.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}

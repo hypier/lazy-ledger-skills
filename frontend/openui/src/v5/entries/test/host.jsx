@@ -1,4 +1,4 @@
-// Only mounted by entries.test.mjs, to exercise the public shell contract in isolation.
+// Only mounted by the entries tests, to exercise the public shell contract in isolation.
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Entries, RecordDialog } from '../index.jsx';
@@ -13,7 +13,7 @@ function Host() {
     setRoute({ page, month, filters, singleMonth });
   }
   const props = {
-    ...route, privateMode, navigate, refreshKey, onPrivacyChange,
+    ...route, privateMode, navigate, refreshKey, onPrivacyChange, previewSplits: window.previewSplits,
     onRecord: () => setOpen(true),
     onChanged: receipt => { window.receipts.push(receipt); setRefresh(value => value + 1); },
   };
