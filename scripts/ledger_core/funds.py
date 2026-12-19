@@ -226,16 +226,19 @@ def _check_capacity(root, events, positions):
         used += delta
         if not 0 <= used <= root["cents"]:
             _fail("settlement_exceeded", tx["id"], part)
+    return used
 
 
 def validate(snapshot):
     """Reject missing dependencies, invalid splits and impossible historical prefixes."""
-    roles = {}
+    roles, archived = {}, set()
     for account in snapshot.get("accounts", ()):
         key = account.get("id")
         if not _key(key) or key in roles or account.get("role") not in ("household", "work"):
             _fail("invalid_reference")
         roles[key] = account["role"]
+        if account.get("archived"):
+            archived.add(key)
     txs, index, grouped = {}, {}, defaultdict(list)
     for tx in snapshot.get("transactions", ()):
         key = tx.get("id")
@@ -292,8 +295,15 @@ def validate(snapshot):
                 amount = -amount
             events[ref].append((tx, part["part"], amount))
     positions = _positions(txs, related)
-    for ref, history in events.items():
-        _check_capacity(index[ref], history, positions)
+    for ref, root in index.items():
+        if root["kind"] != "custody":
+            continue
+        used = _check_capacity(root, events[ref], positions) if ref in events else 0
+        # A payment refund reopens the original part. Keep both the receiving
+        # account and any work account needed for a return available until closed.
+        tx = txs[root["tx_id"]]
+        if used < root["cents"] and (tx.get("account_id") in archived or tx.get("to_account_id") in archived):
+            _fail("dependency_exists", *ref)
 
 
 def category_parents(settings):

@@ -274,6 +274,15 @@ class Plan:
                           if v["tx_id"] == tx["id"]])
 
     def validate(self):
+        # Archiving (also via undo) can strand open custody without touching a
+        # transaction directly. Load only affected receipts and their chains.
+        for key, account in self.after["accounts"].items():
+            old = self.before["accounts"].get(key)
+            if old and not old["archived"] and account["archived"]:
+                for row in self.conn.execute("""SELECT DISTINCT t.id FROM transactions t
+                        JOIN allocations a ON a.tx_id=t.id WHERE a.kind='custody'
+                        AND (t.account_id=? OR t.to_account_id=?)""", (key[0], key[0])):
+                    self.fetch(row[0])
         # Reparenting a category changes historical budget contributions, including
         # expenses recognized after the cash day. Undo must see the same population.
         previous = self.before["meta"][(1,)]["settings"]
@@ -761,6 +770,13 @@ class Plan:
             for deleted, row in _deletions(self.conn):
                 require(row["id"] not in affected, "undo_conflict", tx_id=row["id"],
                         blocking_op_ids=[deleted["op_id"]])
+        if op["action"] == "split":
+            # A split concerns the whole receipt even if only earned attribution
+            # changed and the linked custody part is absent from the field diff.
+            for identity in sorted(affected):
+                tx = self.fetch(identity)
+                if tx:
+                    self.linked(tx, incoming_only=True)
         self.undo_dependencies(changes, op["revision"])
         for c in reversed(changes):
             table, key, old, new = c["table"], tuple(c["key"]), c["before"], c["after"]
