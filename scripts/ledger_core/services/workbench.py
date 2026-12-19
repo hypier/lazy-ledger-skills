@@ -2,6 +2,8 @@
 from collections import Counter, defaultdict
 from datetime import date
 from decimal import Decimal
+from heapq import nlargest
+from operator import itemgetter
 import re
 
 from ..domain.metrics import (
@@ -17,6 +19,7 @@ from .common import default_account, known_category_names, local_today
 
 
 PAGE_SIZE = 25
+TRANSACTION_ORDER = itemgetter("occurred_at", "id")
 SEPARATE_BALANCE_ACCOUNTS = {"acc_icbc_work", "acc_family_baobao"}
 BASIS_TYPES = {"income", "expense", "refund", "transfer"}
 FLOW_TYPES = ("income", "expense", "refund")
@@ -506,7 +509,7 @@ def transaction_page(rows, query, source_index, evidence, work_ids, parents, acc
     requested_page = page_number(query.get("page"))
     filtered = sorted(
         matching_transactions(rows, query, source_index, evidence, work_ids, parents, account_index, monthly_details=True),
-        key=lambda tx: (tx["occurred_at"], tx["id"]),
+        key=TRANSACTION_ORDER,
         reverse=True,
     )
     pages = max(1, (len(filtered) + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -538,6 +541,7 @@ def transaction_row(tx, sources, evidence, account_index):
 
 def review_issues(ledger, rows, month):
     dates = {row["id"]: row["occurred_at"] for row in rows}
+    account_ids = {account["id"] for account in ledger["accounts"]}
     issues = []
     for item in ledger.get("review_queue", []):
         if item.get("status", "open") != "open":
@@ -545,7 +549,14 @@ def review_issues(ledger, rows, month):
         when = item.get("occurred_at") or dates.get(item.get("transaction_id"))
         if month != "all" and when and not when.startswith(month):
             continue
-        issues.append({**{key: item.get(key) for key in ISSUE_FIELDS}, "occurred_at": when})
+        issue = {**{key: item.get(key) for key in ISSUE_FIELDS}, "occurred_at": when}
+        # Expose just the unambiguous link, never raw evidence or a guess based on the amount.
+        if item.get("code") in {"balance_difference", "negative_balance"}:
+            facts = item.get("facts")
+            ids = facts.get("account_ids") if isinstance(facts, dict) else None
+            if isinstance(ids, list) and len(ids) == 1 and isinstance(ids[0], str) and ids[0] in account_ids:
+                issue["account_id"] = ids[0]
+        issues.append(issue)
     # Older ledgers lack this finding. Never recreate a handled item from its label.
     covered = {item.get("transaction_id") for item in ledger.get("review_queue", [])
                if item.get("code") == "pending_category"}
@@ -628,6 +639,12 @@ def payload(ledger, query, *, rows_only=False):
     reference_account = transfer_account(ledger, accounts, query.get("transfer_account"))
     transfers = transfer_totals(active, active_metrics["totals"]["transfer"], reference_account)
     if month == "all":
+        # The all-period overview shares the list's snapshot but ignores list filters and pagination.
+        recent = [
+            {"id": tx["id"], "occurred_at": tx["occurred_at"], "type": tx["type"],
+             "label": tx.get("merchant") or tx.get("note") or tx.get("category"), "amount": number(tx["amount"])}
+            for tx in nlargest(5, active, key=TRANSACTION_ORDER)
+        ]
         report_month = months[0] if months else month_filter(None, [])
         report_rows = grouped.get(report_month, [])
         report_metrics = monthly_metrics.get(report_month)
@@ -678,5 +695,6 @@ def payload(ledger, query, *, rows_only=False):
         "account_balance_groups": account_balance_groups,
         "budgets": budget_progress(ledger, active, {"month": month}) if month != "all" else [],
         "issues": review_issues(ledger, rows, month),
+        **({"recent": recent} if month == "all" else {}),
         "transactions": transaction_page(active, query, source_index, evidence, work_ids, parents, account_index),
     }

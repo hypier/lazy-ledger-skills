@@ -162,6 +162,36 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in result["issues"]], ["in-period", "pending-category:pending"])
         self.assertTrue(all(item["occurred_at"].startswith("2026-11") for item in result["issues"]))
 
+    def test_review_account_links_only_use_unique_known_ids_and_do_not_expose_facts(self):
+        self.ledger["review_queue"] = [
+            {"id": str(index), "code": code, "facts": {"account_ids": ids, "raw": "private"}}
+            for index, (code, ids) in enumerate((
+                ("balance_difference", ["bank"]), ("negative_balance", ["wallet"]),
+                ("balance_difference", ["bank", "wallet"]), ("balance_difference", ["missing"]),
+                ("balance_difference", "bank"), ("other", ["wallet"]),
+            ))
+        ]
+        issues = workbench.payload(self.ledger, {"month": "all"})["issues"]
+        self.assertEqual([issue.get("account_id") for issue in issues], ["bank", "wallet", None, None, None, None])
+        self.assertFalse(any("facts" in issue for issue in issues))
+
+    def test_all_period_recent_uses_the_same_unfiltered_order_independent_of_page_and_search(self):
+        self.ledger["transactions"] += [
+            transaction(f"r{i:02}", "expense", 10, day=i % 28 + 1, merchant="午餐", note="private")
+            for i in range(30)
+        ]
+        full = workbench.payload(self.ledger, {"month": "all"})
+        expected = [row["id"] for row in full["transactions"]["rows"][:5]]
+        for query in ({"query": "出租车"}, {"page": 2}, {"account": "wallet"}):
+            result = workbench.payload(self.ledger, {"month": "all", **query})
+            self.assertEqual(result["totals"], full["totals"])
+            self.assertEqual([row["id"] for row in result["recent"]], expected)
+            self.assertEqual(set(result["recent"][0]), {"id", "occurred_at", "type", "label", "amount"})
+            self.assertNotIn("private", json.dumps(result["recent"]))
+        self.assertNotIn("recent", workbench.payload(self.ledger, {"month": "2026-11"}))
+        partial = workbench.payload(self.ledger, {"month": "all", "rows_month": "all"}, rows_only=True)
+        self.assertNotIn("recent", partial)
+
     def test_pagination_and_balance_adjustments(self):
         self.ledger["transactions"] += [
             transaction(f"r{i}", "expense", 10, day=i % 28 + 1, account_id="bank")
