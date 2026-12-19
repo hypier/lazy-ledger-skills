@@ -31,6 +31,7 @@ async function request(path, { method = 'GET', body, signal, token } = {}) {
 }
 
 export const workbench = (params, signal, token) => request('workbench?' + params, { signal, token });
+export const checkup = month => request('checkup?' + new URLSearchParams({ month }));
 export const analysis = (name, params) => request('workbench/' + name + '?' + params);
 export const bill = (month, signal) => request('bill?' + new URLSearchParams({ month }), { signal });
 export const preview = text => request('workbench/preview', { method: 'POST', body: { text } });
@@ -54,7 +55,13 @@ export async function write(edit, body) {
   const transactions = 'workbench/transactions';
   if (edit.kind === 'budget') return request('workbench/budgets', { method: 'POST', body });
   if (edit.kind === 'new' || edit.kind === 'resume') return request(transactions, { method: 'POST', body });
-  if (edit.kind === 'edit') return request(transactions + '/' + encodeURIComponent(edit.row.id), { method: 'PATCH', body });
+  if (edit.kind === 'edit') {
+    const result = await request(transactions + '/' + encodeURIComponent(edit.row.id), { method: 'PATCH', body });
+    if (!result.saved || result.operation_id !== body.operation_id || result.updated?.id !== edit.row.id) {
+      throw new Error('未能核实操作回执，请刷新账本后核对。');
+    }
+    return result;
+  }
   const undo = edit.kind === 'undo';
   if (!body.context_token || !body.operation_id || !Number.isInteger(body.expected_revision) ||
       !(undo ? body.apply === true && body.target_operation_id : edit.kind === 'delete' && body.confirm === true && edit.row.id)) {

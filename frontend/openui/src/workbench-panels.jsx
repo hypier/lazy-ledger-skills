@@ -464,7 +464,7 @@ export function Checkup() {
     setBusy(true);
     setError('');
     try {
-      const result = await api.analysis('checkup', new URLSearchParams({ month: data.month }));
+      const result = await api.checkup(data.month);
       if (result.write_token !== data.write_token) { refresh(); return; }
       setReport(result);
     } catch (err) {
@@ -617,17 +617,15 @@ export function TransactionEditor() {
       payload.occurred_at = payload.date + row.occurred_at.slice(10);
       delete payload.date;
     }
-    if (!row) {
-      if (token) payload.context_token = token;
-      if (distinct) payload.allow_duplicate = true;
-      const key = JSON.stringify([fields, distinct]);
-      if (operation.current?.key !== key) operation.current = { key, id: crypto.randomUUID() };
-      payload.operation_id = operation.current.id;
-    }
+    if (token) payload.context_token = token;
+    if (distinct) payload.allow_duplicate = true;
+    const key = JSON.stringify(payload);
+    if (operation.current?.key !== key) operation.current = { key, id: crypto.randomUUID() };
+    payload.operation_id = operation.current.id;
     try {
       await submit(payload);
     } catch (err) {
-      if (err.code === 'likely_duplicate') setDuplicates(err.candidates);
+      if (!row && err.code === 'likely_duplicate') setDuplicates(err.candidates);
       if (err.code === 'stale_revision') resetCheck();
       setError(err.message);
     } finally {

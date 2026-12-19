@@ -25,7 +25,7 @@ The host chooses this skill; you choose its procedures and script commands.
 | Import a statement or reconcile multiple sources | `import`; [reconcile-imports.md](references/reconcile-imports.md) | Extract, deduplicate and reconcile before applying |
 | Set or change a budget | `budget`; [budget.md](references/budget.md) | Apply the specified amount and period |
 | Explain spending, income, balances or how an event should be booked | `analyze`; [analysis.md](references/analysis.md), [bookkeeping-rules.md](references/bookkeeping-rules.md) | Explain with evidence; a question alone does not authorize editing rows |
-| Open the ledger for day-to-day use | `report`; `ledger open`; [html-report.md](references/html-report.md) | Open the live OpenUI ledger with Overview, Transactions, Reports, Accounts, and Reconciliation |
+| Open the ledger for day-to-day use | `report`; `ledger open`; [html-report.md](references/html-report.md) | Open the local ledger with Overview, Transactions, Accounts, Statistics and Checkup |
 | Produce a report, chart or interactive view | `report`; [present.md](references/present.md) | Use consistent report data; generate a view only when useful |
 | Resolve pending items or inspect data quality | `audit`; [proactive-review.md](references/proactive-review.md) | Inspect first; apply only supported, authorized repairs |
 | Discuss a recurring practice, remember a preference or revoke a rule | Current task, or `record` for a standalone rule request; [habits.md](references/habits.md) | Separate one-time facts, candidate habits and confirmed rules |
@@ -164,8 +164,8 @@ Conversation is the default output. Use the same core metrics for a brief,
 CSV, chart, or report. `report build --start ... --end ...` returns a traceable
 Markdown report; `--format json` exposes the same data and `--archive` saves its
 immutable snapshot. `bill save` retains the legacy narrative-only workflow.
-`ledger open` opens the local OpenUI ledger. The five main tabs use a versioned
-layout and load the current data from the accounting core. `render` and
+`ledger open` opens five fixed local pages that load current data from the
+accounting core. All work without AI. On-device analysis is opt-in. `render` and
 `bill render` use the snapshot report service. See [html-report.md](references/html-report.md).
 
 For one-off interactive reports, the host agent authors OpenUI Lang or self-contained HTML

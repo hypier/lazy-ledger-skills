@@ -1,12 +1,19 @@
 # Local ledger, report output and HTTP API
 
-`ledger open` opens the live local OpenUI ledger at `/app`. The layout is
-defined in `frontend/openui/src/workbench.openui` and bundled with the skill.
-The five tabs are 总览、流水、月度报表、账户、对账. The monthly report uses a single
-selected month and provides daily, transaction type, category, and account
-charts. Select a plotted amount to open the corresponding transactions. The page
-shows the reported balance and its date alongside the calculated balance.
-The 账户 tab also exposes monthly budgets.
+`ledger open` opens the live local ledger at `/app`. The fixed React pages
+in `frontend/openui/src/workbench.jsx` ship as built assets with the skill.
+All five tabs work without AI. 总览 shows recent transactions and outstanding
+items. 流水 supports lookup, entry, corrections and confirmed deletion.
+账户 shows current book assets, liabilities and monthly budgets. Expand
+核对详情 to check observations and dates against calculated balances.
+统计 compares comparable periods and charts daily amounts, transaction types,
+categories and accounts. Select an amount to open the underlying transactions.
+体检 includes evidence, grouping and the reconciliation queue.
+
+Only an explicit click on 在本机解读 requests an already available browser
+model. It receives the month, currency and four totals (income, expense, refund
+and net). If the check takes longer than three seconds or a model is unavailable,
+the page keeps working without a model or download.
 
 Use the fixed entry for everyday lookup and edits. Generate custom OpenUI or
 HTML reports for specific questions. Both use the same accounting core.
@@ -28,7 +35,7 @@ Compatibility entry points:
 - `render --output report.html`: a static report over recorded dates.
 - `bill render --month YYYY-MM`: a monthly report beside the ledger, named
   `<stem>-bill-YYYY-MM.html`; saved narrative is labelled for rechecking.
-- `serve`: starts the localhost service. `/app` opens the live OpenUI ledger.
+- `serve` starts the localhost service. `/app` opens the live ledger.
   `/` and `/settings` show a read-only report; `/bill/YYYY-MM` renders a month.
 - The existing JSON HTTP transaction/account/budget API remains available to
   trusted local clients and calls the same services as the CLI. The report page
@@ -37,10 +44,17 @@ Compatibility entry points:
 
 Bind to a loopback address. `ledger open` and `serve --open` open the live
 ledger and run until stopped. The first JSON line gives the actual URL.
-The application queries a paginated projection at `/api/workbench`.
+The application queries a paginated projection at `/api/workbench`, current
+balances at `/api/accounts`, basic checks at `/api/checkup` and period comparisons
+at `/api/summary` with `compare=1&yoy=1`. Legacy summary parameters still return
+the full analysis.
 Its same-origin write endpoints use the existing core commands. Creation
-requires a revision and operation ID. Transaction edits and budget writes
-also check the revision under the ledger lock.
+and transaction edits send a revision, context token and operation ID.
+Budget writes also check the revision under the ledger lock.
+Both transaction DELETE routes require `confirm=true`, an operation ID and
+the matching revision and context token. For undo, refresh the guards and use
+the original receipt ID as `target_operation_id` with a fresh operation ID.
+See [request.md](request.md) for details on confirmation, retries and snapshots.
 
 Generate one-off visualizations from the minimal `report data` projection using
 the workflow in [generative-ui.md](generative-ui.md). Do not pass full private

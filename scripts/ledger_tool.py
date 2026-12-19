@@ -393,7 +393,7 @@ def build_parser():
     p_render.add_argument("--template", default=None)
     p_render.set_defaults(func=commands.render_command)
 
-    p_serve = sub.add_parser("serve", help="Serve the local OpenUI ledger, reports and HTTP API")
+    p_serve = sub.add_parser("serve", help="Serve the local ledger, reports and HTTP API")
     p_serve.add_argument("--ledger", required=True)
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)

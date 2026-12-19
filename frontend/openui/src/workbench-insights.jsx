@@ -91,10 +91,15 @@ export function LocalAnalysis() {
     if (busy) return;
     setBusy(true);
     setMessage('');
-    let session;
+    let session, timer;
     try {
       const model = window.LanguageModel;
-      if (await model?.availability() !== 'available') {
+      // Offline browsers can expose the API but never settle the availability check.
+      const state = await Promise.race([
+        model?.availability(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 3000); }),
+      ]);
+      if (state !== 'available') {
         setMessage('此浏览器没有可用的本机 AI。仍可查看收支、预算和体检结果。');
         return;
       }
@@ -106,6 +111,7 @@ export function LocalAnalysis() {
     } catch {
       setMessage('本机 AI 暂时不可用，账本功能仍可使用。');
     } finally {
+      clearTimeout(timer);
       setBusy(false);
       session?.destroy?.();
     }

@@ -289,7 +289,7 @@ def execute(path, action, params, *, require_context=False):
     """Return a JSON-compatible result or raise RequestError. No CLI parsing or server needed."""
     if not isinstance(params, dict) or not isinstance(action, str) or action not in READS | WRITES:
         raise RequestError("unsupported_request")
-    if "sql" in params:
+    if params.keys() & {"sql", "ledger", "ledger_path", "path", "filename"}:
         raise RequestError("unsupported_fields")
     try:
         if action in READS:

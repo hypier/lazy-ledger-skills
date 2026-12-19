@@ -135,12 +135,6 @@ test('empty local ledger recovers after load failure, saves once, and never fall
   await button(dialog, '确认删除').click();
   const response = await pending;
   assert.deepEqual(deletes, ['/api/workbench/transactions/' + afterSave.transactions[0].id]);
-  if (response.status() === 404) {
-    t.diagnostic('Baseline server has no protected DELETE. Verified refusal only.');
-    await expect(dialog.getByRole('alert')).toContainText('不支持此操作');
-    assert.deepEqual(await ledger(empty), afterSave);
-    return;
-  }
   assert.ok(response.ok());
   await expect(button(page, '撤销本次操作')).toBeEnabled();
   assert.equal((await ledger(empty)).transactions.length, 0);
@@ -148,6 +142,60 @@ test('empty local ledger recovers after load failure, saves once, and never fall
   await button(page, '确认撤销').click();
   await expect(page.getByText('本次操作已撤销。')).toBeVisible();
   assert.deepEqual((await ledger(empty)).transactions, afterSave.transactions);
+});
+
+test('live account balances, repayment drilldown and comparable periods use one book', async t => {
+  const book = await startWorkbench({ empty: true });
+  t.after(book.close);
+  const page = await newPage(t, 390, book);
+  const api = book.origin + '/api/';
+  async function write(method, route, operation_id, params) {
+    const { revision, write_token } = await (await page.request.get(api + 'workbench')).json();
+    const response = await page.request.fetch(api + route, { method, data: {
+      expected_revision: revision, context_token: write_token, operation_id, ...params,
+    } });
+    assert.equal(response.status(), 200, await response.text());
+    return response.json();
+  }
+  await write('PATCH', 'accounts/acc_bank', 'opening', { opening: 670 });
+  const receipt = await write('POST', 'record', 'sample', { items: [
+    { date: '2024-11-15', type: 'income', amount: 300, account: 'acc_bank' },
+    { date: '2024-11-16', type: 'expense', amount: 100, account: 'acc_bank' },
+    { date: '2025-10-15', type: 'income', amount: 330, account: 'acc_bank' },
+    { date: '2025-11-15', type: 'income', amount: 330, account: 'acc_bank' },
+    { date: '2025-11-16', type: 'expense', amount: 120, account: 'acc_credit' },
+    { date: '2025-11-18', type: 'transfer', note: '信用卡还款', amount: 20, account: 'acc_bank', to_account: 'acc_credit' },
+  ] });
+  assert.equal(receipt.count, 6);
+  const before = await ledger(book);
+  const queries = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith('/api/')) queries.push(url.pathname + url.search);
+  });
+  await page.goto(book.origin + '/app#book');
+  const assets = region(page, '当前资产负债');
+  await expect(assets.locator('dd')).toHaveText(['¥1,510.00', '¥100.00', '¥1,410.00']);
+  await assets.locator('summary').click();
+  await expect(assets).toContainText('-¥100.00');
+  await capture(page, 'live-accounts');
+  await button(page, '统计').click();
+  const compare = region(page, '收支同环比');
+  await expect(compare.getByRole('row').nth(1).getByRole('cell')).toHaveText(['¥330.00', '0%¥330.00', '10%¥300.00']);
+  await expect(compare.getByRole('row').nth(2).getByRole('cell')).toHaveText(['¥120.00', '不可比¥0.00', '20%¥100.00']);
+  await expect(compare).toContainText('2025-11-01 至 2025-11-30 对比 2024-11-01 至 2024-11-30');
+  await page.getByRole('tab', { name: '按类型' }).click();
+  const transfers = button(page, '查看账户转账流水');
+  await expect(transfers).toContainText('¥20.00');
+  await capture(page, 'live-statistics');
+  await transfers.click();
+  const rows = page.getByRole('table', { name: '流水明细' }).locator('tbody tr');
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText('信用卡还款');
+  assert.equal(queries.filter(q => q === '/api/accounts').length, 1);
+  assert.equal(queries.filter(q => q === '/api/summary?month=2025-11&compare=1&yoy=1').length, 1);
+  assert.deepEqual(await ledger(book), before);
+  t.diagnostic(JSON.stringify(queries));
 });
 
 test('contract: account and summary projections show credit, transfers, partial periods, zero and missing rates', async t => {
@@ -293,6 +341,25 @@ test('contract: guarded delete rejects unconfirmed and stale requests, retries w
   assert.deepEqual(undos, [{ method: 'POST', body: { expected_revision: initial.revision + 2,
     context_token: 'deleted', operation_id: undos[0].body.operation_id, target_operation_id: operation, apply: true } }]);
   await capture(page, 'contract-undo');
+});
+
+test('an unresponsive local model check times out without creating a session', async t => {
+  const page = await newPage(t, 390);
+  await page.addInitScript(() => {
+    window.created = 0;
+    Object.defineProperty(window, 'LanguageModel', { value: {
+      availability() { return new Promise(resolve => { window.finish = resolve; }); },
+      create() { window.created++; },
+    } });
+  });
+  await page.goto(fixture.origin + '/app#reports');
+  await button(page, '在本机解读').click();
+  await expect(region(page, 'AI 分析')).toContainText('本机 AI 暂时不可用');
+  await expect(button(page, '在本机解读')).toBeEnabled();
+  await page.evaluate(() => window.finish('available'));
+  assert.equal(await page.evaluate(() => window.created), 0);
+  await button(page, '账户').click();
+  await expect(region(page, '当前资产负债').locator('dd')).toHaveCount(3);
 });
 
 test('contract: opt-in local analysis uses only six summary fields and renders plain text', async t => {

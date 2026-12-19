@@ -21,6 +21,10 @@ class InstalledSkillTest(unittest.TestCase):
             archive, included = package(ROOT, folder / "dist")
             self.assertNotIn("scripts/ledger_db.py", included)
             self.assertNotIn("scripts/ledger_core/adapters/api.py", included)
+            self.assertIn("scripts/ledger_core/services/business.py", included)
+            self.assertIn("scripts/ledger_core/services/round3_reads.py", included)
+            self.assertIn("assets/openui/workbench.js", included)
+            self.assertFalse(any("sqlite" in item or item.startswith("frontend/") for item in included))
             self.assertTrue(all(not item.startswith("assets/") or item.startswith("assets/openui/") for item in included))
             self.assertFalse(any("-runtime/" in item or item.startswith("tests/") for item in included))
             with zipfile.ZipFile(archive) as bundle:
@@ -123,6 +127,19 @@ assert classify_event_detailed('工资到账100')['type'] == 'income'
             before = ledger.read_bytes()
             for command in ("checkup", "group", "month-check"):
                 self.assertTrue(json.loads(run(command))["read_only"])
+            self.assertEqual(ledger.read_bytes(), before)
+
+            def request(action, **params):
+                return json.loads(run("request", "--input", json.dumps(dict(action=action, **params))))
+
+            payload = dict(operation_id="packed", items=[
+                dict(date="2025-01-03", type="expense", account="acc_cash", amount=23, note="车票")])
+            receipt = request("record", **payload)
+            before = ledger.read_bytes()
+            self.assertTrue(request("record", **payload)["replayed"])
+            self.assertEqual(request("summary", period="2025-01")["totals"]["expense"], 23)
+            self.assertEqual(request("transactions", month="2025-01")["total"], 1)
+            self.assertEqual(request("checkup")["revision"], receipt["revision"])
             self.assertEqual(ledger.read_bytes(), before)
 
     def test_packaging_rejects_filtered_required_runtime_resource(self):

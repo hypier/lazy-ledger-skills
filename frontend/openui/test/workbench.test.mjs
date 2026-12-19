@@ -309,7 +309,7 @@ test('checkup explains equal-amount account conflicts and incomplete statement c
   const before = await ledger();
   await openMonth(page, '2026-10');
   await button(page, '体检').click();
-  await page.route('**/api/workbench/checkup?**', async route => {
+  await page.route('**/api/checkup?**', async route => {
     const response = await route.fetch();
     const report = await response.json();
     report.groups = [{ code: 'statement_mismatch', count: 1, items: [{
@@ -419,7 +419,11 @@ test('live workbench records a row, preserves edit fields, rejects stale edits a
   await save.click();
   const reply = await edited;
   assert.ok(reply.ok());
-  assert.deepEqual(Object.keys(reply.request().postDataJSON()).sort(), ['expected_revision', 'note']);
+  const editRequest = reply.request().postDataJSON();
+  assert.deepEqual(Object.keys(editRequest).sort(), ['context_token', 'expected_revision', 'note', 'operation_id']);
+  assert.equal((await reply.json()).operation_id, editRequest.operation_id);
+  const retry = await page.request.patch(reply.url(), { data: editRequest });
+  assert.equal((await retry.json()).replayed, true);
   const row = (await ledger()).transactions.find(item => item.id === 'tx_fixture_01');
   assert.equal(row.note, '<strong>已补备注</strong>');
   assert.equal(row.occurred_at, '2026-10-01T12:34:56+08:00');
@@ -525,9 +529,11 @@ test('checking the ledger is read only and filtering one page never blocks openi
   const before = await ledger();
   await openMonth(page, '2026-11');
   await button(page, '体检').click();
-  const checkup = responseFor(page, 'GET', 'checkup');
+  const checkup = page.waitForResponse('**/api/checkup?**');
   await button(page, '检查账目').click();
-  assert.ok((await checkup).ok());
+  const basic = await (await checkup).json();
+  assert.equal(basic.read_only, true);
+  assert.equal(basic.current_accounts, undefined);
   await expect(page.getByText(/已检查 .* 笔流水/)).toBeVisible();
   await button(page, '流水').click();
   let release;

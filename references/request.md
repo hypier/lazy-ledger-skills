@@ -73,7 +73,7 @@ body and pass a path ID only in the URL. Results and errors are top-level object
 |---|---|---|
 | `record` | POST /api/record | `items` and optional `original`, or `text`. Returns `added`, `count`, `batch_totals` and affected `balances`. |
 | `resume` | POST /api/record/resume | `resume_operation` is the prior receipt ID. Use one-based `answers` and/or `corrections`. Check `pending`, `corrected`, `skipped_lines` and `saved_lines`. |
-| `update` | PATCH /api/transactions/{id} | Send `id` locally and just the changed fields. The protected response has `updated` and `balances`. |
+| `update` | PATCH /api/transactions/{id} or /api/workbench/transactions/{id} | Supply the guards and just the changed fields. Send `id` locally. The protected response has `updated` and `balances`. |
 | `delete` | DELETE /api/workbench/transactions/{id} or /api/transactions/{id} | Send `id` locally and `confirm=true`. Both routes reject an empty body. Returns `deleted` and affected `balances`. |
 | `undo` | POST /api/undo | `target_operation_id` identifies the successful receipt. Use a new operation ID. Preview first when needed. Only `apply=true` saves the reversal. Changed targets are blocked. |
 | `import` | POST /api/import | Preview UTF-8 CSV or TSV in `content`. Check `errors`, `mismatches`, `review`, `dispositions`, `source_total` and `ready`. Apply only a reviewed, ready plan with the same inputs plus `preview_token` and `apply=true`. |

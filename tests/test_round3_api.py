@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
-from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -13,7 +12,7 @@ import tempfile
 from threading import Thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -92,6 +91,7 @@ class BusinessTest(Fixture):
                           (dict(request, items=[]), "operation_id_conflict"),
                           (dict(request, remember=True, operation_id="c"), "unsupported_fields"),
                           (dict(action="transactions", sql="SELECT *"), "unsupported_fields"),
+                          (dict(action="transactions", ledger="other.json"), "unsupported_fields"),
                           (dict(action="sql"), "unsupported_request")):
             error = self.cli("request", stdin=json.dumps(bad), code=2)
             self.assertEqual(json.loads(error)["error"], code)
@@ -310,6 +310,13 @@ class RoutesTest(Fixture):
         finally:
             connection.close()
 
+    def test_cancelled_page_read_closes_the_connection(self):
+        handler = Mock()
+        handler.close_connection = False
+        handler.wfile.write.side_effect = BrokenPipeError()
+        ledger_server._send(handler, 200, {"read_only": True})
+        self.assertTrue(handler.close_connection)
+
     def test_both_delete_routes_fail_closed_and_undo_replays(self):
         self.cli("history", "configure", "--mode", "local")
         result = self.request("POST", "record", dict(**self.guard("purchase"), text="咖啡18", background_history=False))
@@ -410,7 +417,26 @@ class RoutesTest(Fixture):
                                  ("group", {"query": "交通"})])
         self.assertEqual(before, self.state())
 
-    @unittest.skipUnless(find_spec("ledger_core.services.round3_reads"), "requires the B read service")
+    def test_live_read_guards_and_filtered_summary_use_one_load_without_writes(self):
+        self.record("one", dict(date="2025-11-03", amount=7, type="expense", category="交通", note="打车"))
+        before = self.state()
+        for field in ("ledger", "ledger_path", "path", "filename"):
+            self.assertEqual(self.request("GET", "transactions?" + field + "=other.json", status=400),
+                             {"error": "unsupported_fields"})
+        query = "?" + urlencode(dict(period="2025-11", category="交通", keyword="打车"))
+        token = self.guard("read")["context_token"]
+        for route in ("transactions" + query, "summary" + query, "checkup?month=2025-11"):
+            with patch.object(repository, "load", wraps=repository.load) as load:
+                result = self.request("GET", route)
+                self.assertEqual(load.call_count, 1)
+            self.assertEqual(result["write_token"], token)
+            self.assertTrue(result["read_only"])
+            if route.startswith("summary"):
+                self.assertEqual((result["count"], result["amount"]), (1, 7))
+                self.assertNotIn("insights", result)
+                self.assertNotIn("accounts", result)
+        self.assertEqual(before, self.state())
+
     def test_real_accounts_and_yoy(self):
         self.execute("update_account", **self.guard("start"), id="acc_bank", opening=1000)
         self.record("sample",

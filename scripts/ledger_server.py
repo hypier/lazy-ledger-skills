@@ -83,8 +83,12 @@ def _send(handler, status, payload=None, body=None, content_type="application/js
     if csp:
         handler.send_header("Content-Security-Policy", csp)
     handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    handler.wfile.write(body)
+    try:
+        handler.end_headers()
+        handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+        # Changing tabs can cancel an outstanding projection while it is being built.
+        handler.close_connection = True
 
 
 def _invoke(func, args, *, revision=None):
