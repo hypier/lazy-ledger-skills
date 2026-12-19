@@ -2,12 +2,12 @@
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
-from ..domain.metrics import (account_balances, budget_progress, category_parent_map,
-                              check_currencies, json_numbers, summarize, tx_day)
+from ..domain.metrics import (account_balances, budget_progress, category_parent_map, check_currencies,
+                              expense_amount, income_splits, json_numbers, summarize, tx_day)
 from ..domain.money import decimal_amount, format_money, money_sum
 from ..domain.semantics import counts_as, remaining_amount
 from ..domain.sources import source_ids
-from . import analysis, reporting_basis
+from . import analysis, reporting_basis, work_funds
 from .common import local_today
 from .inspections import balance_comparison, build_review_queue, statement_lines, structural_issues
 from .evidence import latest_observations, sources_for
@@ -50,7 +50,8 @@ def _row(tx):
     fields = ("id", "occurred_at", "amount", "type", "category", "merchant", "account_id", "account",
               "to_account_id", "to_account", "relation", "related_transaction_id", "x_member", "x_project",
               "tags", "advance", "excluded_from_totals", "balance_effect")
-    return {**{key: tx[key] for key in fields if tx.get(key) is not None}, "sources": sources_for(tx)}
+    row = {key: tx[key] for key in fields if tx.get(key) is not None}
+    return {**row, **work_funds.row_fields(tx), "sources": sources_for(tx)}
 
 
 def _accounts(tx):
@@ -86,9 +87,9 @@ def _coverage(ledger, rows, period, source=None):
             "providers": providers, "statements": statements, "scope": scope}
 
 
-def _metrics(ledger, rows, period):
+def _metrics(ledger, rows, period, member=None):
     result = summarize(rows, period=period, category_parents=category_parent_map(ledger))
-    return reporting_basis.apply(result, rows, getattr(ledger, "profile", {}))
+    return reporting_basis.apply(result, rows, getattr(ledger, "profile", {}), member=member)
 
 
 def _amount(rows):
@@ -127,6 +128,8 @@ def _balances(ledger, selected, account, *, observations_period=None):
         if not account and not selected_accounts.intersection(keys):
             continue
         result = {key: item[key] for key in ("id", "name", "balance", "opening_confirmed")}
+        if item.get("role"):
+            result["role"] = item["role"]
         result["limitations"] = [] if item["opening_confirmed"] else ["期初余额未确认，账面余额仅按现有流水推算"]
         observation = observed.get(item["id"])
         if observation:
@@ -185,7 +188,9 @@ def _issue(item, index, details):
     if amount is not None:
         result["amount"] = abs(decimal_amount(amount))
     if row and code in {"credit_repayment", "own_transfer", "duplicate_suspected"} and counts_as(row, row["type"]):
-        result["if_confirmed"] = {"metric": row["type"], "delta": -decimal_amount(row["amount"])}
+        effect = expense_amount(row) if row["type"] == "expense" else decimal_amount(row["amount"])
+        if effect is not None and not row.get("splits"):
+            result["if_confirmed"] = {"metric": row["type"], "delta": -effect}
     return result
 
 
@@ -340,7 +345,10 @@ def _suggestions(rows, aliases):
     for tx in rows:
         for tag in _tags(tx):
             counts["tag", tag] += 1
-        if tx.get("x_member"):
+        if tx.get("splits"):
+            for member in {part.get("member_id") or "未分配" for part in income_splits(tx)}:
+                counts["member", member] += 1
+        elif tx.get("x_member"):
             counts["member", tx["x_member"]] += 1
         name = tx.get("merchant")
         if name:
@@ -412,7 +420,7 @@ def group(ledger, *, month=None, start=None, end=None, tag=None, merchant=None, 
     eligible = []
     for tx in rows:
         key, name = tx["id"], tx.get("merchant")
-        if member and member != tx.get("x_member"):
+        if member and not reporting_basis.matches_member(tx, member):
             continue
         if merchant and aliases.get(merchant, merchant) != aliases.get(name, name):
             continue
@@ -457,7 +465,7 @@ def group(ledger, *, month=None, start=None, end=None, tag=None, merchant=None, 
         return [{**_row(index[key]), "reason": selected[key], "outside_period": key not in scope}
                 for key in sorted(selected, key=lambda key: (index[key]["occurred_at"], key))]
     selected = [index[key] for key in confirmed]
-    totals = _metrics(ledger, selected, period)["totals"]
+    totals = _metrics(ledger, selected, period, member)["totals"]
     cash = [tx for tx in selected if tx.get("balance_effect") is not False]
     payments = _amount(tx for tx in cash if tx["type"] == "expense")
     receipts = _amount(tx for tx in cash if tx["type"] in {"income", "refund"})
@@ -474,7 +482,7 @@ def group(ledger, *, month=None, start=None, end=None, tag=None, merchant=None, 
 def _spending_breakdown(rows, parents):
     by_category, by_kind, subscriptions = defaultdict(list), defaultdict(list), defaultdict(list)
     for tx in rows:
-        if not counts_as(tx, "expense"):
+        if expense_amount(tx) is None:
             continue
         category = tx.get("category") or "其他"
         by_category[parents.get(category, category)].append(tx)
@@ -493,10 +501,10 @@ def _spending_breakdown(rows, parents):
 
 
 def _stats(rows):
-    total = _amount(rows)
+    total = money_sum(expense_amount(tx) for tx in rows)
     average = decimal_amount(decimal_amount(total) / len(rows)) if rows else None
     return {"amount": total, "count": len(rows), "average": average,
-            "ids": [tx["id"] for tx in sorted(rows, key=lambda tx: decimal_amount(tx["amount"]), reverse=True)]}
+            "ids": [tx["id"] for tx in sorted(rows, key=expense_amount, reverse=True)]}
 
 
 def _changes(current, previous):
@@ -573,7 +581,7 @@ def _explain_expenses(ledger, period, previous, compared, before, delta, categor
     currency = ledger["currency"]
     flagged = {key for issue in review for key in issue["ids"]}
     current_flags, previous_flags = [
-        [tx for tx in rows if tx["id"] in flagged and counts_as(tx, "expense")] for rows in (compared, before)
+        [tx for tx in rows if tx["id"] in flagged and expense_amount(tx) is not None] for rows in (compared, before)
     ]
     drivers = [_driver(change, currency, flagged) for change in categories[:3] if change["delta"]]
     one_off = next((item["delta"] for item in kinds if item["label"] == "one_off"), 0)
@@ -589,7 +597,7 @@ def _explain_expenses(ledger, period, previous, compared, before, delta, categor
     return {"summary": summary, "one_off_delta": one_off, "other_delta": rest,
             "drivers": drivers, "remaining_category_delta": _difference(delta, money_sum(item["delta"] for item in drivers)),
             "flagged_ids": sorted(tx["id"] for tx in current_flags + previous_flags),
-            "flagged_delta": _difference(_amount(current_flags), _amount(previous_flags))}
+            "flagged_delta": _difference(_stats(current_flags)["amount"], _stats(previous_flags)["amount"])}
 
 
 def month_check(ledger, *, month=None, exclude=(), details=False, scan="legacy"):
@@ -678,7 +686,8 @@ def month_check(ledger, *, month=None, exclude=(), details=False, scan="legacy")
         "subscription_checks": _subscription_checks(subscriptions, old_subscriptions),
         "outliers": [{"id": item["id"], "amount": item["amount"], "reason": item["reason"]} for item in now["outliers"]],
         "review": review, "open_advances": _outstanding(rows),
-        "excluded_from_totals_ids": [tx["id"] for tx in rows if tx.get("excluded_from_totals")],
+        "excluded_from_totals_ids": [tx["id"] for tx in rows if tx.get("excluded_from_totals")
+                                     or (tx.get("custody_settlements") and expense_amount(tx) is None)],
         "refunds": [_row(tx) for tx in rows if counts_as(tx, "refund")],
     }
     if "income_basis" in now:

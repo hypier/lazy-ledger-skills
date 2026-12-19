@@ -7,15 +7,15 @@ from operator import itemgetter
 import re
 
 from ..domain.metrics import (
-    account_balances, budget_progress, category_entries, category_parent_map, json_numbers,
-    month_key, summarize, tx_day,
+    budget_progress, category_entries, category_parent_map, custody_paid, expense_amount,
+    json_numbers, month_key, remaining_payment, summarize, tx_day,
 )
 from ..domain.money import decimal_amount, money_sum
-from ..domain.semantics import counts_as, nature_of
+from ..domain.semantics import nature_of
 from ..domain.vocabulary import METHOD_LABELS
-from . import reporting_basis
-from .evidence import SOURCE_LABELS, latest_observations, number, sources_for
-from .common import default_account, known_category_names, local_today
+from . import reporting_basis, work_funds
+from .evidence import SOURCE_LABELS, number, sources_for
+from .common import known_category_names, last_day_of_month, local_today
 
 
 PAGE_SIZE = 25
@@ -29,7 +29,6 @@ MONTHLY_TYPES = {
     "transfer": "账户转账", "balance_adjustment": "余额调整",
 }
 UNASSIGNED_ACCOUNT = "unassigned"
-WORK_ADJUSTMENT_CATEGORIES = {"工作资金调拨", "工作资金代管", "工作走账", "工作走账退款"}
 STATEMENT_PROVIDERS = {"wechat", "alipay", "bank", "credit", "image", "csv", "import"}
 ISSUE_FIELDS = (
     "id", "code", "detail", "action", "transaction_id", "occurred_at",
@@ -81,19 +80,27 @@ def metrics_for(rows, profile, parents):
 
 
 def income_evidence(metrics, rows):
-    if "income_evidence" in metrics:
-        return {item["transaction_id"]: item for item in metrics["income_evidence"]}
-    return {
-        tx["id"]: {
-            "contribution": number(tx["amount"]), "rule_id": None,
-            "label": "原流水收入", "member": tx.get("x_member") or "未标注",
-        }
-        for tx in rows if counts_as(tx, "income")
-    }
+    """Collapse parts only for row counts and drilldowns, never for attribution."""
+    entries = metrics.get("income_evidence")
+    if entries is None:
+        entries = (item for _, item in reporting_basis.income_entries(rows, {}))
+    evidence = {}
+    allocations = defaultdict(lambda: defaultdict(Decimal))
+    for item in entries:
+        key = item["transaction_id"]
+        if "split_id" in item:
+            allocations[key][item["member"]] += decimal_amount(item["contribution"])
+        else:
+            evidence[key] = {**item, "contribution": number(item["contribution"])}
+    for key, amounts in allocations.items():
+        evidence[key] = {"contribution": money_sum(amounts.values()), "label": "工作所得",
+                         "member": next(iter(amounts)) if len(amounts) == 1 else None,
+                         "allocations": amounts}
+    return evidence
 
 
 def income_category(tx, evidence):
-    return evidence["label"] if evidence.get("rule_id") else primary_category(tx, "其他收入")
+    return evidence["label"] if evidence.get("rule_id") or tx.get("splits") else primary_category(tx, "其他收入")
 
 
 def income_categories(rows, metrics, evidence):
@@ -108,18 +115,14 @@ def income_categories(rows, metrics, evidence):
 
 
 def work_summary(rows, evidence, profile):
-    rules = {
-        rule["id"] for rule in profile.get("reporting", {}).get("income_adjustments", [])
-        if rule["match"]["category"] in WORK_ADJUSTMENT_CATEGORIES
-    }
+    rules = reporting_basis.work_rule_ids(profile)
     identified = set()
     inflow = outflow = Decimal(0)
     for tx in rows:
         item = evidence.get(tx["id"])
         if not item:
             continue
-        rule = item.get("rule_id")
-        if rule not in rules and (rule or primary_category(tx) != "工作收入"):
+        if not reporting_basis.is_work_income(tx, item, rules):
             continue
         identified.add(tx["id"])
         amount = decimal_amount(item["contribution"])
@@ -157,7 +160,8 @@ def coverage_sources(ledger):
 def transfer_account(ledger, accounts, requested):
     if requested:
         return next((item for item in accounts if item["id"] == requested), None)
-    default = default_account(ledger)
+    default_id = ledger.get("preferences", {}).get("default_account_id")
+    default = next((item for item in accounts if item["id"] == default_id), None)
     if default:
         return default
     banks = [item for item in accounts if item["type"] == "bank"]
@@ -182,19 +186,40 @@ def is_report_refund(tx):
 
 PASSTHROUGH_DIRECTIONS = {
     "income": ("inflow", "流入"),
+    "transfer": ("inflow", "流入"),
     "refund": ("inflow", "退回"),
     "expense": ("outflow", "流出"),
 }
 
 
-def non_budget_kind(tx, evidence):
+def passthrough_category(tx):
+    # Both directions can carry the same bank transfer category.
+    if tx.get("type") == "transfer" and tx.get("custody_settlements"):
+        return primary_category(tx) + "（代管转回）"
+    return primary_category(tx)
+
+
+def non_budget_parts(tx, evidence):
     """Use the same partition for totals and transaction drilldowns."""
-    if tx["id"] in evidence or counts_as(tx, "expense") or is_report_refund(tx):
-        return None
+    if tx.get("splits"):
+        held = sum((decimal_amount(s["amount"]) for s in tx["splits"] if s["kind"] == "custody"), Decimal(0))
+        return {"passthrough": held} if held else {}
+    if tx.get("custody_settlements"):
+        parts = {"passthrough": custody_paid(tx)}
+        if tx.get("type") == "transfer":
+            remainder = remaining_payment(tx)
+            if remainder:
+                parts["non_budget_transfer"] = remainder
+        elif tx["id"] not in evidence and tx.get("excluded_from_totals"):
+            parts["passthrough"] = decimal_amount(tx["amount"])
+        return parts
+    if tx["id"] in evidence or expense_amount(tx) is not None or is_report_refund(tx):
+        return {}
     if is_balance_adjustment(tx):
-        return "balance_adjustment"
+        return {"balance_adjustment": decimal_amount(tx["amount"])}
     # Excluded transfers still move money between two accounts.
-    return "non_budget_transfer" if tx.get("type") == "transfer" else "passthrough"
+    kind = "non_budget_transfer" if tx.get("type") == "transfer" else "passthrough"
+    return {kind: decimal_amount(tx["amount"])}
 
 
 def non_budget_summary(rows, evidence):
@@ -217,34 +242,37 @@ def non_budget_summary(rows, evidence):
     adj_amount = Decimal(0)
 
     for tx in rows:
-        kind = non_budget_kind(tx, evidence)
-        if kind is None:
-            if tx.get("type") == "transfer" and tx["id"] in evidence:
-                income_adjusted_count += 1
-                income_adjusted_total += decimal_amount(tx["amount"])
+        if tx.get("type") == "transfer" and tx["id"] in evidence:
+            income_adjusted_count += 1
+            income_adjusted_total += decimal_amount(evidence[tx["id"]]["contribution"])
+        parts = non_budget_parts(tx, evidence)
+        if not parts:
             continue
-        amount = decimal_amount(tx["amount"])
         total_count += 1
-        if kind == "balance_adjustment":
+        if "balance_adjustment" in parts:
+            amount = parts["balance_adjustment"]
             adj_count += 1
             adj_amount += -amount if tx.get("type") == "expense" else amount
-        elif kind == "non_budget_transfer":
+        if "non_budget_transfer" in parts:
+            amount = parts["non_budget_transfer"]
             transfer_count += 1
             transfer_total += amount
             group = transfer_categories[primary_category(tx)]
             group["count"] += 1
             group["total"] += amount
-        else:
+        if "passthrough" in parts:
+            amount = parts["passthrough"]
             passthrough_count += 1
             tx_type = tx.get("type") or "other"
-            direction, direction_label = PASSTHROUGH_DIRECTIONS.get(tx_type, ("other", "其他"))
+            direction_key = "expense" if tx.get("custody_settlements") else tx_type
+            direction, direction_label = PASSTHROUGH_DIRECTIONS.get(direction_key, ("other", "其他"))
             if direction == "inflow":
                 inflow += amount
                 inflow_count += 1
             elif direction == "outflow":
                 outflow += amount
                 outflow_count += 1
-            group = passthrough_groups[(tx_type, primary_category(tx))]
+            group = passthrough_groups[(tx_type, passthrough_category(tx))]
             group["count"] += 1
             group["amount"] += amount
             group["direction"] = direction
@@ -356,8 +384,9 @@ def monthly_report(month, rows, metrics, evidence, work, transfers, parents, acc
         if item is not None:
             flows["income"] = decimal_amount(item["contribution"])
             income_category_counts[income_category(tx, item)] += 1
-        if counts_as(tx, "expense"):
-            flows["expense"] = amount
+        expense = expense_amount(tx)
+        if expense is not None:
+            flows["expense"] = expense
             category = primary_category(tx)
             category_counts[parents.get(category, category)] += 1
         if is_report_refund(tx):
@@ -450,21 +479,21 @@ def matching_transactions(rows, query, source_index, evidence, work_ids, parents
             return False
         if basis == "transfer" and not is_transfer(tx):
             return False
-        if basis == "expense" and not counts_as(tx, "expense"):
+        if basis == "expense" and expense_amount(tx) is None:
             return False
         if basis == "refund" and not is_report_refund(tx):
             return False
-        if basis == "net_expense" and not (counts_as(tx, "expense") or is_report_refund(tx)):
+        if basis == "net_expense" and expense_amount(tx) is None and not is_report_refund(tx):
             return False
         if basis in extra:
-            kind = non_budget_kind(tx, evidence)
-            if kind is None or (basis != "non_budget" and basis != kind):
+            parts = non_budget_parts(tx, evidence)
+            if not parts or (basis != "non_budget" and basis not in parts):
                 return False
         if account_scope and account_scope != report_account_id(tx, basis, account_index, account_ids_by_name):
             return False
         if group and (effect is None or income_category(tx, effect) != group):
             return False
-        if member and (effect is None or effect["member"] != member):
+        if member and (effect is None or (effect["member"] != member and member not in effect.get("allocations", {}))):
             return False
         if tx_type:
             balance_adjustment = is_balance_adjustment(tx)
@@ -472,7 +501,7 @@ def matching_transactions(rows, query, source_index, evidence, work_ids, parents
                 return False
             if tx_type != "balance_adjustment" and (tx.get("type") != tx_type or balance_adjustment):
                 return False
-        tx_category = primary_category(tx)
+        tx_category = passthrough_category(tx) if basis == "passthrough" else primary_category(tx)
         if category:
             if basis == "expense" and category != parents.get(tx_category, tx_category):
                 return False
@@ -505,7 +534,7 @@ def matching_transactions(rows, query, source_index, evidence, work_ids, parents
     return [tx for tx in rows if matches(tx)]
 
 
-def transaction_page(rows, query, source_index, evidence, work_ids, parents, account_index):
+def transaction_page(rows, query, source_index, evidence, work_ids, parents, account_index, *, ledger):
     requested_page = page_number(query.get("page"))
     filtered = sorted(
         matching_transactions(rows, query, source_index, evidence, work_ids, parents, account_index, monthly_details=True),
@@ -515,24 +544,28 @@ def transaction_page(rows, query, source_index, evidence, work_ids, parents, acc
     pages = max(1, (len(filtered) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(requested_page, pages)
     visible = filtered[(page - 1) * PAGE_SIZE:page * PAGE_SIZE]
+    outgoing = work_funds.outgoing_ids(ledger, visible)
     return {
         "total": len(filtered), "page": page, "pages": pages,
-        "rows": [transaction_row(tx, source_index[tx["id"]], evidence.get(tx["id"]), account_index)
+        "rows": [transaction_row(tx, source_index[tx["id"]], evidence.get(tx["id"]), account_index,
+                                 member=query.get("member"), outgoing=tx["id"] in outgoing)
                  for tx in visible],
     }
 
 
-def transaction_row(tx, sources, evidence, account_index):
+def transaction_row(tx, sources, evidence, account_index, *, member=None, outgoing=False):
     fields = ("id", "occurred_at", "type", "category", "merchant", "account_id",
               "to_account_id", "method", "note")
     row = {field: tx.get(field) for field in fields}
     for field in ("account", "to_account"):
         row[field] = account_index.get(tx.get(f"{field}_id"), tx.get(field))
+    if tx.get("splits") and member and evidence:
+        evidence = {**evidence, "member": member, "contribution": number(evidence["allocations"][member])}
     return {
-        **row,
+        **row, **work_funds.row_fields(tx, outgoing=outgoing),
         "amount": number(tx["amount"]),
         "excluded_from_totals": bool(tx.get("excluded_from_totals")),
-        "member": (evidence or {}).get("member") or tx.get("x_member"),
+        "member": (evidence or {}).get("member") or (None if tx.get("splits") else tx.get("x_member")),
         "sources": sources,
         "income_effect": (evidence or {}).get("contribution"),
         "income_label": (evidence or {}).get("label"),
@@ -576,15 +609,10 @@ def review_issues(ledger, rows, month):
 
 
 def account_view(ledger):
-    observations = latest_observations(ledger)
-    accounts = []
-    for item in account_balances(ledger):
-        observed = observations.get(item["id"])
-        cash_balance = None
-        if item["type"] == "alipay" and observed and observed["scope_confirmed"]:
-            cash_balance = observed["confirmed_cash_balance"]
-        accounts.append({**item, "observed": observed, "cash_balance": cash_balance})
-    other_accounts = [item for item in accounts if item["id"] not in SEPARATE_BALANCE_ACCOUNTS]
+    accounts = work_funds.account_rows(ledger)
+    # Preserve the legacy display grouping. Only the explicit role affects household totals.
+    separate = SEPARATE_BALANCE_ACCOUNTS | {a["id"] for a in accounts if a.get("role") == "work"}
+    other_accounts = [item for item in accounts if item["id"] not in separate]
     account_balance_groups = [
         {
             "id": "other", "label": "主账户",
@@ -597,7 +625,7 @@ def account_view(ledger):
         },
         {
             "id": "separate", "label": "单列账户",
-            "account_ids": [item["id"] for item in accounts if item["id"] in SEPARATE_BALANCE_ACCOUNTS],
+            "account_ids": [item["id"] for item in accounts if item["id"] in separate],
         },
     ]
     return accounts, account_balance_groups
@@ -621,7 +649,8 @@ def payload(ledger, query, *, rows_only=False):
         _, work_ids = work_summary(active, evidence, profile)
         sources = {tx["id"]: sources_for(tx) for tx in active}
         return {"revision": ledger["revision"], "month": month, "rows_only": True,
-                "transactions": transaction_page(active, query, sources, evidence, work_ids, parents, account_index)}
+                "transactions": transaction_page(active, query, sources, evidence, work_ids, parents,
+                                                 account_index, ledger=ledger)}
     monthly_metrics = {key: metrics_for(group, profile, parents) for key, group in grouped.items()}
     active_metrics = monthly_metrics.get(month)
     if active_metrics is None:
@@ -629,6 +658,11 @@ def payload(ledger, query, *, rows_only=False):
     evidence = income_evidence(active_metrics, active)
     work, work_ids = work_summary(active, evidence, profile)
     accounts, account_balance_groups = account_view(ledger)
+    if month == "all":
+        funds = work_funds.project(ledger, accounts=accounts)
+    else:
+        last = last_day_of_month(*map(int, month.split("-")))
+        funds = work_funds.project(ledger, start=month + "-01", as_of=f"{month}-{last:02d}")
     source_index = {tx["id"]: sources_for(tx) for tx in rows}
     source_options = {item["id"]: item["label"] for sources in source_index.values() for item in sources}
     categories = sorted({r["name"] for r in category_entries(ledger)}
@@ -665,7 +699,8 @@ def payload(ledger, query, *, rows_only=False):
                      "sources": coverage_sources(ledger)},
         "options": {
             "accounts": [
-                {"id": item["id"], "name": item["name"], "archived": bool(item.get("archived"))}
+                {"id": item["id"], "name": item["name"], "archived": bool(item.get("archived")),
+                 **({"role": item["role"]} if item.get("role") else {})}
                 for item in ledger["accounts"]
             ],
             "categories": categories,
@@ -691,10 +726,12 @@ def payload(ledger, query, *, rows_only=False):
         ),
         "transfers": transfers,
         "work": work,
+        "work_funds": funds,
         "accounts": accounts,
         "account_balance_groups": account_balance_groups,
         "budgets": budget_progress(ledger, active, {"month": month}) if month != "all" else [],
         "issues": review_issues(ledger, rows, month),
         **({"recent": recent} if month == "all" else {}),
-        "transactions": transaction_page(active, query, source_index, evidence, work_ids, parents, account_index),
+        "transactions": transaction_page(active, query, source_index, evidence, work_ids, parents,
+                                         account_index, ledger=ledger),
     }

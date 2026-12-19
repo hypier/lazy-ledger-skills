@@ -5,8 +5,9 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from ledger_core.domain.model import default_currency
-from ledger_core.domain.metrics import account_balances, budget_progress, summarize, tx_day, month_key, compact_candidate, category_parent_map
-from ledger_core.domain.semantics import counts_as
+from ledger_core.domain.metrics import (account_balances, budget_progress, summarize, tx_day, month_key,
+                                        compact_candidate, category_parent_map, expense_amount)
+from ledger_core.services import reporting_basis
 from ledger_core.services.findings import active_insights as build_findings
 
 from ledger_core.domain.vocabulary import (METHOD_LABELS, REIMBURSED_TAGS, REIMBURSE_TAGS)
@@ -28,8 +29,7 @@ def month_snapshot(ledger, month):
     ]
     period = {"label": month, "start": f"{month}-01" if month else None, "end": None, "month": month}
     data = summarize(rows, period=period, category_parents=category_parent_map(ledger))
-    from .reporting_basis import apply
-    apply(data, rows, getattr(ledger, "profile", {}))
+    reporting_basis.apply(data, rows, getattr(ledger, "profile", {}))
     data["budgets"] = budget_progress(ledger, rows, period)
     return {
         "key": month,
@@ -219,7 +219,7 @@ def filter_transactions(
     for tx in transactions:
         if not isinstance(tx, dict):
             continue
-        if member is not None and tx.get("x_member") != member:
+        if member is not None and not reporting_basis.matches_member(tx, member):
             continue
         day = tx_day(tx)
         if month and month_key(tx.get("occurred_at")) != month:
@@ -295,8 +295,11 @@ def detect_recurring(transactions, today=None, lookback_months=8):
     cutoff = f"{cutoff_year:04d}-{cutoff_month:02d}-01"
     groups = defaultdict(list)
     for tx in transactions:
-        if not counts_as(tx, "expense"):
+        expense = expense_amount(tx)
+        if expense is None:
             continue
+        if tx.get("custody_settlements"):
+            tx = {**tx, "amount": float(expense)}
         day = tx_day(tx)
         if not day or day < cutoff:
             continue
@@ -576,14 +579,15 @@ def month_trend(transactions, end_date=None, months=6):
     for offset in range(months - 1, -1, -1):
         item_year, item_month = shift_month(year, month, -offset)
         keys.append(f"{item_year:04d}-{item_month:02d}")
-    totals = {key: 0.0 for key in keys}
+    totals = {key: money.decimal_amount(0) for key in keys}
     for tx in transactions:
-        if not counts_as(tx, "expense"):
+        expense = expense_amount(tx)
+        if expense is None:
             continue
         key = month_key(tx.get("occurred_at"))
         if key in totals:
-            totals[key] += safe_amount(tx.get("amount"))
-    return [{"month": key, "expense": round(totals[key], 2)} for key in keys]
+            totals[key] += expense
+    return [{"month": key, "expense": float(totals[key])} for key in keys]
 
 
 def spending_pace(period, daily_average, budgets, today=None):
@@ -800,7 +804,6 @@ def build_summary(ledger, args, default_range=None):
         start=getattr(args, "start", None),
         end=getattr(args, "end", None),
     )
-    from . import reporting_basis
     report_profile = getattr(ledger, "profile", {})
     attributed = reporting_basis.attributed_rows(ledger["transactions"], report_profile)
     category_parents = category_parent_map(ledger)
@@ -834,7 +837,7 @@ def build_summary(ledger, args, default_range=None):
                 category_parents=category_parents,
             )
     data = summarize(rows, period=period, previous_transactions=previous_rows, previous_period_info=previous_info, category_parents=category_parents)
-    reporting_basis.apply(data, rows, report_profile, previous_rows=previous_rows)
+    reporting_basis.apply(data, rows, report_profile, previous_rows=previous_rows, member=getattr(args, "member", None))
     data["coverage"] = {"complete":False, "basis":"recorded transactions only; gaps in source coverage can affect comparisons"}
     data["accounts"] = account_balances(ledger)
     data["budgets"] = budget_progress(ledger, rows, period)
