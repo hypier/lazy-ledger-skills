@@ -159,7 +159,8 @@ body:has(.ll-v5 dialog[open]) { overflow: hidden; }
 .ll-v5 .v5-bars i, .ll-v5 .v5-meters i { display: block; height: 12px; border-radius: 8px; }
 .ll-v5 .v5-bars b { font-weight: 500; justify-self: end; letter-spacing: -.025em; overflow-wrap: anywhere; }
 .ll-v5 .v5-bottom { border-top: 1px solid var(--v5-line, #dfe5ec); padding: 40px 0 16px; }
-.ll-v5 .v5-budget { display: grid; grid-template-columns: 40% 1fr; gap: 0; align-items: start; text-align: left; }
+/* Start the meters at 40% unless the full balance needs more room. */
+.ll-v5 .v5-budget { display: grid; grid-template-columns: minmax(max-content, calc(40% - 16px)) 1fr; gap: 16px; align-items: start; text-align: left; }
 .ll-v5 .v5-limit strong, .ll-v5 .v5-pending strong, .ll-v5 .v5-meters b { font-size: 20px; line-height: 28px; }
 .ll-v5 .v5-limit b { display: block; font-size: 36px; line-height: 40px; letter-spacing: -.035em; margin: 8px 0; overflow-wrap: anywhere; }
 .ll-v5 .v5-limit > span, .ll-v5 .v5-pending > span, .ll-v5 .v5-meters small { color: var(--v5-muted, #59657c); font-size: 16px; line-height: 24px; }

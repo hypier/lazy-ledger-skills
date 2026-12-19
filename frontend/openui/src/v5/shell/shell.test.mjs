@@ -561,6 +561,52 @@ async function checkLines(region, expected) {
   assert.ok(await region.evaluate(el => el.scrollWidth <= el.clientWidth));
 }
 
+for (const [expense, remaining, pct, amount] of [
+  [987654.32, -965153.40, 4389.4, '-¥965,153.40'],
+  [1234567.89, -1212066.97, 5486.7, '-¥1,212,066.97'],
+  [12345678.98, -12323178.06, 54867.4, '-¥12,323,178.06'],
+]) test('budget balance ' + amount + ' fits beside progress meters', async t => {
+  const page = await makePage(t);
+  await page.clock.setFixedTime(new Date('2026-12-19T04:00:00Z'));
+  const totals = { income: 142560.92, expense, refund: 1234.56, net: 143795.48 - expense };
+  await page.route('**/api/view?month=2026-12', route => route.fulfill({ json: {
+    month: '2026-12', currency: 'CNY', totals, budgets: [{ category: '本月总额', limit: 22500.92, remaining, pct }],
+  } }));
+  await page.route('**/api/summary?month=2026-12&**', route => route.fulfill({ json: { totals } }));
+  await page.goto(book.origin + '/app');
+  await monthPicker(page).selectOption('2026-12');
+  const budget = page.locator('.v5-budget');
+  await expect(budget.locator('.v5-limit b')).toHaveText(amount);
+  // Width 1041 restores the desktop font only above the compact height breakpoint.
+  const widths = [320, 390, 720, 721, 768, 840, 841, 960, 961, 1024, 1039, 1040, 1041, 1042,
+    1056, 1057, 1080, 1120, 1148, 1149, 1199, 1200, 1201, 1280, 1400, 1401, 1536];
+  for (const [width, height] of [...widths.map(w => [w, 1024]), [1041, 760], [1041, 864], [1041, 865]]) {
+    await page.setViewportSize({ width, height });
+    await checkLines(budget.locator('.v5-limit'), [amount, '¥22,500.92']);
+    const layout = await budget.evaluate(el => {
+      const balance = el.querySelector('.v5-limit b');
+      const text = document.createRange();
+      text.selectNodeContents(balance);
+      const limit = el.querySelector('.v5-limit').getBoundingClientRect();
+      const meters = el.querySelector('.v5-meters').getBoundingClientRect();
+      const track = el.querySelector('.v5-meters i').getBoundingClientRect();
+      return {
+        font: parseFloat(getComputedStyle(balance).fontSize), track: track.width,
+        gap: innerWidth <= 720 ? meters.top - limit.bottom : meters.left - text.getBoundingClientRect().right,
+        overflow: el.scrollWidth > el.clientWidth || document.documentElement.scrollWidth > innerWidth,
+      };
+    });
+    assert.ok(layout.gap >= 8 && layout.track > 0 && layout.font >= 24 && !layout.overflow,
+      width + '×' + height + ' ' + JSON.stringify(layout));
+  }
+  await button(page, '隐藏金额').click();
+  await expect(budget.locator('.v5-limit b')).toHaveText('••••');
+  assert.doesNotMatch(await budget.ariaSnapshot(), /¥|22,500/);
+  await budget.press('Enter');
+  await expect(page.locator('#destination')).toHaveText('budget');
+  assert.equal((await state(page)).month, '2026-12');
+});
+
 for (const width of [320, 390]) test('asset caption, privacy target and signed balance at ' + width + 'px', async t => {
   const page = await makePage(t, width);
   await page.clock.setFixedTime(new Date('2026-11-19T04:00:00Z'));
