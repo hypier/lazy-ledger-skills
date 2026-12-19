@@ -77,17 +77,17 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
     validate_book(book, sealed["book_id"], history, native=True)
     facts = literal_facts(book, settings, sealed["confirmed"])
     validate_facts(book, facts)
-    aliases, revisions = history_evidence(book, history, facts)
+    aliases, revisions, former = history_evidence(book, history, facts)
     original = native_baseline(book, settings, old)
-    links = historical_links(book, revisions, facts.get("amount_formats", {}))
-    controls, coverage, errors, fees = statements(book, facts, snapshot, Path(manifest).parent, revisions, links)
+    links, archived = historical_links(book, revisions, facts.get("amount_formats", {}))
+    controls, coverage, errors, fees = statements(book, facts, snapshot, Path(manifest).parent, revisions, links, archived)
     coverage["derived_fees"] = len(fees)
     tz = ZoneInfo(text(sealed["tz"]))
     prepared, supplementary, historical = [], [], {}
     for i, row in enumerate(book["transactions"], 1):
         try:
             with checked_input():
-                trail = versions(row, revisions.get(row["id"], []), facts["accounts"], tz)
+                trail = versions(row, revisions.get(row["id"], []), facts["accounts"], tz, former)
                 item = native_row(dict(row), facts, tz, i, book["currency"], supplementary, trail, historical, fees, links)
                 evidence_time(item, facts["rows"].get(item["id"], {}), tz)
                 prepared.append(item)
@@ -105,11 +105,18 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
         raise Rejected(check, code, checks=dict(errors), coverage=coverage)
     source = NativeSource(dict(book_id=sealed["book_id"], tz=sealed["tz"], ledger=book, aliases=aliases,
                                profile=settings, runtime=capabilities, confirmed=facts, statements=controls,
-                               prepared=prepared, observations=balances, historical=historical, fees=fees), sha256, old)
+                               prepared=prepared, observations=balances, historical=historical, fees=fees,
+                               archived=archived), sha256, old)
     coverage["historical_lines"] = len(historical)
     coverage["historical_links"] = len(links)
     source.receipt["historical_links"] = []
-    for deleted_id, (key, extra, deleted, revision) in links.items():
+    coverage["historical_deletions"] = len(archived)
+    source.receipt["historical_deletions"] = []
+    for (digest, line), (deleted, extra) in archived.items():
+        source.receipt["historical_deletions"].append(dict(deleted_id=deleted["id"], file_hash=digest, row=line,
+            provider=extra["provider"], transaction_id=extra.get("transaction_id"), original_cents=cents(deleted["amount"])))
+    for key, extra, deleted, revision in links:
+        deleted_id = deleted["id"]
         require(key not in facts.get("merge", {}) and
                 source.receipt["id_map"].setdefault(deleted_id, key) == key, "historical_link", "control_mismatch")
         source.receipt["historical_links"].append(dict(deleted_id=deleted_id, survivor=key, revision=revision,
@@ -147,6 +154,7 @@ def history_evidence(book, history, facts):
     for account in book["accounts"]:
         names.setdefault(account["name"], set()).add(account["id"])
     aliases = dict(facts.get("account_aliases", {}))
+    past = {}
     for ordinal, event in enumerate(events):
         require(event.get("ledger_id", book["ledger_id"]) == book["ledger_id"]
                 and type(event["revision"]) is int and 0 <= event["revision"] <= book["revision"]
@@ -154,7 +162,11 @@ def history_evidence(book, history, facts):
         for change in event["changes"]:
             if change.get("collection") == "transactions":
                 revisions.setdefault(change["id"], []).append((event["revision"], event.get("at"), change, ordinal))
-            if change.get("collection") != "accounts" or not change.get("before") or not change.get("after"):
+            if change.get("collection") != "accounts":
+                continue
+            if change["id"] not in ids:
+                past.setdefault(change["id"], []).append((event["revision"], change))
+            if not change.get("before") or not change.get("after"):
                 continue
             before, after = change["before"], change["after"]
             key = change["id"]
@@ -163,7 +175,24 @@ def history_evidence(book, history, facts):
                 require(aliases.setdefault(before["name"], key) == key, "account_alias", "invalid_reference")
     for name, key in aliases.items():
         require(text(name) and key in ids and names.get(name, {key}) == {key}, "account_alias", "invalid_reference")
-    return aliases, revisions
+    # A frozen v2 save emits one before/after pair per collection and ID.
+    # Shard order carries no temporal meaning after a history import.
+    for trail in revisions.values():
+        trail.sort(key=lambda entry: entry[0])
+        require(len({entry[0] for entry in trail}) == len(trail), "correction_order", "control_mismatch")
+    former = {}
+    for key, changes in past.items():
+        changes.sort(key=lambda entry: entry[0])
+        prior = changes[0][1]["before"]
+        start = -1 if prior else changes[0][0]
+        for i, (revision, change) in enumerate(changes):
+            require(change["before"] == prior and (not i or prior and revision > changes[i - 1][0])
+                    and all(image is None or image["id"] == key for image in (prior, change["after"])),
+                    "correction_account", "invalid_reference")
+            prior = change["after"]
+        if prior is None and changes[-1][1]["before"]:
+            former[key] = start, changes[-1][0]
+    return aliases, revisions, former
 
 
 def literal_facts(book, profile, confirmed):
@@ -433,7 +462,9 @@ def validate_statements(source):
         batch = next(c for c in source.receipt["imports"] if c["file_hash"] == entry["file_hash"])
         for item in entry["reconciliation"]:
             if item.get("id"):
-                require(batch["lines"][str(item["line"])][1] == source.receipt["id_map"].get(item["id"]),
+                deleted = source.pkg["archived"].get((entry["file_hash"], item["line"]))
+                expected = deleted[0]["id"] if deleted else source.receipt["id_map"].get(item["id"])
+                require(batch["lines"][str(item["line"])][1] == expected,
                         "statement_owner", "control_mismatch")
     source.receipt["coverage"]["supplementary"] = len(source.receipt["supplementary"])
     source.receipt["coverage"]["unbatched_rows"] = 0
@@ -467,7 +498,8 @@ def validate_statements(source):
                     "statement_line", "control_mismatch", row=index)
             if item["state"] == "new":
                 before = source.pkg["historical"].get((digest, line), row)
-                require(item["day"] == before["occurred_at"][:10], "statement_day", "control_mismatch", row=index)
+                require(item["day"] in (before["occurred_at"][:10], row["occurred_at"][:10]),
+                        "statement_day", "control_mismatch", row=index)
             issuer = entries[digest].get("issuer")
             if issuer is not None:
                 require(issuer == source.facts.get("issuer_domains", {}).get(key, {}).get(evidence["provider"]),

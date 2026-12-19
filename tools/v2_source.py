@@ -219,7 +219,7 @@ def refs(row, domains):
     return result - {None}
 
 
-def controls(entries, owners, rows, historical=None, fees=None):
+def controls(entries, owners, rows, historical=None, fees=None, archived=None):
     result = []
     index = defaultdict(set)
     for (ns, ref), owner in owners.items():
@@ -240,7 +240,17 @@ def controls(entries, owners, rows, historical=None, fees=None):
             require(kind in TYPES and state in ("existing", "new", "linked", "excluded")
                     and type(number) is int and number > 0 and number not in lines, "disposition")
             owner = owners.get(("row/" + entry["file_hash"], str(number)))
-            if item.get("source_id") and provider not in ("normalized", "csv", "derived"):
+            deleted = (archived or {}).get((entry["file_hash"], number))
+            if deleted:
+                prior, evidence = deleted
+                require(owner is None and prior["id"] not in rows and state != "excluded"
+                        and item.get("source_id") == evidence.get("transaction_id")
+                        and (not item.get("source_id") or provider in ("normalized", "csv", "derived")
+                             or not index[provider, item["source_id"]])
+                        and (state != "new" or item["day"] == prior["occurred_at"][:10]),
+                        "historical_deletion", "control_mismatch")
+                owner = prior["id"]
+            elif item.get("source_id") and provider not in ("normalized", "csv", "derived"):
                 candidates = index[provider, item["source_id"]]
                 if owner is None and len(candidates) == 1:
                     owner, = candidates
@@ -251,7 +261,9 @@ def controls(entries, owners, rows, historical=None, fees=None):
             else:
                 targets = [rows.get(owner), (historical or {}).get((entry["file_hash"], number))]
                 fee = (fees or {}).get((entry["file_hash"], number), {})
-                require(owner in rows and any(target and cents(target["amount"]) + fee.get("charge", 0) == amount
+                if deleted:
+                    targets = [prior]
+                require((deleted or owner in rows) and any(target and cents(target["amount"]) + fee.get("charge", 0) == amount
                         and target["type"] == item["type"]
                         and all(target.get(k) == item[k] for k in ("account_id", "to_account_id")
                                 if item.get(k)) for target in targets), "destination", "control_mismatch")
@@ -431,7 +443,7 @@ class Source:
         self.receipt = dict(source_ledger_id=b["ledger_id"], source_revision=b["revision"], package_sha256=sha256,
                             id_map=ids, corrections=self.changes,
                             imports=controls(pkg.get("statements", b.get("imports", [])), self.owners, self.rows,
-                                             pkg.get("historical"), pkg.get("fees")))
+                                             pkg.get("historical"), pkg.get("fees"), pkg.get("archived")))
 
     def source_row(self, original, index):
         return dict(original)

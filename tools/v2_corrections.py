@@ -23,7 +23,7 @@ def verify_edge(key, field, previous, current, proof, accounts):
                 "invalid_reference")
 
 
-def versions(row, events, accounts, tz):
+def versions(row, events, accounts, tz, former):
     """Walk recorded updates backwards. Disconnected historical values are never a whitelist."""
     key = row["id"]
     current = row
@@ -48,12 +48,13 @@ def versions(row, events, accounts, tz):
             require(instant is not None and (last_time is None or instant <= last_time),
                     "correction_order", "control_mismatch")
             last_time = instant
+        valid = set(accounts) | {k for k, (start, end) in former.items() if start < revision < end}
         for field in changed:
             require(same(field, current.get(field), after.get(field)), "correction_chain", "control_mismatch")
             proof = after.get("field_evidence", {}).get(field, {})
-            verify_edge(key, field, before.get(field), after.get(field), proof, accounts)
+            verify_edge(key, field, before.get(field), after.get(field), proof, valid)
             if field not in matched:
-                verify_edge(key, field, before.get(field), after.get(field), row["field_evidence"][field], accounts)
+                verify_edge(key, field, before.get(field), after.get(field), row["field_evidence"][field], valid)
             matched.add(field)
         current = dict(current, **{k: before.get(k) for k in changed})
         if "sources" in before:
@@ -87,52 +88,93 @@ def origin(history, evidence, amount, raw):
     return candidates[0]
 
 
+def object_key(value):
+    """Hashable, type-preserving key for a full decoded JSON object."""
+    if isinstance(value, dict):
+        return tuple(sorted((k, object_key(v)) for k, v in value.items()))
+    if isinstance(value, list):
+        return (list, tuple(map(object_key, value)))
+    return type(value), value
+
+
 def historical_links(book, history, formats):
-    """Prove an already completed evidence-only move. Never join current cash rows."""
+    """Match individual source objects across a bulk operation, never transaction amounts."""
+    from collections import Counter, defaultdict
     from tools.v2_evidence import original_amount
+
     live = {row["id"]: row for row in book["transactions"]}
-    removed = {}
+    batches = {entry["file_hash"] for entry in book.get("imports", []) if entry.get("file_hash")}
+    owners, added = defaultdict(list), defaultdict(list)
+    for key, row in live.items():
+        for item in row.get("sources", []):
+            owners[object_key(item)].append(key)
     for key, events in history.items():
-        for revision, _, change, event in events:
-            if change.get("before") and "after" in change and change["after"] is None:
-                removed.setdefault(event, []).append((key, change["before"]))
-    result = {}
-    for key, current in live.items():
-        events = history.get(key, [])
-        for i, (rev, _, update, event) in enumerate(events):
-            before, after = update.get("before"), update.get("after")
-            if not (event in removed and before and after and len(removed[event]) == 1):
+        for i, (_, _, change, event) in enumerate(events):
+            before, after = change.get("before"), change.get("after")
+            if not after:
                 continue
-            deleted_id, deleted = removed[event][0]
-            if deleted_id in live or history[deleted_id][-1][3] != event or deleted.get("id") != deleted_id:
+            old = Counter(map(object_key, (before or {}).get("sources", [])))
+            new = Counter(map(object_key, after.get("sources", [])))
+            for token in (new - old).elements():
+                added[event, token].append((key, i))
+
+    def amount(item):
+        return original_amount(item.get("raw", {}), item["provider"], formats.get(item.get("file_hash")))
+
+    links, archived, seen = [], {}, set()
+    for deleted_id, events in history.items():
+        rev, _, change, event = events[-1]
+        deleted = change.get("before")
+        if not deleted or "after" not in change or change["after"] is not None:
+            continue
+        if len(events) > 1:
+            require(events[-2][2].get("after") == deleted, "historical_deletion", "control_mismatch")
+        for item in deleted.get("sources", []):
+            token = object_key(item)
+            digest, line = item.get("file_hash"), item.get("row")
+            candidates = added[event, token]
+            if not candidates and not owners[token] and (digest not in batches or line is None):
                 continue
-            previous, linked = before.get("sources", []), after.get("sources", [])
-            if len(linked) != len(previous) + 1 or not previous:
+            require(deleted_id not in live and deleted["id"] == deleted_id
+                    and token not in seen and amount(item) == cents(deleted["amount"]),
+                    "historical_link", "control_mismatch")
+            seen.add(token)
+            if not owners[token] and not candidates:
+                from ledger_core.domain.sources import reference_value
+                from ledger_core.services.imports import cell
+                raw = item.get("raw", {})
+                identity = reference_value(cell(raw, "id") or raw.get("transaction_id"))
+                require(not identity or identity == item.get("transaction_id"),
+                        "historical_deletion", "control_mismatch")
+                origin([deleted], item, amount(item), raw)
+                require((digest, line) not in archived, "historical_deletion", "control_mismatch")
+                archived[digest, line] = (deleted, item)
                 continue
-            additions = [e for e in linked if e not in previous and e in deleted.get("sources", [])]
-            if len(additions) != 1 or additions[0] not in current.get("sources", []):
-                continue
-            extra = additions[0]
-            amount = original_amount(extra.get("raw", {}), extra["provider"], formats.get(extra.get("file_hash")))
-            if amount is None or amount == cents(current["amount"]):
-                continue
-            require(before["id"] == key and after == dict(before, sources=linked)
-                    and [e for e in linked if e != extra] == previous
-                    and deleted["sources"].count(extra) == 1 and amount == cents(deleted["amount"])
-                    and deleted["type"] == current["type"] and cents(before["amount"]) == cents(current["amount"]),
+            require(len(candidates) == 1 and owners[token] == [candidates[0][0]],
+                    "historical_link", "control_mismatch")
+            key, pos = candidates[0]
+            trail, current = history[key], live[key]
+            update = trail[pos][2]
+            before, after = update.get("before"), update["after"]
+            # Notes and maintenance timestamps do not move money. Every
+            # other field (including exclusions and links) must be stable.
+            def facts(row):
+                return {k: v for k, v in row.items() if k not in ("sources", "note", "updated_at")}
+
+            require(before and before["id"] == key and facts(before) == facts(after)
+                    and item not in before.get("sources", []) and deleted["type"] == before["type"]
+                    and cents(before["amount"]) == cents(current["amount"]),
+                    "historical_link", "control_mismatch")
+            previous = before.get("sources", [])
+            require(not (Counter(map(object_key, previous)) - Counter(map(object_key, after["sources"])))
+                    and any(e in current["sources"] and e.get("transaction_id") and e.get("file_hash") != digest
+                            and amount(e) == cents(current["amount"]) for e in previous),
                     "historical_link", "control_mismatch")
             prior, last = after, rev
-            for revision, _, change, _ in events[i + 1:]:
+            for revision, _, change, _ in trail[pos + 1:]:
                 require(last < revision and change["before"] == prior and change.get("after")
                         and change["after"]["id"] == key, "historical_link", "control_mismatch")
                 prior, last = change["after"], revision
-            require(prior == current and current["sources"].count(extra) == 1
-                    and any(e in current["sources"] and e.get("transaction_id")
-                            and e.get("file_hash") != extra.get("file_hash")
-                            and original_amount(e.get("raw", {}), e["provider"], formats.get(e.get("file_hash")))
-                            == cents(current["amount"]) for e in previous),
-                    "historical_link", "control_mismatch")
-            require(not any(extra in row.get("sources", []) for owner, row in live.items() if owner != key)
-                    and deleted_id not in result, "historical_link", "control_mismatch")
-            result[deleted_id] = (key, extra, deleted, rev)
-    return result
+            require(prior == current, "historical_link", "control_mismatch")
+            links.append((key, item, deleted, rev))
+    return links, archived

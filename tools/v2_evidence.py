@@ -141,8 +141,9 @@ def reconcile(entry, index, parsed, decisions, convention, links):
             raw = file_row["raw"]
         if row:
             owner = item.get("id", row["id"])
-            linked = links.get(owner)
-            require((owner == row["id"] or linked and linked[:2] == (row["id"], evidence))
+            linked = any(owner == removed["id"] and key == row["id"] and source == evidence
+                         for key, source, removed, _ in links)
+            require((owner == row["id"] or linked)
                     and evidence["provider"] == provider,
                     "statement_owner", "control_mismatch")
             require(evidence.get("transaction_id") == facts.get("source_id", evidence.get("transaction_id")),
@@ -181,11 +182,15 @@ def reconcile(entry, index, parsed, decisions, convention, links):
     return dict(entry, reconciliation=result)
 
 
-def statements(book, facts, snapshot, root, history, links):
+def statements(book, facts, snapshot, root, history, links, archived):
     errors = Counter()
     formats = facts.get("amount_formats", {})
     index, fees = source_rows(book, errors, history, formats)
-    require(formats.keys() <= {s.get("file_hash") for r in book["transactions"] for s in r.get("sources", [])},
+    for locator, pair in archived.items():
+        require(locator not in index, "row_owner", "control_mismatch")
+        index[locator] = pair
+    require(formats.keys() <= {s.get("file_hash") for r in book["transactions"] for s in r.get("sources", [])}
+            | {digest for digest, _ in archived},
             "amount_format")
     supplied = snapshot.get("statement_sha256", [])
     entries = [e for e in book.get("imports", []) if e.get("provider") not in OBSERVED]
@@ -206,6 +211,13 @@ def statements(book, facts, snapshot, root, history, links):
     coverage = dict(batches=len(entries), complete=len(controls), located_rows=len(index),
                     original_files=len(supplied), transactions=len(book["transactions"]))
     return controls, coverage, errors, fees
+
+
+def time_matches(saved, result, tz):
+    day, us, precision = timestamp(saved, tz)
+    if result[1] is None:
+        return result[0] == day and (us is None or saved[11:19] in ("00:00:00", "12:00:00"))
+    return result[1] == us or (precision == 0 and result[2] > 0 and result[1] // 1000000 == us // 1000000)
 
 
 def raw_evidence(row, tz, history, formats, targets, fees, links):
@@ -233,7 +245,7 @@ def raw_evidence(row, tz, history, formats, targets, fees, links):
         if split:
             require(row["id"] == split["main_id"] and amount == split["total"], "fee_total")
             amount = split["principal"]
-        attached = [deleted for key, extra, deleted, _ in links.values() if key == row["id"] and extra == item]
+        attached = [deleted for key, extra, deleted, _ in links if key == row["id"] and extra == item]
         require(len(attached) <= 1, "historical_link", "control_mismatch")
         previous = origin(attached or history, item, amount, raw)
         if previous is not history[0] and item.get("row") is not None:
@@ -255,9 +267,10 @@ def raw_evidence(row, tz, history, formats, targets, fees, links):
                     "time_precision")
         result = timestamp(value, tz)
         if history[0].get("field_evidence", {}).get("occurred_at", {}).get("kind") == "correction":
-            require(any(timestamp(old["occurred_at"], tz) == result for old in history[1:]),
-                    "source_time_conflict", "control_mismatch")
-            continue
+            if not time_matches(row["occurred_at"], result, tz):
+                require(any(item in old.get("sources", []) and time_matches(old["occurred_at"], result, tz)
+                            for old in history[1:]), "source_time_conflict", "control_mismatch")
+                continue
         times[result] = value
     require(len(times) <= 1, "source_time_conflict")
     require(len(parents) <= 1, "refund_conflict")

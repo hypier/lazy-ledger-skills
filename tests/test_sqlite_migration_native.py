@@ -489,7 +489,7 @@ class NativeMigration(unittest.TestCase):
             self.update()
             self.reject("correction_")
             self.book["changes"] = deepcopy(whole)
-        self.update()
+        self.shards(list(reversed(whole)))
         self.assertTrue(self.cli()["ok"])
         self.assertTrue(self.cli(True)["ok"])
 
@@ -580,6 +580,153 @@ class NativeMigration(unittest.TestCase):
                         r["sources"][0]["raw"].pop("金额")
                 self.shards(tests)
                 self.reject("statement_amount|historical_link|row_owner")
+
+    def batch_links(self):
+        events = self.legacy_link()
+        changes = events[0]["changes"]
+        changes[1]["after"]["sources"].reverse()
+        changes[1]["after"]["note"] = "joined"
+        events[1]["changes"][0]["before"] = deepcopy(changes[1]["after"])
+        self.book["transactions"][0]["sources"].reverse()
+        events[1]["changes"][0]["after"] = deepcopy(self.book["transactions"][0])
+        self.facts.pop("observations")
+        for n in (2, 3):
+            deleted = deepcopy(changes[0]["before"])
+            source, = deleted["sources"]
+            deleted["id"] = "card" + str(n)
+            source.update(transaction_id=str(n), file_hash=str(n) * 64)
+            source["raw"]["交易号"] = str(n)
+            batch = deepcopy(self.book["imports"][1])
+            batch.update(id="batch" + str(n), file_hash=source["file_hash"])
+            batch["reconciliation"][0].update(id=deleted["id"], source_id=str(n))
+            self.book["imports"].append(batch)
+            changes.append(dict(collection="transactions", id=deleted["id"], before=deleted, after=None))
+            if n == 2:
+                before = deepcopy(changes[1]["before"])
+                before.update(id="sale2", field_evidence={})
+                before["sources"][0].update(file_hash="b"*64, transaction_id="separate")
+                before["sources"][0]["raw"]["交易单号"] = "separate"
+                after = dict(before, sources=[source, *before["sources"]], note="attached")
+                self.facts["issuer_domains"]["sale2"] = {"credit": "issuer1"}
+                changes.append(dict(collection="transactions", id="sale2", before=before, after=after))
+                self.book["transactions"].append(deepcopy(after))
+        self.facts["observations"] = {"3:1": {"confirmed_cash_balance": ["H"]}}
+        return events
+
+    def test_batch_deletion_maps_each_original_source_exactly_once(self):
+        self.shards(self.batch_links())
+        ready = self.cli(False, "--preflight")
+        self.assertTrue(ready["ok"], ready)
+        want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        receipt = want["receipt"]
+        self.assertEqual(len(want["cash"]), 6)
+        self.assertEqual(receipt["original_v2"]["accounts"]["H"], 10791)
+        self.assertEqual(receipt["original_v2"]["months"]["2032-01"]["totals"]["expense"], 634)
+        self.assertEqual([r["total_cents"] for r in receipt["imports"]], [317, 318, 318, 318])
+        self.assertEqual({r["deleted_id"]: r["survivor"] for r in receipt["historical_links"]},
+                         {"card": "sale", "card2": "sale2"})
+        self.assertEqual([r["deleted_id"] for r in receipt["historical_deletions"]], ["card3"])
+        self.assertEqual(want["refs"]["credit/issuer1", "2"], "sale2")
+        self.assertNotIn(("row/" + "3"*64, "2"), want["refs"])
+        self.assertNotIn("card3", receipt["id_map"])
+        self.assertTrue(self.cli()["ok"])
+        self.assertTrue(self.cli(True)["ok"])
+
+    def test_batch_deletion_cannot_hide_collisions_or_unrelated_updates(self):
+        good = self.batch_links()
+        base = deepcopy(self.book)
+        for case in ("two_deleted", "two_surviving", "unmatched", "cent", "gap", "link", "amount", "control"):
+            with self.subTest(case=case):
+                self.book = deepcopy(base)
+                events = deepcopy(good)
+                deleted, update, other, second, independent = events[0]["changes"]
+                if case == "two_deleted":
+                    other["before"]["sources"] = deleted["before"]["sources"]
+                elif case == "two_surviving":
+                    second["after"]["sources"].append(deleted["before"]["sources"][0])
+                    self.book["transactions"][-1] = deepcopy(second["after"])
+                elif case == "unmatched":
+                    deleted["before"]["sources"][0]["raw"]["交易说明"] = "other"
+                elif case == "cent":
+                    independent["before"]["amount"] = 3.19
+                elif case == "gap":
+                    events[1]["changes"][0]["before"]["note"] = "gap"
+                elif case == "link":
+                    second["before"]["related_transaction_id"] = "other"
+                elif case == "amount":
+                    update["before"]["amount"] = 3.16
+                else:
+                    self.book["imports"][-1]["source_total"] = 3.19
+                self.shards(events)
+                self.reject("historical_|statement_|source_totals|row_owner")
+
+    def test_withdrawal_fee_exact_tokens_and_independent_posting(self):
+        self.fees("wechat")
+        main, fee = self.book["transactions"]
+        bank = main["sources"][1]
+        bank["raw"] = {"支出金额": "10.00", "交易时间": "2032-01-11"}
+        fee["sources"][0]["transaction_id"] = "wechat:withdrawal-fee:A001"
+        def seal():
+            self.shards([dict(id="pair", revision=1, changes=[dict(id=r["id"], collection="transactions",
+                         before=None, after=r) for r in (main, fee)])])
+        seal()
+        self.facts["issuer_domains"].clear()
+        self.reject("issuer")
+        self.facts["issuer_domains"]["move"] = {"bank": "issuer1"}
+        for serial in ("wechat:withdrawal-fee:A0011", "wechat:withdrawal-fee:XA001", "wechat:other:A001"):
+            fee["sources"][0]["transaction_id"] = serial
+            seal()
+            self.reject("fee_identity")
+        fee["sources"][0]["transaction_id"] = "wechat:withdrawal-fee:A001"
+        bank["raw"]["流水号"] = "different"
+        seal()
+        self.reject("fee_principal|source_id")
+        del bank["raw"]["流水号"]
+        seal()
+        self.assertTrue(self.cli(False, "--preflight")["ok"])
+        want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        self.assertEqual(want["cash"]["fee"]["cents"], 3)
+        self.assertEqual(want["refs"]["bank/issuer1", "B01"], "move")
+        self.assertTrue(self.cli()["ok"])
+        self.assertTrue(self.cli(True)["ok"])
+
+    def test_ledger_correction_to_exact_original_time_and_former_account(self):
+        sale = self.book["transactions"][0]
+        old = dict(id="former", name="prior", type="credit")
+        sale["sources"][0]["raw"]["account_id"] = "former"
+        self.book["imports"][0]["reconciliation"][0]["account_id"] = "former"
+        before = dict(sale, account_id="former", occurred_at="2032-01-02T12:01:03+08:00")
+        sale["occurred_at"] = "2032-01-03T12:01:03.125+08:00"
+        with baseline(self.root):
+            from ledger_core.services.proposals import mark_corrections
+            mark_corrections(before, sale, {"reason": "original"})
+        self.book["revision"] = self.seal["snapshot"]["revision"] = 4
+        def event(n, collection, key, a, b):
+            return dict(id="op"+str(n), revision=n, changes=[dict(collection=collection, id=key, before=a, after=b)])
+        events = [event(4, "accounts", "former", old, None), event(2, "transactions", "sale", before, sale),
+                  event(1, "accounts", "former", None, old)]
+        for bad in ("too_early", "wrong_id", "wrong_before", "no_deletion", "unproven"):
+            broken = deepcopy(events)
+            if bad == "too_early":
+                broken[1]["revision"] = 0
+            if bad == "wrong_id":
+                broken[0]["changes"][0]["before"] = dict(old, id="other")
+            if bad == "wrong_before":
+                broken[0]["changes"][0]["before"] = dict(old, name="unverified")
+            if bad == "no_deletion":
+                broken.pop(0)
+            if bad == "unproven":
+                broken[1]["changes"][0]["before"]["occurred_at"] = "2032-01-01"
+            self.shards(broken)
+            self.reject("correction_|history_binding")
+        self.shards(events)
+        want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        self.assertNotIn("former", want["accounts"])
+        self.assertEqual(want["cash"]["sale"]["account_id"], "H")
+        self.assertEqual(want["cash"]["sale"]["precision"], 3)
+        self.assertEqual(want["cash"]["sale"]["at_us"] % 1000000, 125000)
+        self.assertTrue(self.cli()["ok"])
+        self.assertTrue(self.cli(True)["ok"])
 
     def test_materials_identity_digest_and_redaction(self):
         snapshot = self.seal["snapshot"]
