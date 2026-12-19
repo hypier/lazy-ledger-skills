@@ -44,8 +44,13 @@ function useView(params, refreshKey) {
   };
 }
 
-// The original note or source text can itself contain an amount.
-const privateText = (value, hidden) => hidden && value ? String(value).replace(/[¥￥$€£\d.,，]+/g, '•••') : value;
+// Recorded text can include the date alongside amounts, including full-width digits and spoken Chinese.
+const dateOrAmount = /(\d{4}[-/]\d{1,2}[-/]\d{1,2}|(?:\d{4}年)?\d{1,2}月\d{1,2}日)|[\p{Sc}\p{N}]+(?:[,.，．]\p{N}+)*|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+(?=\s*[元圆块角毛分])/gu;
+
+function privateText(value, hidden, editing = false) {
+  if (!hidden || !value) return value;
+  return String(value).replace(dateOrAmount, (part, date) => date || (editing ? '•'.repeat(part.length) : '•••'));
+}
 
 function Filters({ filters, update, options, privateMode, reset, loading, period, total, refresh, text, setText }) {
   const query = filters.q ?? filters.query ?? '';
@@ -60,8 +65,9 @@ function Filters({ filters, update, options, privateMode, reset, loading, period
     filters.id && '指定流水', filters.day, filters.account_scope &&
       (options?.accounts.find(a => a.id === filters.account_scope)?.name || '未指定账户'),
     filters.basis === 'net_expense' && filters.type === 'expense' ? '支出' : basisNames[filters.basis],
-    filters.income_group, filters.member,
+    filters.income_group, privateText(filters.member, privateMode),
   ].filter(Boolean).join(' · ');
+  const visibleScope = [period === 'all' && '全部月份', scope].filter(Boolean).join(' · ');
 
   function search(input) {
     if (!privateMode) return setText(input.value);
@@ -80,7 +86,7 @@ function Filters({ filters, update, options, privateMode, reset, loading, period
     <div className="ve-search">
       <label><Icon name="search" />
         <input type="search" aria-label="搜索" placeholder="搜索编号、商户、备注或来源"
-          value={privateMode ? text.replace(/\d/g, '•') : text} onChange={e => search(e.target)}
+          value={privateText(text, privateMode, true)} onChange={e => search(e.target)}
           onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) update({ q: text }); }} />
       </label>
       <button type="button" className="ve-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
@@ -93,9 +99,10 @@ function Filters({ filters, update, options, privateMode, reset, loading, period
     </div>
     <div className="ve-tools">
       <strong aria-live="polite">{loading ? '正在载入…' : total != null ? total + ' 笔' : '流水'}</strong>
-      {scope && <span className="ve-scope">{privateText(scope, privateMode)}</span>}
-      <button className="ve-link" type="button" aria-pressed={period === 'all'}
-        onClick={() => update({ month: period === 'all' ? '' : 'all', day: '', q: text })}>全部月份</button>
+      {visibleScope && <span className="ve-scope">{visibleScope}</span>}
+      <button className="ve-link" type="button" onClick={() => update({ month: period === 'all' ? '' : 'all', day: '', q: text })}>
+        {period === 'all' ? '返回单月' : '查看全部月份'}
+      </button>
       {(scope || active > 0 || text || query) && <button type="button" className="ve-link"
         onClick={() => { setText(''); reset(); }}>清除筛选</button>}
       <button className="ve-link ve-refresh" type="button" disabled={loading} onClick={refresh}><Icon name="refresh" />刷新</button>
@@ -111,7 +118,7 @@ function Rows({ view, disabled, privateMode, basis, open }) {
     <tbody>{transactions.rows.map(row => {
       const kind = row.category === '余额调整' ? 'balance_adjustment' : row.type;
       const account = [row.account || '—', row.to_account].filter(Boolean).join(' → ');
-      const name = display(row.merchant || row.note || row.category || types[kind]);
+      const name = display(row.merchant || row.note) || row.category || types[kind];
       const sign = kind === 'expense' ? '−' : ['income', 'refund'].includes(kind) ? '+' : '';
       return <tr key={row.id}>
         <td>
@@ -123,7 +130,7 @@ function Rows({ view, disabled, privateMode, basis, open }) {
             {row.method && <small>方式 {options.methods?.find(item => item.id === row.method)?.label || row.method}</small>}
             {row.member && <small>成员 {display(row.member)}</small>}
             <small>流水编号 {display(row.id)}</small>
-            {row.sources?.map((source, i) => <small key={i}>{source.label}{source.ref && ' · ' + display(source.ref)}</small>)}
+            {row.sources?.map((source, i) => <small key={i}>{display(source.label)}{source.ref && ' · ' + display(source.ref)}</small>)}
           </details>
         </td>
         <td><span className={'ve-type ve-' + kind}><Icon name={kind} />{types[kind] || kind}</span></td>

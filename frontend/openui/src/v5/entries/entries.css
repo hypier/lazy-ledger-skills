@@ -74,7 +74,7 @@
 }
 .ll-v5 .ve-tools { flex-wrap: wrap; grid-column: 1 / -1; margin-bottom: 10px; }
 .ll-v5 .ve-tools strong { font-size: 16px; }
-.ll-v5 .ve-tools .ve-scope, .ll-v5 .ve-tools button[aria-pressed=true] {
+.ll-v5 .ve-tools .ve-scope {
   color: var(--ve-green);
   background: var(--ve-soft);
   padding: 5px 10px;

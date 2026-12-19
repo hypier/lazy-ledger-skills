@@ -120,10 +120,10 @@ test('filter, page and drill into a different period using the server basis and 
   await expect(rows.first()).toContainText('午餐商户 01');
   await button(page, '清除筛选').click();
   await expect(rows).toHaveCount(5);
-  await button(page, '全部月份').click();
+  await button(page, '查看全部月份').click();
   await expect(rows).toHaveCount(25);
   await expect(page.getByText('65 笔')).toBeVisible();
-  await button(page, '全部月份').click();
+  await button(page, '返回单月').click();
   await expect(rows).toHaveCount(5);
   await drill(page, '2026-11', { basis: 'income', member: '未标注', income_group: '工资收入' });
   await expect(rows).toHaveCount(1);
@@ -505,4 +505,91 @@ test('account and credit drilldowns include both directions across months; budge
   await field(page, '分类').selectOption('外食');
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toContainText('子类消费');
+});
+
+test('month actions and real cross-month searches at 320px', async t => {
+  const { page, open, ledger } = await setup(t, 320);
+  const original = await ledger();
+  async function checkRequest(action, month, query = '') {
+    const [result] = await Promise.all([response(page, 'view'), action()]);
+    const params = new URL(result.url()).searchParams;
+    assert.equal(params.get('month'), month);
+    assert.equal(params.get('query') || '', query);
+    assert.equal((await result.json()).month, month);
+  }
+  await checkRequest(open, '2026-11');
+  await expect(page.getByText('5 笔')).toBeVisible();
+  await capture(page, 'month');
+  await checkRequest(() => button(page, '查看全部月份').click(), 'all');
+  await expect(page.locator('.ve-scope')).toHaveText('全部月份');
+  await expect(button(page, '清除筛选')).toHaveCount(0);
+  await checkRequest(() => field(page, '搜索').fill('餐'), 'all', '餐');
+  await expect(page.getByText('61 笔')).toBeVisible();
+  await expect(table(page)).toContainText('2026-11-05');
+  await expect(table(page)).toContainText('2026-10-30');
+  await capture(page, 'all-search');
+  await checkRequest(() => button(page, '返回单月').click(), '2026-11', '餐');
+  await expect(table(page).locator('tbody tr')).toHaveCount(1);
+  await expect(field(page, '搜索')).toHaveValue('餐');
+  await expect(button(page, '查看全部月份')).toBeVisible();
+  await capture(page, 'single-search');
+  assert.deepEqual(await ledger(), original);
+});
+
+test('free text amounts stay out of titles, notes, source details and accessible descriptions without masking dates', async t => {
+  const { page, open, origin, ledger } = await setup(t, 390);
+  const version = await (await page.request.get(origin + '/api/view')).json();
+  const seed = await page.request.post(origin + '/api/record', { data: {
+    expected_revision: version.revision, context_token: version.write_token, operation_id: 'privacy-fixture',
+    items: [{ date: '2026-09-08', type: 'expense', amount: 37.85, category: '餐饮',
+      merchant: '午餐 ￥３７．８５', note: '2026-09-08 实付37.85元，三十七元八角五分' }],
+  } });
+  assert.ok(seed.ok(), await seed.text());
+  // A manual record cannot attach a bank reference. Add one only to this browser projection.
+  await page.route('**/api/view?**', async route => {
+    const result = await route.fetch();
+    const json = await result.json();
+    const lunch = json.transactions.rows.find(row => row.amount === 37.85);
+    if (lunch) lunch.sources.push({ label: '银行流水', ref: '原文午餐37.85，实收３７．８５元' });
+    await route.fulfill({ response: result, json });
+  });
+  await open();
+  await button(page, '记一笔').first().click();
+  const panel = dialog(page);
+  await field(panel, '一句话记账').fill('2026-09-08 早餐12，打车36');
+  await button(panel, '预览流水').click();
+  await button(panel, '确认记入 2 笔').click();
+  await expect(panel).toHaveAccessibleName('操作回执');
+  await expect(panel).toContainText('早餐12');
+  const original = await ledger();
+  // Simulate the shell changing privacy while the receipt is mounted.
+  const toggle = () => page.locator('.test-head button').filter({ hasText: '隐私' }).evaluate(node => node.click());
+  await toggle();
+  await expect(panel).toContainText('金额已隐藏');
+  assert.doesNotMatch(await panel.innerHTML(), /早餐12|打车36|¥|48\.00/);
+  assert.doesNotMatch(await panel.ariaSnapshot(), /早餐12|打车36|¥|48\.00/);
+  await capture(page, 'hidden-receipt');
+  await toggle();
+  await button(panel, '查看流水').click();
+  await drill(page, '2026-09', { day: '2026-09-08' });
+  await expect(table(page).locator('tbody tr')).toHaveCount(3);
+  const lunch = table(page).getByRole('row').filter({ hasText: '午餐' });
+  await lunch.locator('summary').press('Enter');
+  await expect(lunch).toContainText('原文午餐37.85');
+  await capture(page, 'before-privacy');
+  await button(page, '隐私').click();
+  await capture(page, 'private-text');
+  const leaked = /早餐12|打车36|37\.85|３７|８５|三十七|八角五分|[¥￥]/;
+  assert.doesNotMatch(await table(page).innerHTML(), leaked);
+  assert.doesNotMatch(await table(page).ariaSnapshot(), leaked);
+  await expect(page.locator('.ve-scope')).toContainText('2026-09-08');
+  await expect(lunch).toContainText('2026-09-08 实付');
+  await expect(button(lunch, '编辑')).toHaveAccessibleDescription('午餐 •••');
+  await expect(lunch).toContainText('餐饮');
+  await expect(table(page)).toContainText('外食');
+  await expect(table(page)).toContainText('早餐');
+  await button(page, '隐私').click();
+  await expect(lunch).toContainText('三十七元八角五分');
+  await expect(table(page)).toContainText('早餐12');
+  assert.deepEqual(await ledger(), original);
 });
