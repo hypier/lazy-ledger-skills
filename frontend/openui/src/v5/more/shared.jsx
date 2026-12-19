@@ -73,7 +73,7 @@ export function useView(month, version, filters = {}, token) {
     const controller = new AbortController();
     const { signal } = controller;
     api.workbench(search, signal, token).then(data => {
-      if (!data.write_token || !Array.isArray(data.transactions?.rows) ||
+      if ((month && data.month !== month) || !data.write_token || !Array.isArray(data.transactions?.rows) ||
           (!token && (!Array.isArray(data.issues) || !Array.isArray(data.coverage?.sources)))) {
         throw new Error('Incomplete workbench projection');
       }
@@ -82,7 +82,7 @@ export function useView(month, version, filters = {}, token) {
       if (!signal.aborted) setState({ key, error: '无法读取账本，请检查本地服务。' });
     });
     return () => controller.abort();
-  }, [key, search, token]);
+  }, [key, month, search, token]);
   const retry = () => setAttempt(n => n + 1);
   if (key !== state.key) return { busy: '正在读取账本…', retry };
   return { ...state, retry };

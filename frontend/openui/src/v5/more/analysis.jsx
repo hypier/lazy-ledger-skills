@@ -107,9 +107,8 @@ function MonthComparison({ result, controls }) {
   </>;
 }
 
-export function Analysis({ group = false }) {
-  const { data, privateMode } = useTools();
-  const month = group ? data.month : data.monthly_report.month;
+export function Analysis({ group = false, month }) {
+  const { privateMode } = useTools();
   const task = useInspection();
   const { result } = task;
   const busy = !!task.busy;
