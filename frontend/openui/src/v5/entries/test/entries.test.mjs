@@ -507,6 +507,126 @@ test('account and credit drilldowns include both directions across months; budge
   await expect(rows.first()).toContainText('子类消费');
 });
 
+test('first all-month account visit restores the source month after search and paging', async t => {
+  const { page, open, ledger } = await setup(t);
+  const original = await ledger();
+  const account = 'acc_fixture_cash';
+  await page.addInitScript(route => { window.initialRoute = route; }, {
+    page: 'accounts', month: '2026-10', singleMonth: '2026-10', filters: { account },
+  });
+  await open();
+  await expect(table(page)).toHaveCount(0);
+  async function checkRequest(action, month, query = '', number = 1) {
+    const [result] = await Promise.all([response(page, 'view'), action()]);
+    const params = new URL(result.url()).searchParams;
+    assert.equal(params.get('month'), month);
+    assert.equal(params.get('account'), account);
+    assert.equal(params.get('query') || '', query);
+    assert.equal(params.get('page'), String(number));
+    const view = await result.json();
+    assert.equal(view.month, month);
+    assert.equal(view.transactions.page, number);
+    return view;
+  }
+  const all = await checkRequest(() => button(page, '账户流水').click(), 'all');
+  assert.equal(all.monthly_report.month, '2026-11');
+  await checkRequest(() => field(page, '搜索').fill('午餐'), 'all', '午餐');
+  await checkRequest(() => button(page, '下一页').click(), 'all', '午餐', 2);
+  const first = table(page).locator('tbody tr').first();
+  await expect(first).toContainText('午餐商户 35');
+  await capture(page, 'account-all-page2');
+  await checkRequest(() => button(page, '返回单月').click(), '2026-10', '午餐');
+  await expect(first).toContainText('午餐商户 60');
+  await expect(field(page, '搜索')).toHaveValue('午餐');
+  await expect(field(page, '账户')).toHaveValue(account);
+  await capture(page, 'account-return');
+  await checkRequest(() => drill(page, '2026-11', { account, q: '十一月' }), '2026-11', '十一月');
+  await checkRequest(() => button(page, '查看全部月份').click(), 'all', '十一月');
+  await checkRequest(() => button(page, '返回单月').click(), '2026-11', '十一月');
+  await expect(table(page)).toContainText('十一月交通');
+  await capture(page, 'account-changed');
+  assert.deepEqual(await ledger(), original);
+});
+
+for (const singleMonth of [undefined, '2026-13']) {
+  test(`all-month fallback uses the latest then the last visited month for singleMonth=${singleMonth}`, async t => {
+    const { page, open } = await setup(t);
+    await page.addInitScript(route => { window.initialRoute = route; }, {
+      page: 'entries', month: 'all', singleMonth, filters: { account: 'acc_fixture_cash' },
+    });
+    await open();
+    await expect(table(page)).toBeVisible();
+    await button(page, '返回单月').click();
+    await expect(table(page).locator('tbody tr')).toHaveCount(4);
+    await expect(page.locator('.test-head span')).toHaveText('2026-11');
+    await drill(page, '2026-10', { account: 'acc_fixture_cash' });
+    await expect(page.getByText('60 笔')).toBeVisible();
+    await button(page, '查看全部月份').click();
+    await expect(page.getByText('64 笔')).toBeVisible();
+    await button(page, '返回单月').click();
+    await expect(page.getByText('60 笔')).toBeVisible();
+    await expect(page.locator('.test-head span')).toHaveText('2026-10');
+  });
+}
+
+test('summary gets only the current validated view across searches, pages, writes and retries', async t => {
+  const { page, open, origin } = await setup(t);
+  await page.addInitScript(() => { window.inspectSummary = true; });
+  const summary = field(page, '汇总');
+  const initial = response(page, 'view');
+  await open();
+  const { revision, write_token } = await (await initial).json();
+  await expect(summary).toHaveText(`2026-11/${revision}/65/5/1`);
+  await expect(page.locator('output + .ve-filters')).toHaveCount(1);
+
+  async function duringLoad(action) {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/view?**', async route => { await held; await route.continue(); }, { times: 1 });
+    try {
+      await action();
+      await expect(summary).toHaveAttribute('aria-busy', 'true');
+      await expect(summary).toBeEmpty();
+    } finally {
+      release();
+    }
+  }
+  await duringLoad(() => button(page, '查看全部月份').click());
+  await expect(summary).toHaveText(`all/${revision}/65/65/1`);
+  const search = response(page, 'view');
+  await field(page, '搜索').fill('午餐');
+  assert.equal((await (await search).json()).rows_only, true);
+  await expect(summary).toHaveText(`all/${revision}/65/60/1`);
+  const next = response(page, 'view');
+  await button(page, '下一页').click();
+  assert.equal((await (await next).json()).rows_only, true);
+  await expect(summary).toHaveText(`all/${revision}/65/60/2`);
+
+  const saved = await page.request.post(origin + '/api/record', { data: {
+    expected_revision: revision, context_token: write_token, operation_id: 'another-tab',
+    items: [{ date: '2026-10-30', amount: 19, type: 'expense', merchant: '午餐新增' }],
+  } });
+  assert.ok(saved.ok(), await saved.text());
+  const replaced = response(page, 'view');
+  await duringLoad(() => button(page, '上一页').click());
+  assert.ok(!(await (await replaced).json()).rows_only);
+  await expect(summary).toHaveText(`all/${revision + 1}/66/61/1`);
+  await expect(summary).toHaveAttribute('aria-busy', 'false');
+
+  // Simulate a stale partial reply. Neither old coverage nor mismatched rows may reach the slot.
+  await page.route('**/api/view?**', async route => {
+    const result = await route.fetch();
+    const json = await result.json();
+    await route.fulfill({ response: result, json: { ...json, revision } });
+  }, { times: 1 });
+  await button(page, '下一页').click();
+  await expect(page.getByRole('alert')).toContainText('账本已更新');
+  await expect(summary).toBeEmpty();
+  await expect(summary).toHaveAttribute('aria-busy', 'false');
+  await button(page, '重新载入').click();
+  await expect(summary).toHaveText(`all/${revision + 1}/66/61/2`);
+});
+
 test('month actions and real cross-month searches at 320px', async t => {
   const { page, open, ledger } = await setup(t, 320);
   const original = await ledger();
