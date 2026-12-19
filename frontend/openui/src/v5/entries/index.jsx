@@ -149,14 +149,18 @@ function Rows({ view, disabled, privateMode, basis, open }) {
   </table>;
 }
 
+function isSingleMonth(value) {
+  return typeof value === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(value) && value >= '1900-01';
+}
+
 export function Entries(props) {
-  const { filters = {}, month, navigate, privateMode, onRecord, refreshKey } = props;
+  const { filters = {}, month, singleMonth, navigate, privateMode, onRecord, refreshKey } = props;
   const [edit, setEdit] = useState(null);
   const [pager, setPager] = useState({});
   const start = useRef(null);
   const period = filters.month || month;
   const lastMonth = useRef();
-  useEffect(() => { if (month !== 'all') lastMonth.current = month; }, [month]);
+  useEffect(() => { if (isSingleMonth(month)) lastMonth.current = month; }, [month]);
   const params = new URLSearchParams({ month: period });
   for (const field of fields) if (filters[field]) params.set(field, filters[field]);
   const query = filters.q ?? filters.query ?? '';
@@ -172,8 +176,9 @@ export function Entries(props) {
   const go = next => {
     const nextFilters = Object.fromEntries(Object.entries(next)
       .filter(([key, value]) => key !== 'query' && key !== 'month' && value));
-    // Preserve an all-month account drilldown when adding a search or another filter.
-    const nextMonth = next.month === '' ? lastMonth.current || view?.monthly_report?.month : next.month || month;
+    // An account drilldown can mount directly in "all", before Entries has seen a single month.
+    const returnMonth = isSingleMonth(singleMonth) ? singleMonth : lastMonth.current || view?.monthly_report?.month;
+    const nextMonth = next.month === '' ? returnMonth : next.month || month;
     navigate('entries', { month: nextMonth, filters: nextFilters });
   };
   function pageTo(page) {
@@ -182,6 +187,7 @@ export function Entries(props) {
     start.current.scrollIntoView({ block: 'start' });
   }
   return <section className="ve-entries" aria-label="流水" ref={start} tabIndex={-1}>
+    {props.renderSummary?.(loading || error ? undefined : view, loading)}
     <Filters filters={filters} text={text} setText={setText} options={view?.options} period={period} privateMode={privateMode}
       loading={loading} total={transactions?.total} refresh={refresh} reset={() => go({})}
       update={patch => go({ ...filters, q: query, ...patch })} />

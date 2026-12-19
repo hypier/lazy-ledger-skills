@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './icons.jsx';
 
 function dateLabel(value) {
@@ -6,9 +6,9 @@ function dateLabel(value) {
   return value ? value.slice(0, 10) + (time && !['00:00:00', '23:59:59'].includes(time) ? ' ' + time : '') : '—';
 }
 
-function Evidence({ evidence: e, amount }) {
+function Evidence({ evidence: e, amount, targeted }) {
   if (!e || !Object.keys(e).length) return null;
-  return <details className="fa-evidence">
+  return <details className="fa-evidence" open={targeted}>
     <summary>核对依据</summary>
     {(e.bank_coverage_start || e.bank_coverage_end) &&
       <p>银行流水 {dateLabel(e.bank_coverage_start)} 至 {dateLabel(e.bank_coverage_end)}</p>}
@@ -31,21 +31,23 @@ function Evidence({ evidence: e, amount }) {
   </details>;
 }
 
-function BalanceRow({ account, open, amount, privateMode, entries }) {
+function BalanceRow({ account, open, amount, privateMode, entries, targetRef }) {
   const { observed, cash_balance: cash, balance, name, type } = account;
   const shown = cash ?? balance;
   const different = observed?.amount != null && observed.amount !== shown;
   // Only the confirmation-date estimate is comparable to a cash-only observation.
   const difference = cash == null ? observed?.book_difference :
     observed?.reported_minus_estimated == null ? null : 0 - observed.reported_minus_estimated;
-  return <tr className="fa-account">
+  return <tr className="fa-account" aria-current={targetRef ? 'true' : undefined}>
     <th scope="row">
-      <button type="button" onClick={() => entries(account)} aria-label={'查看' + name + '流水'}>
+      <button ref={targetRef} type="button" onClick={() => entries(account)} aria-label={'查看' + name + '流水'}
+        aria-describedby={targetRef ? 'fa-target' : undefined}>
         <span className={'fa-symbol fa-symbol-' + type}>
           <Icon name={type === 'credit' ? 'card' : type === 'bank' ? 'bank' : 'wallet'} />
         </span>
         {name}<Icon name="arrow" />
       </button>
+      {targetRef && <small id="fa-target" className="fa-target">当前核对账户</small>}
       {account.archived && <small>已归档</small>}
     </th>
     <td data-label={cash != null ? '现金余额' : '账面余额'}>
@@ -66,7 +68,7 @@ function BalanceRow({ account, open, amount, privateMode, entries }) {
           {observed.book_balance_at_observation != null && <small>确认日账面 {amount(observed.book_balance_at_observation)}</small>}
           {observed.estimated_cash != null && <small>同口径估算 {amount(observed.estimated_cash)}</small>}
           {observed.reported_minus_estimated != null && <small>确认值减估算 {amount(observed.reported_minus_estimated)}</small>}
-          {!privateMode && <Evidence evidence={observed.evidence} amount={amount} />}
+          {!privateMode && <Evidence evidence={observed.evidence} amount={amount} targeted={!!targetRef} />}
         </>}
       </>}
     </td>
@@ -74,9 +76,19 @@ function BalanceRow({ account, open, amount, privateMode, entries }) {
   </tr>;
 }
 
-export function AccountBalances({ data, assets, assetError, retry, amount, privateMode, privacy, editor, navigate }) {
-  const [open, setOpen] = useState(false);
+export function AccountBalances({ data, accountId, assets, assetError, retry, amount, privateMode, privacy, editor, navigate }) {
   const accounts = new Map(data.accounts.map(account => [account.id, account]));
+  const target = accountId && accounts.get(accountId);
+  const targetRef = useRef(null);
+  const [open, setOpen] = useState(!!target);
+  // Remount on a new target or fresh snapshot. Later totals and privacy
+  // changes must not steal focus or undo a manual collapse.
+  useLayoutEffect(() => {
+    const button = targetRef.current;
+    if (!button) return;
+    button.focus({ preventScroll: true });
+    button.scrollIntoView({ block: 'center', inline: 'nearest' });
+  }, []);
   const unknown = new Set(assets?.unknown_openings ?? data.accounts.filter(a => !a.opening_confirmed).map(a => a.id));
   const credit = data.accounts.filter(a => a.type === 'credit' && !a.archived);
   const hasCash = data.accounts.some(account => account.cash_balance != null);
@@ -99,7 +111,7 @@ export function AccountBalances({ data, assets, assetError, retry, amount, priva
       </p> : <p role="status">正在读取资产负债…</p>)}
       <p className="fa-note">按在用账户当前账面余额汇总，与所选月份无关。
         {unknown.size > 0 && '有 ' + unknown.size + ' 个账户期初未确认，账面值可能不完整。'}</p>
-      {credit.length > 0 && <details className="fa-credit">
+      {credit.length > 0 && <details className="fa-credit" open={target?.type === 'credit'}>
         <summary>信用卡 · {credit.length} 个账户</summary>
         {credit.map(item => <div className="fa-line" key={item.id}>
           <button type="button" onClick={() => entries(item)}>{item.name}<Icon name="arrow" /></button>
@@ -115,6 +127,7 @@ export function AccountBalances({ data, assets, assetError, retry, amount, priva
         {!!accounts.size && <button type="button" className="fa-action" aria-controls="fa-balances"
           aria-expanded={open} onClick={() => setOpen(!open)}><Icon name="check" />核对详情</button>}
       </div>
+      {accountId && !target && <p role="status" className="fa-note">未找到对应账户，已显示全部账户。</p>}
       {open && <p className="fa-note">差额为确认当日同口径的余额减去确认值。没有同口径数据时显示「—」。</p>}
       {accounts.size ? <table id="fa-balances" aria-label="账户余额" className={open ? 'fa-open' : ''}>
         <thead><tr>
@@ -131,6 +144,7 @@ export function AccountBalances({ data, assets, assetError, retry, amount, priva
               </>}
             </tr>
             {group.account_ids.map(id => <BalanceRow key={id} account={accounts.get(id)} open={open}
+              targetRef={target?.id === id ? targetRef : undefined}
               amount={amount} privateMode={privateMode} entries={entries} />)}
           </tbody>)}
       </table> : <p className="fa-empty">账本没有账户记录。</p>}
