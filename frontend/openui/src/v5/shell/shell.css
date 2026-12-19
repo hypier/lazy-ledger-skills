@@ -79,35 +79,45 @@ body:has(.ll-v5 dialog[open]) { overflow: hidden; }
 .ll-v5 .v5-dialog .v5-primary { width: 100%; font-size: 16px; }
 .ll-v5 .v5-dialog p { margin: 8px 0; font-size: 14px; color: var(--v5-muted, #59657c); }
 .ll-v5 .v5-dialog .v5-detail { width: 100%; padding: 12px 0; border-bottom: 1px solid var(--v5-line, #dfe5ec); text-align: left; justify-content: space-between; overflow-wrap: anywhere; }
-.ll-v5 .v5-dialog .v5-detail b { flex: none; max-width: 50%; }
+.ll-v5 .v5-dialog .v5-detail b { flex: none; white-space: nowrap; }
+.ll-v5 .v5-detail-value { white-space: nowrap; }
 
 /* Family overview */
 .ll-v5 .v5-overview { --chart-h: 220px; --axis-space: 38px; }
 .ll-v5 .v5-summary { display: grid; grid-template-columns: 48.4% 1fr; border-radius: 20px; background: linear-gradient(105deg,#eef9f5 0%,#edf9f5 24%,#edf4fc 50%,#eef2ff 90%); padding: 28px 0; }
-.ll-v5 .v5-panel { padding: 0 clamp(32px,3.4vw,56px); display: grid; grid-template-rows: minmax(24px,auto) minmax(68px,auto) minmax(66px,auto); row-gap: 12px; min-width: 0; }
+.ll-v5 .v5-panel { padding: 0 clamp(32px,3.4vw,56px); display: grid; grid-template-rows: minmax(24px,auto) minmax(68px,auto) minmax(66px,auto); row-gap: 12px; min-width: 0; container-type: inline-size; }
 .ll-v5 .v5-panel h2 { display: flex; align-items: center; font-size: 20px; line-height: 24px; }
-.ll-v5 .v5-caption { display: flex; align-items: center; gap: 12px; }
+.ll-v5 .v5-caption { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.ll-v5 .v5-caption h2 button { white-space: nowrap; letter-spacing: inherit; height: 36px; margin-block: -6px; }
+.ll-v5 .v5-caption button:focus-visible { outline-offset: -1px; }
 .ll-v5 .v5-caption .v5-eye { margin-block: -9px; }
 .ll-v5 .v5-caption small { font-size: 12px; line-height: 16px; }
 .ll-v5 .v5-hero { justify-content: flex-start; justify-self: start; gap: 12px; max-width: 100%; font-weight: 650; font-size: clamp(48px,4.17vw,68px); line-height: 1; letter-spacing: -.045em; text-align: left; overflow-wrap: anywhere; }
-.ll-v5 .v5-hero > span { font-size: .65em; letter-spacing: 0; }
+/* Reserve the currency gap, then allow .56em per character for long balances. */
+.ll-v5 .v5-figure { display: inline-flex; align-items: center; gap: inherit; white-space: nowrap; font-size: clamp(18px, calc((100cqi - 12px) / (var(--v5-chars) * .56)), 1em); }
+.ll-v5 .v5-figure > span { font-size: .65em; letter-spacing: 0; }
 .ll-v5 .v5-hero small { letter-spacing: 0; }
 .ll-v5 .v5-cash { box-shadow: inset 1px 0 #d0dce3; padding-left: clamp(32px,3.65vw,64px); }
 .ll-v5 .v5-cash h2 svg { width: 16px; height: 16px; color: var(--v5-muted, #59657c); }
 .ll-v5 .v5-net, .ll-v5 .v5-change, .ll-v5 .v5-change b { display: flex; align-items: center; }
 .ll-v5 .v5-net { gap: 4px clamp(16px,3vw,48px); flex-wrap: wrap; }
 .ll-v5 .v5-cash .v5-hero { gap: 0; letter-spacing: -.04em; font-weight: 600; font-size: clamp(36px,2.78vw,46px); }
-.ll-v5 .v5-cash .v5-hero > span { font-size: .82em; }
+.ll-v5 .v5-cash .v5-figure > span { font-size: .82em; }
 .ll-v5 .v5-change { gap: 12px; color: var(--v5-muted, #59657c); padding-top: 12px; white-space: nowrap; }
 .ll-v5 .v5-change b, .ll-v5 .v5-difference b { gap: 4px; font-size: 18px; line-height: 28px; color: var(--v5-green, #087759); white-space: nowrap; }
 .ll-v5 .v5-change b.v5-down, .ll-v5 .v5-difference b.v5-down { color: #b35016; }
 .ll-v5 .v5-change svg { width: 20px; height: 20px; }
-.ll-v5 .v5-assets, .ll-v5 .v5-flows { display: grid; align-self: end; }
-.ll-v5 .v5-assets { grid-template-columns: 54% 46%; }
-.ll-v5 .v5-flows { grid-template-columns: 39% 37% 24%; }
-.ll-v5 :is(.v5-assets,.v5-flows) button { display: block; text-align: left; min-width: 0; }
+/* Keep the usual column ratios, but wrap whole metrics when they cannot fit. */
+.ll-v5 .v5-assets, .ll-v5 .v5-flows { display: flex; flex-wrap: wrap; row-gap: 8px; align-self: end; }
+.ll-v5 .v5-assets button:first-child { flex: 54; }
+.ll-v5 .v5-assets button:last-child { flex: 46; }
+.ll-v5 .v5-flows button:first-child { flex: 39; }
+.ll-v5 .v5-flows button:nth-child(2) { flex: 37; }
+.ll-v5 .v5-flows button:last-child { flex: 24; }
+.ll-v5 :is(.v5-assets,.v5-flows) button { display: block; text-align: left; min-width: max-content; }
 .ll-v5 :is(.v5-assets,.v5-flows) button > span { display: flex; align-items: center; gap: 8px; color: var(--v5-secondary, #414b5a); height: 30px; }
-.ll-v5 :is(.v5-assets,.v5-flows) b { display: block; font-size: 24px; line-height: 32px; letter-spacing: -.03em; margin-top: 4px; overflow-wrap: anywhere; }
+.ll-v5 :is(.v5-assets,.v5-flows) b { display: block; font-size: 24px; line-height: 32px; letter-spacing: -.03em; margin-top: 4px; white-space: nowrap; }
+.ll-v5 :is(.v5-assets,.v5-flows) button:not(:last-child) b { margin-right: 6px; }
 .ll-v5 .v5-coin { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; }
 .ll-v5 .v5-coin svg { width: 20px; height: 20px; }
 .ll-v5 .v5-coin.v5-income { background: #dbe9ff; color: #2056da; }
@@ -202,7 +212,8 @@ body:has(.ll-v5 dialog[open]) { overflow: hidden; }
   .ll-v5 .v5-change { gap: 8px; padding-top: 4px; }
   .ll-v5 .v5-overview, .ll-v5 .v5-asof, .ll-v5 .v5-limit > span, .ll-v5 .v5-pending > span, .ll-v5 .v5-meters small { font-size: 14px; }
   .ll-v5 .v5-change b, .ll-v5 .v5-difference b, .ll-v5 .v5-meters b, .ll-v5 .v5-meters > span { font-size: 16px; }
-  .ll-v5 .v5-assets { grid-template-columns: 56% 44%; }
+  .ll-v5 .v5-assets button:first-child { flex: 56; }
+  .ll-v5 .v5-assets button:last-child { flex: 44; }
   .ll-v5 .v5-coin { width: 24px; height: 24px; }
   .ll-v5 .v5-coin svg { width: 18px; height: 18px; }
   .ll-v5 .v5-split { grid-template-columns: 59% 36%; }
@@ -304,7 +315,7 @@ body:has(.ll-v5 dialog[open]) { overflow: hidden; }
   .ll-v5 .v5-line { gap: 4px; }
   .ll-v5 .v5-summary { grid-template-columns: 100%; padding: 20px; background: linear-gradient(150deg,#edf9f4 5%,#eff3ff 96%); border-radius: 16px; }
   .ll-v5 .v5-panel { padding: 0; grid-template-rows: minmax(24px,auto) minmax(52px,auto) auto; gap: 8px; }
-  .ll-v5 .v5-caption { gap: 4px; }
+  .ll-v5 .v5-caption { gap: 8px 4px; }
   .ll-v5 .v5-panel h2 { font-size: 16px; }
   .ll-v5 .v5-panel .v5-square { width: 36px; height: 36px; margin-block: -6px; }
   .ll-v5 .v5-eye svg { width: 22px; height: 22px; }
@@ -312,8 +323,8 @@ body:has(.ll-v5 dialog[open]) { overflow: hidden; }
   .ll-v5 .v5-cash { margin-top: 16px; padding-top: 16px; box-shadow: inset 0 1px #d9e4eb; grid-template-rows: 24px minmax(36px,auto) auto; }
   .ll-v5 .v5-net { justify-content: space-between; gap: 4px; }
   .ll-v5 .v5-cash .v5-hero { font-size: 30px; letter-spacing: -.035em; }
-  .ll-v5 .v5-flows { grid-template-columns: 39% 35% 26%; }
-  .ll-v5 .v5-flows button:last-child { justify-self: end; max-width: 100%; }
+  .ll-v5 .v5-flows button:nth-child(2) { flex: 35; }
+  .ll-v5 .v5-flows button:last-child { flex: 26; display: grid; justify-content: end; gap: 0; }
   .ll-v5 :is(.v5-assets,.v5-flows) button > span { gap: 4px; height: 24px; }
   .ll-v5 :is(.v5-assets,.v5-flows) b { margin-top: 2px; }
   .ll-v5 .v5-assets b { font-size: 18px; line-height: 28px; }

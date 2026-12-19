@@ -391,11 +391,16 @@ function useOverview(month, supplied, refreshKey, reload) {
 function HeroAmount({ value, currency, privateMode }) {
   if (privateMode) return '••••••';
   if (value == null) return '—';
-  return <><span>{value < 0 && '−'}{currencySymbol(currency)}</span>{decimal.format(Math.abs(value))}</>;
+  const prefix = (value < 0 ? '−' : '') + currencySymbol(currency);
+  const digits = decimal.format(Math.abs(value));
+  return <span className="v5-figure" style={{ '--v5-chars': prefix.length + digits.length }}>
+    <span>{prefix}</span>{digits}
+  </span>;
 }
 
 function FlowDetails({ view, money, privateMode, drill, close }) {
   const { work, transfers, transactions, by_income_member: members = {} } = view;
+  const figure = (label, value) => <span className="v5-detail-value">{label} {money(value)}</span>;
   return <Dialog title="本月结余明细" close={close}>
     <p>家庭收入 ＋ 退款 − 支出</p>
     <h3>成员收入</h3>
@@ -404,18 +409,18 @@ function FlowDetails({ view, money, privateMode, drill, close }) {
         {member}<b>{money(amount)}</b>
       </button>)}
     {!Object.keys(members).length && <p>暂无可列示的成员收入。</p>}
-    <p>原流水收入 {money(view.raw_income)}。家庭收入按账本规则调整。</p>
+    <p>{figure('原流水收入', view.raw_income)}。家庭收入按账本规则调整。</p>
     {transfers && <>
       <button type="button" className="v5-detail" onClick={() => drill({ basis: 'transfer' })}>
         转账 {transfers.count} 笔<b>{money(transfers.total)}</b>
       </button>
-      {transfers.account && <p>{transfers.account.name} · 转入 {money(transfers.inflow)} · 转出 {money(transfers.outflow)} · 净转入 {money(transfers.net)}</p>}
+      {transfers.account && <p>{transfers.account.name} · {figure('转入', transfers.inflow)} · {figure('转出', transfers.outflow)} · {figure('净转入', transfers.net)}</p>}
     </>}
     {work && <>
       <button type="button" className="v5-detail" onClick={() => drill({ basis: 'work' })}>
         工作结算 · {work.count} 笔依据<b>{money(work.net)}</b>
       </button>
-      <p>工作收款 {money(work.inflow)} · 净走账扣减 {money(work.outflow)}</p>
+      <p>{figure('工作收款', work.inflow)} · {figure('净走账扣减', work.outflow)}</p>
     </>}
     <h3>最近流水</h3>
     {transactions?.rows?.slice(0, 5).map(row =>
@@ -437,7 +442,8 @@ function Summary({ view, accounts, accountError, comparison, open, drill, money,
   return <section className="v5-summary" aria-label="家庭资产与本月收支">
     <div className="v5-panel">
       <div className="v5-caption">
-        <h2>家庭净资产</h2><Privacy {...{ privateMode, onPrivacyChange }} />
+        <h2><button type="button" onClick={() => open('accounts')}>家庭净资产</button></h2>
+        <Privacy {...{ privateMode, onPrivacyChange }} />
         <small>{assetNote}{unknown > 0 && ' · ' + unknown + ' 户期初未确认'}</small>
       </div>
       <button type="button" className="v5-hero" aria-label={'查看账户，当前账面净资产 ' + money(assets?.net_assets)} onClick={() => open('accounts')}>
