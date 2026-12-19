@@ -36,7 +36,7 @@ def build_parser():
             cmd.add_argument("--book-id", required=True)
         elif name == "query":
             cmd.add_argument("--view", choices=commands.VIEWS, required=True)
-            cmd.add_argument("--report", help="save query JSON under the fixed reports directory")
+            cmd.add_argument("--report", help="save a .json file under the fixed reports directory")
             for key in commands.FILTERS:
                 cmd.add_argument("--" + key.replace("_", "-"))
         elif name == "write":
@@ -75,7 +75,9 @@ def execute(args, stdin):
         result = commands.query_request(path, filters)
         if args.report is not None:
             from ledger_core import backup
-            if not args.report or "/" in args.report or "\\" in args.report or args.report in {".", ".."}:
+            # JSON may contain verbatim transaction markup. Never publish it as a page.
+            if (Path(args.report).suffix.lower() != ".json" or args.report.startswith(".")
+                    or any(c in args.report for c in "/\\:\0")):
                 commands.reject("unsafe_path")
             content = json.dumps(result, ensure_ascii=False, allow_nan=False, sort_keys=True) + "\n"
             backup.write_report(output_dir(path, "reports"), args.report, content)

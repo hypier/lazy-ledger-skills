@@ -8,6 +8,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from sqlite_entry_case import LedgerCase, purchase
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts" / "ledger_tool.py"
@@ -25,6 +27,24 @@ def run_tool(*args, check=True):
             f"command failed: {result.args}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         )
     return result
+
+
+class QueryReportTest(LedgerCase):
+    def test_query_json_cannot_publish_active_content(self):
+        merchant = "<script>synthetic()</script>"
+        self.record(purchase(merchant=merchant))
+        args = ("query", "--view", "transactions", "--report")
+        directory = self.root / "reports"
+        for name in ("demo.html", "demo.JSON.html", "demo.svg", "demo.csv", "demo.md",
+                     "demo", "demo.json ", ".json", "../demo.json", "other:demo.json"):
+            with self.subTest(name=name):
+                failed = self.cli(*args, name, code=2)
+                self.assertEqual(failed["conflicts"][0]["code"], "unsafe_path")
+                self.assertFalse(directory.exists())
+        result = self.cli(*args, "明细.json")
+        self.assertEqual(json.loads((directory / "明细.json").read_bytes()), result)
+        self.assertEqual(result["data"]["rows"][0]["merchant"], merchant)
+        self.assertEqual(self.query()["rows"][0]["merchant"], merchant)
 
 
 class LedgerToolTest(unittest.TestCase):
