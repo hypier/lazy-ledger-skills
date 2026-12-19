@@ -234,6 +234,20 @@ async function checkAmountLines(region, expected) {
   assert.deepEqual(amounts.filter(row => row.lines !== 1 || row.first !== row.last || !row.fits), []);
 }
 
+async function checkEntryLayout(table, signed) {
+  await checkAmountLines(table, signed);
+  assert.ok(await table.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth));
+  const collisions = await table.locator('tbody tr').evaluateAll(rows => rows.filter(row => {
+    const amount = row.querySelector('.ve-number strong').getBoundingClientRect();
+    const edit = row.querySelector('button').getBoundingClientRect();
+    const overlap = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    const labels = row.querySelectorAll('td:first-child strong, summary, details[open] small');
+    return edit.left < 0 || edit.right > innerWidth || !edit.width || !edit.height || overlap(amount, edit) ||
+      [...labels].some(label => [...label.getClientRects()].some(box => overlap(amount, box) || overlap(edit, box)));
+  }).map(row => row.querySelector('.ve-number').innerText));
+  assert.deepEqual(collisions, []);
+}
+
 const amountCases = [
   {
     name: 'long label', empty: false, transfer: '-¥240.00', recent: '¥12,345,678.98',
@@ -245,6 +259,7 @@ const amountCases = [
   },
   {
     name: 'large transfer', empty: true, transfer: '-¥35,000.12', recent: '¥183,567.46',
+    signed: ['+¥142,560.92', '−¥183,567.46', '+¥1,234.56', '¥35,000.12'],
     items: [
       { date: '2026-12-11', type: 'income', amount: 142560.92, merchant: '奖金', category: '收入' },
       { date: '2026-12-12', type: 'expense', amount: 183567.46, merchant: '家具', category: '其他' },
@@ -264,19 +279,51 @@ for (const sample of amountCases) test('packaged all-month amounts stay on one l
   } });
   assert.equal(saved.status(), 200, await saved.text());
   await page.goto(book.origin + '/app');
+  const widths = [320, 390, 760, 761, 768, 800, 810, 820, 850, 900, 960, 980, 981, 1024, 1536];
+  const entries = page.getByRole('table', { name: '流水明细' });
+  async function checkEntries() {
+    const expense = entries.locator('tbody tr').filter({ hasText: '家具' });
+    const source = expense.locator('summary');
+    for (const expanded of [false, true]) {
+      if (expanded) {
+        await source.click();
+        await expect(entries.locator('details[open]').getByText(/流水编号/)).toBeVisible();
+      }
+      for (const width of widths) {
+        await page.setViewportSize({ width, height: 844 });
+        await checkEntryLayout(entries, sample.signed);
+        await button(expense, '编辑').click({ trial: true });
+      }
+    }
+    await source.click();
+  }
+  if (sample.signed) {
+    await button(page, '本月结余').click();
+    const dialog = page.getByRole('dialog', { name: '本月结余明细' });
+    await expect(dialog).toContainText('净转入 ' + sample.transfer);
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 844 });
+      await checkAmountLines(dialog, [sample.transfer, sample.recent]);
+    }
+    await page.keyboard.press('Escape');
+    await nav(page, '流水').click();
+    await expect(rows(page)).toHaveCount(4);
+    await checkEntries();
+  }
   await month(page).selectOption('all');
   const summary = total(page);
   await summary.locator('summary').click();
   await expect(summary).toContainText('当前账面净资产');
   await expect(summary).toContainText('净转入 ' + sample.transfer);
-  for (const width of [390, 320, 1536]) {
+  for (const width of widths) {
     await page.setViewportSize({ width, height: width < 600 ? 844 : 1024 });
     await checkAmountLines(summary, [sample.transfer, sample.recent]);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    if (process.env.OPENUI_SCREENSHOT_DIR) await summary.screenshot({
+    if (process.env.OPENUI_SCREENSHOT_DIR && [320, 390, 768, 1536].includes(width)) await summary.screenshot({
       path: path.join(process.env.OPENUI_SCREENSHOT_DIR, 'all-' + sample.name.replace(' ', '-') + '-' + width + '.png'),
     });
   }
+  if (sample.signed) await checkEntries();
 });
 
 test('search, private input, back, forward and account-wide drilldown restore the right filters', async t => {
