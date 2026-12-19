@@ -7,30 +7,15 @@ machinery at them.
 """
 
 import json
-import subprocess
-import sys
-import tempfile
 import unittest
-from pathlib import Path
+from datetime import datetime
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "scripts"
-WRAPPER = SCRIPTS / "ledger"
-
-sys.path.insert(0, str(SCRIPTS))
-import ledger_voice  # noqa: E402
-from ledger_advice import build_advice  # noqa: E402
-
-
-def ledger_path(cwd):
-    return Path(cwd) / "data" / "ledgers" / "default" / "ledger.json"
-
-
-def run(*args, cwd, check=True):
-    result = subprocess.run([str(WRAPPER), *args], cwd=str(cwd), text=True, capture_output=True)
-    if check and result.returncode != 0:
-        raise AssertionError(f"command failed: {result.args}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}")
-    return result
+from sqlite_entry_case import LedgerCase, account, purchase
+from ledger_core.domain.metrics import summarize
+from ledger_core.services.analysis import resolve_period
+import ledger_brief
+import ledger_voice
+from ledger_advice import build_advice
 
 
 class VoiceFormattingTest(unittest.TestCase):
@@ -140,53 +125,75 @@ class AdviceTest(unittest.TestCase):
             self.assertNotEqual(str(evidence.get("merchant")), "美团")
 
 
-class BriefAndDigestTest(unittest.TestCase):
-    def _seed(self, tmp, rows, opening=3000):
-        run("init", cwd=tmp)
-        run("account", "update", "--id", "acc_wechat", "--opening", str(opening), cwd=tmp)
-        for text in rows:
-            run("add", "--text", text, "--allow-duplicate", cwd=tmp)
+class BriefAndDigestTest(LedgerCase):
+    """The retired brief/digest CLI's prose is still testable via the pure renderers."""
+
+    def _month(self, *expenses, last=False):
+        self.save("account", account("W", type="wechat", opening_cents=300000))
+        if expenses:
+            self.record(*(purchase(str(amount), occurred_at=f"2032-11-{day:02}", account_id="W",
+                                   merchant=merchant, category=category)
+                          for day, (merchant, category, amount) in enumerate(expenses, 1)))
+        period = resolve_period(range_name="last-month" if last else "this-month", now=datetime(2032, 11, 30))
+        bounds = ("--start", period["start"], "--end", "2032-11-01" if last else "2032-12-01")
+        result = self.cli("query", "--view", "transactions", *bounds, "--report", "period.json")
+        report = json.loads((self.root / "reports" / "period.json").read_text())
+        self.assertEqual(report, result)
+        self.assertEqual(report["revision"], self.revision)
+        # Project the selected simple expenses into the retained formatters' units.
+        rows = [dict(r, type=r["kind"], amount=r["cents"] / 100, occurred_at=r["day"])
+                for r in report["data"]["rows"]]
+        summary = summarize(rows, period)
+        self.assertEqual(summary["totals"]["expense"] * 100, self.query("summary", *bounds)["totals"]["expense"])
+        return summary, {"transactions": rows}
 
     def test_brief_reads_as_prose_with_an_opinion(self):
-        rows = ["美团外卖45", "美团外卖52", "美团外卖48", "美团外卖40", "星巴克38", "地铁6", "超市120"]
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, rows)
-            out = run("brief", cwd=tmp).stdout
-            self.assertIn("本月支出", out)
-            # A table would not say what the month was mostly about.
-            self.assertTrue("外卖" in out or "餐饮" in out, out)
+        summary, ledger = self._month(*[("美团", "外卖", n) for n in (45, 52, 48, 40)],
+                                      ("星巴克", "咖啡", 38), ("地铁", "交通", 6), ("超市", "日用", 120))
+        out = "\n".join(ledger_brief.render_brief(summary, ledger, "CNY", [], []))
+        self.assertIn("本月支出 ¥349.00", out)
+        self.assertIn("最多是外卖 ¥185.00", out)
 
     def test_digest_has_no_commands_or_schema_words(self):
-        rows = ["星巴克38", "美团外卖45", "打车26，公司报销"]
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, rows)
-            out = run("digest", cwd=tmp).stdout
-            for banned in ("ledger ", "--id", "transaction", "tx_"):
-                self.assertNotIn(banned, out, f"digest leaked {banned!r}:\n{out}")
-            self.assertIn("账单", out)
+        summary, ledger = self._month(("星巴克", "咖啡", 38), ("美团", "外卖", 45))
+        # A pending reimbursement belongs in the review text, not in spending.
+        pending = dict(priority=0, say="打车26，公司报销待核", command="ledger review --id tx_pending")
+        out = "\n".join(ledger_brief.digest(summary, ledger, "CNY", [], [pending]))
+        for banned in ("ledger ", "--id", "transaction", "tx_"):
+            self.assertNotIn(banned, out, f"digest leaked {banned!r}:\n{out}")
+        self.assertIn("账单", out)
+        self.assertIn("¥83.00", out)
+        self.assertIn("公司报销待核", out)
 
     def test_digest_stands_alone_when_period_is_empty(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run("init", cwd=tmp)
-            out = run("digest", "--range", "last-month", cwd=tmp).stdout
-            self.assertIn("没有记录", out)
-            # The empty message must not appear twice.
-            self.assertEqual(out.count("没有记录"), 1, out)
+        summary, ledger = self._month(("星巴克", "咖啡", 38), last=True)
+        out = "\n".join(ledger_brief.digest(summary, ledger, "CNY", [], []))
+        self.assertIn("上月", out)
+        self.assertEqual(out.count("没有记录"), 1, out)
+        self.assertNotIn("38.00", out)
 
     def test_digest_json_lists_its_lines(self):
-        rows = ["星巴克38"]
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, rows)
-            payload = json.loads(run("digest", "--json", cwd=tmp).stdout)
-            self.assertTrue(payload["lines"])
-            self.assertIn("period", payload)
+        summary, ledger = self._month(("星巴克", "咖啡", 38))
+        self.assertEqual(summary["period"]["month"], "2032-11")
+        lines = ledger_brief.digest(summary, ledger, "CNY", [], [])
+        self.assertTrue(lines)
+        self.assertEqual(lines[0], "【本月 · 账单】")
+        self.assertIn("一共花了 ¥38.00。", lines)
+        saved, = json.loads((self.root / "reports" / "period.json").read_text())["data"]["rows"]
+        self.assertEqual((saved["day"], saved["cents"]), ("2032-11-01", 3800))
+        self.assertIn("咖啡 ¥38.00", "\n".join(lines))
 
     def test_brief_json_exposes_advice(self):
-        rows = ["美团外卖45"] * 8 + ["星巴克38"]
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, rows)
-            payload = json.loads(run("brief", "--json", cwd=tmp).stdout)
-            self.assertIn("advice", payload)
+        summary, ledger = self._month(*[("美团", "外卖", 45)] * 8, ("星巴克", "咖啡", 38))
+        advice = build_advice(ledger, ledger["transactions"], summary["period"]["month"], "CNY")
+        cap = next(a for a in advice if a["kind"] == "cap_suggestion")
+        self.assertEqual((cap["evidence"]["count"], cap["evidence"]["amount"]), (8, 360))
+        before = self.snapshot()
+        lines = ledger_brief.render_brief(summary, ledger, "CNY", [], [], advice=advice)
+        self.assertIn(cap["message"], "\n".join(lines))
+        self.assertIn(cap["option"], "\n".join(lines))
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(self.query("budget")["total"], 0)
 
 
 if __name__ == "__main__":
