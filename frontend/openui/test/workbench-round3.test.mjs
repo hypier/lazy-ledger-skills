@@ -202,6 +202,83 @@ test('real all-period totals and five latest rows ignore filters and pagination,
   await expect(month(page)).toHaveValue('2026-10');
 });
 
+// A detached sign fits the viewport. Measure each amount's text fragments and both endpoints.
+async function checkAmountLines(region, expected) {
+  const amounts = await region.evaluate(root => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const results = [];
+    for (let node; (node = walker.nextNode());) {
+      for (const match of node.data.matchAll(/[+−-]?¥[\d,]+\.\d{2}/g)) {
+        const range = document.createRange();
+        const end = match.index + match[0].length;
+        range.setStart(node, match.index);
+        range.setEnd(node, end);
+        const rects = [...range.getClientRects()];
+        range.setEnd(node, match.index + 1);
+        const first = range.getBoundingClientRect().top;
+        range.setEnd(node, end);
+        range.setStart(node, end - 1);
+        const last = range.getBoundingClientRect().top;
+        const card = node.parentElement.closest('small, button, .wb-totals > div, p, td');
+        const bounds = card.getBoundingClientRect();
+        results.push({
+          text: match[0], first, last, lines: new Set(rects.map(rect => Math.round(rect.top))).size,
+          fits: bounds.left >= 0 && bounds.right <= innerWidth && card.scrollWidth <= card.clientWidth + 1 &&
+            rects.every(rect => rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1),
+        });
+      }
+    }
+    return results;
+  });
+  for (const text of expected) assert.ok(amounts.some(row => row.text === text), text);
+  assert.deepEqual(amounts.filter(row => row.lines !== 1 || row.first !== row.last || !row.fits), []);
+}
+
+const amountCases = [
+  {
+    name: 'long label', empty: false, transfer: '-¥240.00', recent: '¥12,345,678.98',
+    items: [
+      { date: '2026-11-10', account: 'acc_fixture_cash', type: 'transfer', to_account: 'acc_cash', amount: 200 },
+      { date: '2026-11-11', account: 'acc_cash', type: 'expense', category: '外食', amount: 12345678.98,
+        merchant: '较长的合成商户名称用于核对最近流水' },
+    ],
+  },
+  {
+    name: 'large transfer', empty: true, transfer: '-¥35,000.12', recent: '¥183,567.46',
+    items: [
+      { date: '2026-12-11', type: 'income', amount: 142560.92, merchant: '奖金', category: '收入' },
+      { date: '2026-12-12', type: 'expense', amount: 183567.46, merchant: '家具', category: '其他' },
+      { date: '2026-12-13', type: 'refund', amount: 1234.56, merchant: '退款', category: '其他' },
+      { date: '2026-12-14', type: 'transfer', amount: 35000.12, merchant: '调拨', to_account: 'acc_cash' },
+    ].map(item => ({ ...item, account: 'acc_bank' })),
+  },
+];
+
+for (const sample of amountCases) test('packaged all-month amounts stay on one line with a ' + sample.name, async t => {
+  const book = await startWorkbench({ empty: sample.empty });
+  t.after(book.close);
+  const page = await newPage(t, 390, book);
+  const view = await (await page.request.get(book.origin + '/api/view')).json();
+  const saved = await page.request.post(book.origin + '/api/record', { data: {
+    expected_revision: view.revision, context_token: view.write_token, operation_id: 'all-month-amounts', items: sample.items,
+  } });
+  assert.equal(saved.status(), 200, await saved.text());
+  await page.goto(book.origin + '/app');
+  await month(page).selectOption('all');
+  const summary = total(page);
+  await summary.locator('summary').click();
+  await expect(summary).toContainText('当前账面净资产');
+  await expect(summary).toContainText('净转入 ' + sample.transfer);
+  for (const width of [390, 320, 1536]) {
+    await page.setViewportSize({ width, height: width < 600 ? 844 : 1024 });
+    await checkAmountLines(summary, [sample.transfer, sample.recent]);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.OPENUI_SCREENSHOT_DIR) await summary.screenshot({
+      path: path.join(process.env.OPENUI_SCREENSHOT_DIR, 'all-' + sample.name.replace(' ', '-') + '-' + width + '.png'),
+    });
+  }
+});
+
 test('search, private input, back, forward and account-wide drilldown restore the right filters', async t => {
   const page = await newPage(t, 320);
   await page.goto(fixture.origin + '/app#accounts');

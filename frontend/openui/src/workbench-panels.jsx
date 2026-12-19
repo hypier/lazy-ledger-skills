@@ -27,7 +27,7 @@ function CurrentBalances({ view, amount, open, refresh }) {
   if (assets.error) return <p role="alert">当前资产读取失败。<button type="button" onClick={refresh}>重新载入</button></p>;
   return <div>
     <button type="button" onClick={open}>当前账面净资产 <b>{amount(assets.totals.net_assets)}</b></button>
-    <small>资产 {amount(assets.totals.assets)} · 负债 {amount(assets.totals.liabilities)}
+    <small>{amount(assets.totals.assets, '资产')} · {amount(assets.totals.liabilities, '负债')}
       {!!assets.unknown_openings?.length && ' · ' + assets.unknown_openings.length + ' 户期初未确认'}</small>
   </div>;
 }
@@ -38,7 +38,9 @@ export function AllMonths({ view, loading, singleMonth, navigate, privateMode, o
   if (loading) return <p className="wb-all-loading" role="status">正在读取全账本汇总…</p>;
   if (view?.month !== 'all') return null;
   const { by_income_member: members, totals, transfers, work, recent } = view;
-  const amount = value => privateMode ? '••••' : money(value, view.currency);
+  const amount = (value, label) => <span className="wb-amount">
+    {label && label + ' '}{privateMode ? '••••' : money(value, view.currency)}
+  </span>;
   const drill = filters => navigate('entries', { month: 'all', filters });
   const inspect = page => navigate(page, { month: singleMonth, filters: { scope: 'all' } });
   return <section className="wb-all" aria-label="全账本汇总">
@@ -63,15 +65,15 @@ export function AllMonths({ view, loading, singleMonth, navigate, privateMode, o
           <h3>成员收入</h3>
           {Object.entries(members).map(([member, value]) => <button type="button" key={member}
             onClick={() => drill({ basis: 'income', member })}>{privateMode ? '成员' : member}<b>{amount(value)}</b></button>)}
-          <small>原流水收入 {amount(view.raw_income)}，家庭收入按账本规则调整。</small>
+          <small>{amount(view.raw_income, '原流水收入')}，家庭收入按账本规则调整。</small>
         </div>
         <div>
           <button type="button" onClick={() => drill({ basis: 'transfer' })}>转账 · {transfers.count} 笔<b>{amount(transfers.total)}</b></button>
-          {transfers.account && <small>{privateMode ? '参考账户' : transfers.account.name} · 转入 {amount(transfers.inflow)}
-            {' · '}转出 {amount(transfers.outflow)} · 净转入 {amount(transfers.net)}</small>}
+          {transfers.account && <small>{privateMode ? '参考账户' : transfers.account.name} · {amount(transfers.inflow, '转入')}
+            {' · '}{amount(transfers.outflow, '转出')} · {amount(transfers.net, '净转入')}</small>}
           {work && <>
             <button type="button" onClick={() => drill({ basis: 'work' })}>工作净所得 · {work.count} 笔<b>{amount(work.net)}</b></button>
-            <small>工作收款 {amount(work.inflow)} · 净走账扣减 {amount(work.outflow)}</small>
+            <small>{amount(work.inflow, '工作收款')} · {amount(work.outflow, '净走账扣减')}</small>
           </>}
         </div>
         <div>

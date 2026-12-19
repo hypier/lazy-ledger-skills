@@ -8,11 +8,13 @@
 }
 .ll-v5 .wb-all h2 { font-size: 19px; }
 .ll-v5 .wb-all h3 { font-size: 16px; margin: 10px 0 4px; }
+.ll-v5 .wb-all .wb-amount { display: inline-block; white-space: nowrap; }
 .ll-v5 .wb-all .wb-totals {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 14px 0 4px;
+  display: flex; flex-wrap: wrap; margin: 14px 0 4px;
   background: linear-gradient(105deg, var(--v5-soft, #eaf7f2), #eff3ff); padding: 8px; border-radius: 16px;
 }
 .ll-v5 .ve-entries .wb-all .wb-totals > * {
+  flex: 1 1 25%; min-width: max-content;
   display: grid; text-align: left; justify-content: stretch; gap: 2px; padding: 10px 14px;
   color: var(--v5-muted, #59657c); font-size: 15px; font-weight: 500;
 }
@@ -25,9 +27,8 @@
 .ll-v5 .ve-entries .wb-all .wb-breakdown button {
   width: 100%; padding: 4px 0; justify-content: space-between; text-align: left; font-size: 15px;
 }
-.ll-v5 .wb-all .wb-breakdown b { color: var(--v5-ink, #151b2b); text-align: right; }
+.ll-v5 .wb-all .wb-breakdown b { flex: none; color: var(--v5-ink, #151b2b); text-align: right; }
 @media (max-width: 800px) {
-  .ll-v5 .wb-all .wb-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ll-v5 .ve-entries .wb-all .wb-totals > * { padding: 8px; }
+  .ll-v5 .ve-entries .wb-all .wb-totals > * { flex-basis: 50%; padding: 8px; }
   .ll-v5 .wb-all .wb-breakdown { grid-template-columns: 1fr; gap: 14px; }
 }
