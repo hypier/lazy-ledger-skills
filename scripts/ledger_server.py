@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from ledger_core.adapters import commands
 from ledger_core.services import analysis
+from ledger_core.services import business
 from ledger_core.services import common
 from ledger_core.services import habits
 from ledger_core.services import interpretation
@@ -42,8 +43,12 @@ WORKBENCH_HTML = """<!doctype html><html lang="zh-CN"><head>
 WORKBENCH_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                     "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
                     "form-action 'none'; frame-ancestors 'none'")
-TRANSACTION_EDITS = {"amount", "type", "category", "merchant", "note", "date", "occurred_at",
-                     "method", "account", "to_account", "excluded_from_totals"}
+TRANSACTION_EDITS = business.TX_FIELDS
+BUSINESS_GET = {"/api/" + action.replace("_", "-"): action for action in business.READS - {"group", "summary"}}
+BUSINESS_POST = {"/api/record": "record", "/api/record/resume": "resume", "/api/undo": "undo",
+                 "/api/group": "group", "/api/import": "import", "/api/rules": "set_rule"}
+LEGACY_SUMMARY = {"month", "range", "start", "end", "query", "type", "category", "method", "account", "compare"}
+REQUEST_FIELDS = business.GUARDS | {"request_id", "write_token"}
 
 
 def _read_json(handler):
@@ -242,6 +247,26 @@ def make_handler(ledger_path):
                 return None
             return revision
 
+        def _business(self, action, body, *, identity=None):
+            if not self._workbench_origin():
+                return _send(self, 403, {"error": "forbidden_origin"})
+            if not isinstance(body, dict):
+                return _send(self, 400, {"error": "invalid_json"})
+            if identity is not None:
+                if "id" in body:
+                    return _send(self, 400, {"error": "unsupported_fields"})
+                body["id"] = unquote(identity)
+            for alias, key in (("request_id", "operation_id"), ("write_token", "context_token")):
+                if alias in body and action in business.WRITES:
+                    if key in body:
+                        return _send(self, 400, {"error": "conflicting_request_fields"})
+                    body[key] = body.pop(alias)
+            try:
+                result = business.execute(ledger_path, action, body, require_context=True)
+            except business.RequestError as exc:
+                return _send(self, exc.status, exc.payload)
+            return _send(self, 200, result)
+
         def _workbench_read(self, path, query):
             if not self._workbench_origin():
                 return _send(self, 403, {"error": "forbidden_origin"})
@@ -290,8 +315,12 @@ def make_handler(ledger_path):
         def do_GET(self):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
-            query = {key: values if path in WORKBENCH_ANALYSIS and key in {"include", "exclude"} else values[-1]
+            query = {key: values if key in {"include", "exclude"} else values[-1]
                      for key, values in parse_qs(parsed.query).items()}
+            if path in BUSINESS_GET:
+                return self._business(BUSINESS_GET[path], query)
+            if path == "/api/summary" and query.keys() - LEGACY_SUMMARY:
+                return self._business("summary", query)
             if path in {"/app", "/api/workbench"} or path in WORKBENCH_ANALYSIS or path in WORKBENCH_ASSETS:
                 return self._workbench_read(path, query)
             if path in {"/", "/settings"}:
@@ -365,6 +394,12 @@ def make_handler(ledger_path):
             except (json.JSONDecodeError, ValueError):
                 _send(self, 400, {"error": "invalid_json"})
                 return
+            if path in BUSINESS_POST:
+                return self._business(BUSINESS_POST[path], body)
+            if not isinstance(body, dict):
+                return _send(self, 400, {"error": "invalid_json"})
+            if path in {"/api/accounts", "/api/budgets"} and body.keys() & REQUEST_FIELDS:
+                return self._business("add_account" if path.endswith("/accounts") else "set_budget", body)
             if path == "/api/parse":
                 text = (body.get("text") or "").strip()
                 if not text:
@@ -516,7 +551,15 @@ def make_handler(ledger_path):
             except (json.JSONDecodeError, ValueError):
                 _send(self, 400, {"error": "invalid_json"})
                 return
+            if not isinstance(body, dict):
+                return _send(self, 400, {"error": "invalid_json"})
+            if len(parts) == 3 and parts[:2] == ["api", "transactions"] and body.keys() & REQUEST_FIELDS:
+                return self._business("update", body, identity=parts[2])
+            if len(parts) == 3 and parts[:2] == ["api", "accounts"] and body.keys() & REQUEST_FIELDS:
+                return self._business("update_account", body, identity=parts[2])
             if len(parts) == 4 and parts[:3] == ["api", "workbench", "transactions"]:
+                if body.keys() & (REQUEST_FIELDS - {"expected_revision"}):
+                    return self._business("update", body, identity=parts[3])
                 if not self._workbench_origin():
                     return _send(self, 403, {"error": "forbidden_origin"})
                 if not isinstance(body, dict):
@@ -585,11 +628,14 @@ def make_handler(ledger_path):
                 return
             parsed = urlparse(self.path)
             parts = [part for part in parsed.path.split("/") if part]
-            if len(parts) == 3 and parts[0] == "api" and parts[1] == "transactions":
-                args = SimpleNamespace(ledger=str(ledger_path), id=parts[2], yes=True)
-                status, payload = _invoke(commands.delete_command, args)
-                _send(self, status, payload)
-                return
+            if parts[:-1] in (["api", "transactions"], ["api", "workbench", "transactions"]):
+                if not self._workbench_origin():
+                    return _send(self, 403, {"error": "forbidden_origin"})
+                try:
+                    body = _read_json(self)
+                except ValueError:
+                    return _send(self, 400, {"error": "invalid_json"})
+                return self._business("delete", body, identity=parts[-1])
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "budgets":
                 args = SimpleNamespace(ledger=str(ledger_path), id=parts[2])
                 status, payload = _invoke(commands.budget_delete_command, args)

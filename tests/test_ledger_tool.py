@@ -800,9 +800,14 @@ class LiveServerTest(unittest.TestCase):
                 self.assertEqual(updated["amount"], 40.0)
                 self.assertEqual(updated["category"], "下午茶")
 
+                with urllib.request.urlopen(base + "/api/workbench", timeout=5) as resp:
+                    context = json.load(resp)
                 delete_req = urllib.request.Request(
                     base + f"/api/transactions/{tx_id}",
                     method="DELETE",
+                    headers={"Content-Type": "application/json"},
+                    data=json.dumps({"expected_revision": context["revision"], "context_token": context["write_token"],
+                                     "operation_id": "test-delete", "confirm": True}).encode(),
                 )
                 urllib.request.urlopen(delete_req, timeout=5).close()
                 with urllib.request.urlopen(base + "/api/ledger", timeout=5) as resp:

@@ -38,14 +38,35 @@ clear items. Do not turn hypothetical examples, quoted amounts or discussion of
 how to book something into transactions. A factual answer to a pending question
 may complete an already-authorized correction; keep its original scope.
 
-## Start with shared context
+## Use one local request for ordinary tasks
+
+When the selected ledger is already known, send the authorized events as one
+JSON object to `scripts/ledger request` on stdin. The same service handles
+filtered lookups, summaries, grouping and basic checks. It loads the selected
+ledger, confirmed profile and runtime. Do not read the whole ledger or invoke
+an extra context command for a straightforward new entry or lookup.
+
+```json
+{"action":"record","operation_id":"unique-request-id","original":"昨天现金打车36","items":[{"date":"昨天","note":"打车","amount":36,"category":"交通","method":"cash"}]}
+```
+
+Use a fresh ID per authorized write. Preserve the original request for retries.
+Use the receipt's `added`, `batch_totals`, `balances`, `pending` and `history`.
+Ask about ambiguous accounts or directions before saving. Treat `queued` as a
+durable local write awaiting its Git snapshot. See [request.md](references/request.md)
+for guards, errors, other actions and HTTP mappings. The program handles dates,
+confirmed rules, validation, money and persistence. Use AI for intent, ambiguity
+and explanation. Keep ledger data local.
+
+## Start reviewed work with shared context
 
 Resolve the installed skill directory from this file; use its `scripts/ledger`
 entry point. `ledger which` reports the resolved ledger and interpreter.
 `LAZY_LEDGER_FILE` selects a ledger; `LAZY_LEDGER_HOME` selects the data root.
 Keep personal runtime files outside the installed skill when possible.
 
-Before every task:
+For an unknown ledger, a prior receipt, a rule change, a reviewed action or
+the legacy commands, use the following procedure.
 
 1. Run `ledger context --task record|import|budget|analyze|report|audit`.
 2. For routine recording, read `profile` and `profile_notes` in that response.
@@ -92,14 +113,14 @@ All roles share [ledger-schema.md](references/ledger-schema.md),
 - Record a clear request immediately. Missing amount requires clarification
   unless an active user-confirmed fixed-price rule applies. Unknown account
   may stay unassigned. Transfers require two known accounts.
-- Submit already understood events in one `record --items` call with the
-  original evidence, revision, context token, unique operation ID,
-  `--background-history --json`. If some independent purchases or ordinary
+- Submit already understood events in one `request` with `action="record"`,
+  `items`, original evidence and a unique operation ID. Include the version
+  and token when using a prior view. If some independent purchases or ordinary
   income lack only amounts, keep their positions with `amount: null` and use
-  `--save-clear`. Ask only for the missing facts. Keep related events together.
+  `save_clear=true`. Ask only for the missing facts. Keep related events together.
   Retry identical requests with the same ID. Check [record.md](references/record.md).
 - Keep the successful receipt for “刚才那笔”. Match pending amounts against
-  `pending_entries` in fresh record context. Use `--resume-operation` with the
+  `pending_entries` in fresh record context. Use `action="resume"` and `resume_operation` with the
   original receipt ID and a new write ID. Never resubmit completed lines.
   Ask which row if the reference is ambiguous.
 - Correct a transaction without turning the correction into a lasting habit.

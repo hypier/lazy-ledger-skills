@@ -163,6 +163,8 @@ def match_habit(ledger, text, merchant=None):
     if not ranked:
         return None
     ranked.sort(key=lambda item: item[0], reverse=True)
+    if getattr(ledger, "strict_accounts", False) and len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+        raise ValueError("rule_confirmation_required")
     return ranked[0][1]
 
 

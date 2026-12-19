@@ -56,6 +56,13 @@ def load(path, currency="CNY", create=True, *, read_only=False, current_only=Fal
         ledger.current_only = current_only
         profile.attach(ledger, path)
         runtime.attach(ledger, path)
+        if not current_only and ledger.pop("review_pending", False):
+            # A compact write invalidated derived projections, not user decisions.
+            # The token above still covers the exact persisted document.
+            from ..services.inspections import build_review_queue
+            from ..services.habits import refresh_usage_profile
+            ledger["review_queue"] = build_review_queue(ledger, include_handled=True)
+            refresh_usage_profile(ledger)
         return ledger
     if path.exists() or (profile.runtime_dir(path) / "pending.json").exists():
         with ledger_lock(path):
@@ -122,21 +129,29 @@ def save(path, ledger):
             bundle["profile"] = document
         from ..services import history
         config = history.settings(path)
-        deferred = (daily and getattr(ledger, "background_history", False)
-                    and config["mode"] != "off" and config.get("sync") != "after-write"
-                    and (document is not None or profile.profile_path(path).is_file()))
-        committed = transaction.commit(path, bundle, current_only=daily, defer_snapshot=deferred)
+        background = daily and getattr(ledger, "background_history", False) and config.get("sync") != "after-write"
+        queued = ((background or getattr(ledger, "durable_history", False)) and config["mode"] != "off"
+                  and (document is not None or profile.profile_path(path).is_file()))
+        committed = transaction.commit(path, bundle, current_only=daily, defer_snapshot=queued)
         if hasattr(ledger, "read_token"):
             if daily:
                 ledger.file_digest = ledger.read_token = hashlib.sha256(path.read_bytes()).hexdigest()
             else:
                 ledger.read_token = fingerprint(ledger)
-            profile.attach(ledger, path)
-            runtime.attach(ledger, path)
+            if daily and document is None:
+                # document() and updated_document() rechecked the files' digests.
+                ledger.runtime_token = hashlib.sha256(runtime_document.encode()).hexdigest()
+            else:
+                profile.attach(ledger, path)
+                runtime.attach(ledger, path)
         try:
-            if deferred:
+            if queued and background:
                 history.start_worker(path)
                 status = {"state": "queued", "revision": ledger["revision"], "remote_synced": False}
+            elif queued:
+                status = history.drain(path)
+                if status["state"] == "empty":  # An older worker already drained this revision.
+                    status = history.record(path, committed=committed)
             else:
                 status = history.record(path, committed=committed)
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:

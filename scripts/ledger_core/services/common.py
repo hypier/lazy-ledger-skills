@@ -204,6 +204,16 @@ def find_account(ledger, value):
         return None
     needle = str(value).strip()
     accounts = ensure_accounts(ledger or {})
+    if getattr(ledger, "strict_accounts", False):
+        visible = visible_accounts(ledger)
+        exact = [a for a in visible if needle in (a.get("id"), a.get("name"))]
+        kind = ACCOUNT_ALIASES.get(needle) or (needle if needle in VALID_ACCOUNT_TYPES else None)
+        matches = [a for a in visible if kind and a.get("type") == kind]
+        if len(exact) == 1 and (exact[0]["id"] == needle or not kind or matches == exact):
+            return exact[0]
+        if exact or len(matches) != 1:
+            raise ValueError("account_confirmation_required")
+        return matches[0]
     for account in accounts:
         if isinstance(account, dict) and (account.get("id") == needle or account.get("name") == needle):
             return account
@@ -220,6 +230,11 @@ def account_for_method(ledger, method):
     account_type = METHOD_TO_ACCOUNT_TYPE.get(method)
     if not account_type:
         return None
+    if getattr(ledger, "strict_accounts", False):
+        matches = [a for a in visible_accounts(ledger) if a.get("type") == account_type]
+        if len(matches) != 1:
+            raise ValueError("account_confirmation_required")
+        return matches[0]
     for account in visible_accounts(ledger or {}):
         if account.get("type") == account_type:
             return account
@@ -274,6 +289,9 @@ def apply_account_fields(proposal, ledger, *, infer_route=True, use_default=True
     route = infer_transfer_route(proposal.get("note") or "") if infer_route else None
     if route:
         source_name, dest_name = route
+        if (getattr(ledger, "strict_accounts", False) and "提现" in proposal["note"]
+                and dest_name not in proposal["note"]):
+            raise ValueError("transfer_accounts_required")
         proposal["type"] = "transfer"
         if proposal.get("category") in (None, "其他"):
             proposal["category"] = "转账"
@@ -300,7 +318,8 @@ def apply_account_fields(proposal, ledger, *, infer_route=True, use_default=True
         raise SystemExit(f"Unknown account: {explicit}. Available: {account_names(ledger)}")
     if use_default and not account and proposal.get("method"):
         account = account_for_method(ledger, proposal.get("method"))
-    if use_default and not account and not explicit:
+    if (use_default and not account and not explicit
+            and not (getattr(ledger, "strict_accounts", False) and proposal.get("method"))):
         account = default_account(ledger) if proposal.get("type") != "transfer" else None
     explicit_dest = proposal.get("to_account_id") or proposal.get("to_account")
     dest = find_account(ledger, explicit_dest)
@@ -324,7 +343,7 @@ def load_ledger(path, currency="CNY", create=True, *, current_only=False, read_o
         raise SystemExit(f"Cannot load ledger: {exc}") from exc
 
 
-def save_ledger(path, ledger):
+def save_ledger(path, ledger, *, defer_analysis=False):
     try:
         if not isinstance(ledger, repository.Ledger):
             ledger = repository.Ledger(ledger)
@@ -332,8 +351,14 @@ def save_ledger(path, ledger):
         validate(ledger)
         if _operation.get():
             ledger.operation = _operation.get()
-        from .inspections import build_review_queue
-        ledger['review_queue'] = build_review_queue(ledger, include_handled=True)
+        if defer_analysis:
+            # Preserve decisions. Readers reconcile them against current evidence.
+            ledger["review_pending"] = True
+            ledger["preferences"].pop("usage_profile", None)
+        else:
+            from .inspections import build_review_queue
+            ledger['review_queue'] = build_review_queue(ledger, include_handled=True)
+            ledger.pop("review_pending", None)
         repository.save(path, ledger)
         status = getattr(ledger, "history_status", {})
         if status.get("state") == "pending":

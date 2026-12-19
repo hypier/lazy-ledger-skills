@@ -8,7 +8,7 @@
 
 | 要做的事 | 入口 | 结果 |
 |---|---|---|
-| 记一笔或一组 | 工作台「记一笔」或 [`record --items`](references/record.md) | 逐笔校验、一次提交，返回金额、余额及快照状态 |
+| 记一笔或一组 | 工作台「记一笔」或 [`request`](references/request.md) | 逐笔校验、一次提交，返回金额、余额及快照状态 |
 | 一组里有几笔忘了金额 | 工作台「记一笔」或 [`record --save-clear`](references/record.md) | 先记独立、明确的几笔。刷新后仍可逐笔补金额，或明确跳过 |
 | 检查已有账目 | 工作台「对账」或 `scripts/ledger checkup` | 优先展示三类待核问题，包括有依据的账单差异和余额差异。加 `--details` 查看相关流水 |
 | 归集出差支出 | 「对账」里的「临时归集」或 `scripts/ledger group` | 从行程、地点、商户等线索找候选，只统计已确认的流水，分列垫付和待收回金额 |
@@ -35,8 +35,7 @@
 ```sh
 export LAZY_LEDGER_FILE=/path/to/personal/ledger.json
 scripts/ledger init --git-mode undecided
-scripts/ledger context --task record
-scripts/ledger record --text "午饭28" --operation-id unique-request-id
+scripts/ledger request --input '{"action":"record","operation_id":"unique-request-id","items":[{"note":"午饭","amount":28,"category":"餐饮","type":"expense"}]}'
 scripts/ledger open
 scripts/ledger show --range this-month
 scripts/ledger report build --start 2026-10-01 --end 2026-10-31 --archive
@@ -44,6 +43,8 @@ scripts/ledger report build --start 2026-10-01 --end 2026-10-31 --format openui 
 ```
 
 账本使用 `<文件名主体>-runtime/` 隔离画像、能力、报告和本机设置；建议放在 skill 安装目录之外。未决定 Git 模式时照常记账，不初始化历史或上传。
+
+在已选定的账本上，简单记账和查询可直接发一次本地请求。已有上下文的修改、补记、删除、撤销和规则变更需要携带版本及令牌。旧的 `DELETE /api/transactions/{id}` 也要求带确认的 JSON 请求体，调用方迁移方式见[本地请求接口](references/request.md)。
 
 AI 生成入口为 `report ui-spec` → 冻结报告 → `report data` → AI 编写源码 → `report validate` → `report compose`。支持 `--openui` 或 `--html-source`；`--replace` 可更新独立预览，`--archive` 保存源码和不可变快照。旧 `--layout` 入口保留兼容。AI OpenUI 校验需要 Node.js 18+，安装版无需 npm；HTML 的内容含义仍需 AI 核对。`report watch` 可监听源码，校验通过后自动更新本地预览，失败时保留上一版并输出诊断；不接管 IDE 的逐 token 输出。具体命令见 [生成式展示](references/generative-ui.md)。
 

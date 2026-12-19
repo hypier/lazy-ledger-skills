@@ -6,7 +6,7 @@ Read [bookkeeping-rules.md](bookkeeping-rules.md) for field inference and [habit
 
 | Input | Action |
 |---|---|
-| One or more events already understood, including different accounts and dates | One `record --items` with the current context token |
+| One or more understood events on the selected book, including different accounts and dates | One [request](request.md) with `action="record"` and `items` |
 | Simple text needing parser rules | `record --json --text` |
 | A missing amount in an otherwise clear group of independent purchases or ordinary income | `record --save-clear` with all original lines |
 | Follow-up amount or a correction to an unchanged ordinary row in the same receipt | `record --resume-operation` with answers or corrections |
@@ -20,9 +20,9 @@ Read [bookkeeping-rules.md](bookkeeping-rules.md) for field inference and [habit
 | Official statement or cross-source import | Follow [reconcile-imports.md](reconcile-imports.md) |
 | Correction or deletion | Find the existing row, then update/delete by ID |
 
-## Add Or Preview
+## Add Or Preview With The Legacy CLI
 
-For a direct write, read `revision` and `write_token` from the same
+For the versioned `record --items` command, read `revision` and `write_token` from the same
 `context --task record` response. Use a fresh request ID. Apply the current
 explicit facts before consulting active scoped rules. Pass only the events
 the user has authorized, one per array element. The core validates them and

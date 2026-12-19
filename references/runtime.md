@@ -1,6 +1,8 @@
 # Runtime context and controlled evolution
 
-Every role starts with `context --task ...`. It includes ledger identity, revision,
+The [local request service](request.md) loads the required context internally
+for simple new entries and queries. For reviewed work, start with
+`context --task ...`. It includes ledger identity, revision,
 schema and semantics versions, profile and capability tokens, coverage, extension
 summaries and local Git status. Reload after relevant changes. Context does not
 load converter source into every task. `schema show` exposes the full manifest.

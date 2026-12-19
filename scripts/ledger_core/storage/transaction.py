@@ -80,7 +80,13 @@ def commit(path, bundle, *, current_only=False, defer_snapshot=False):
             value = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
         bundle = {**bundle, "ledger": value}
     if defer_snapshot:
-        bundle["snapshot_profile"] = bundle["profile"] if "profile" in bundle else profile_path(path).read_text(encoding="utf-8")
+        if "profile" in bundle:
+            bundle["snapshot_profile"] = bundle["profile"]
+        elif current_only and getattr(ledger, "profile_token", None):
+            # Queue the same verified profile that supplied the transaction rules.
+            bundle["snapshot_profile"] = ledger.profile_text
+        else:
+            bundle["snapshot_profile"] = profile_path(path).read_text(encoding="utf-8")
     atomic_write_json(journal, bundle)
     if current_only:
         return _install(path, journal, bundle, ledger)

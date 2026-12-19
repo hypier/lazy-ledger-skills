@@ -10,7 +10,7 @@ from ..storage.documents import ledger_lock
 
 
 def context(path, task):
-    ledger = repository.load(path, create=False, read_only=True)
+    ledger = repository.load(path, create=False, read_only=True, current_only=task == "record")
     result = {"ledger_id": ledger.get("ledger_id"), "revision": ledger["revision"],
             "schema_version": ledger["schema_version"], "task": task,
             "profile": ledger.profile, "profile_path": str(profile.profile_path(path).resolve()),

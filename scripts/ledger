@@ -36,7 +36,7 @@ usage() {
 Usage: ledger <command> [options]
 
 Commands are forwarded to the matching script:
-  <any ledger_tool subcommand>   record add parse update delete show summary bill list
+  <any ledger_tool subcommand>   request record add parse update delete show summary bill list
                                  checkup group month-check context history
                                  recent find prefer habit account budget doctor
                                  import-tsv export backup render serve init

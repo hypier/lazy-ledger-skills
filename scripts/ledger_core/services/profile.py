@@ -126,6 +126,13 @@ def confirmed_fields(ledger):
 
 
 def updated_document(ledger, path):
+    if (getattr(ledger, "current_only", False) and ledger.profile_token is not None
+            and confirmed_fields(ledger) == ledger.profile_cache):
+        target = profile_path(path)
+        token = digest(target.read_text(encoding="utf-8")) if target.exists() else None
+        if token != ledger.profile_token:
+            raise ValueError("User profile changed; reload the context before writing")
+        return None
     current, token, text = read(path)
     if token != getattr(ledger, "profile_token", token):
         raise ValueError("User profile changed; reload the context before writing")

@@ -42,7 +42,7 @@ def source_key(source):
 
 
 def parse_file(filename, *, provider=None, currency="CNY"):
-    raw = Path(filename).read_bytes()
+    raw = filename if isinstance(filename, bytes) else Path(filename).read_bytes()
     if len(raw) > 20 * 1024 * 1024:
         raise ValueError("Statement exceeds 20 MiB; split at source boundaries")
     for encoding in ("utf-8-sig", "gb18030"):
@@ -151,7 +151,7 @@ def parse_file(filename, *, provider=None, currency="CNY"):
         match = re.search(label + r"[：:]\s*\d+\s*笔\s*[，,]?\s*([\d,.]+)\s*元", header)
         if match:
             declared_totals[kind] = float(decimal_amount(match.group(1).replace(",", "")))
-    return {"version": 1, "file_hash": file_hash, "filename": Path(filename).name, "provider": provider,
+    return {"version": 1, "file_hash": file_hash, "filename": "statement" if isinstance(filename, bytes) else Path(filename).name, "provider": provider,
             "rows": rows, "errors": errors, "declared_count": int(declared_count.group(1)) if declared_count else None,
             "declared_totals": declared_totals}
 
@@ -197,6 +197,21 @@ def _bind_accounts(ledger, item, account, existing):
 
 def prepare(path, filename, *, provider=None, account=None, expected_count=None, expected_total=None, links=None, distinct=None, confirmed_image=False):
     ledger = repository.load(path, create=False)
+    report, operations = reconcile(ledger, filename, provider=provider, account=account, expected_count=expected_count,
+                                   expected_total=expected_total, links=links, distinct=distinct, confirmed_image=confirmed_image)
+    source = report["source"]
+    if report["ready"]:
+        report["proposal"] = proposals.prepare(path, {"reason": "Import " + source["filename"], "operations": operations,
+                                                       "evidence": {"file_hash": source["file_hash"], "provider": source["provider"]}},
+                                                expected_context=proposals.context_token(ledger))
+    target = runtime_dir(path) / "work" / "imports" / (source["file_hash"] + ".json")
+    atomic_write_json(target, report)
+    return report
+
+
+def reconcile(ledger, filename, *, provider=None, account=None, expected_count=None, expected_total=None,
+              links=None, distinct=None, confirmed_image=False):
+    """Plan an import using existing source identities and the selected statement controls."""
     source = parse_file(filename, provider=provider, currency=ledger["currency"])
     links, distinct = links or {}, set(distinct or [])
     seen, conflicts = {}, set()
@@ -268,6 +283,10 @@ def prepare(path, filename, *, provider=None, account=None, expected_count=None,
         if candidates and str(line) not in distinct:
             review.append({"line": line, "reason": "Possible overlapping source; link or mark as a distinct purchase", "candidates": candidates})
             continue
+        if isinstance(filename, bytes) and not row.get("id"):
+            # The same preview and apply must name the same source row.
+            key = repository.fingerprint([ledger["ledger_id"], source["file_hash"], line])
+            row["id"] = "tx_" + row["occurred_at"][:10].replace("-", "") + "_" + key[:20]
         row = proposals.normalize_row(ledger, row)
         operations.append({"action": "add", "after": row})
         seen[source_key(evidence)] = row
@@ -312,12 +331,7 @@ def prepare(path, filename, *, provider=None, account=None, expected_count=None,
                 "reconciliation": evidence,
                 "source_total": total, "coverage": {"min": min((r["candidate"]["occurred_at"] for r in source["rows"]), default=None), "max": max((r["candidate"]["occurred_at"] for r in source["rows"]), default=None)},
                 "completeness": "source_totals_checked" if expected_count is not None or source["declared_totals"] or expected_total is not None else "rows_only"}})
-        report["proposal"] = proposals.prepare(path, {"reason": "Import " + source["filename"], "operations": operations,
-                                                       "evidence": {"file_hash": source["file_hash"], "provider": source["provider"]}},
-                                                expected_context=proposals.context_token(ledger))
-    target = runtime_dir(path) / "work" / "imports" / (source["file_hash"] + ".json")
-    atomic_write_json(target, report)
-    return report
+    return report, operations
 
 
 def import_legacy(path, filename, *, currency=None, allow_duplicate=False, confirmed_image=False):

@@ -211,11 +211,12 @@ def answer_id(ledger, parent, line, when):
 
 
 def batch_totals(ledger, added, parent=None):
+    if not parent:
+        return reporting_basis.apply(summarize(added), added, getattr(ledger, "profile", {}))["totals"]
     ids = {row["id"] for row in added}
-    if parent:
-        for key, result in _receipts(ledger).items():
-            if key == parent or result.get("continued_from") == parent:
-                ids.update(tx["id"] for tx in result["added"])
+    for key, result in _receipts(ledger).items():
+        if key == parent or result.get("continued_from") == parent:
+            ids.update(tx["id"] for tx in result["added"])
     ids = {ledger.get("identity_aliases", {}).get(key, key) for key in ids}
     rows = [tx for tx in ledger["transactions"] if tx["id"] in ids]
     return reporting_basis.apply(summarize(rows), rows, getattr(ledger, "profile", {}))["totals"]

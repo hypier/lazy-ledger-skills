@@ -105,6 +105,15 @@ def prepare(path, request, *, persist=True, expected_context=None):
     ledger = repository.load(path, create=False)
     if expected_context is not None and context_token(ledger) != expected_context:
         raise ValueError("Context changed while preparing the proposal")
+    proposal = stage(ledger, request)
+    if persist:
+        target = runtime_dir(path) / "work" / "proposals" / (proposal["id"] + ".json")
+        atomic_write_json(target, proposal)
+    return proposal
+
+
+def stage(ledger, request):
+    """Normalize and validate operations on a private snapshot before saving."""
     if not isinstance(request.get("reason"), str) or not request["reason"].strip():
         raise ValueError("A proposal needs a reason")
     operations = []
@@ -152,9 +161,6 @@ def prepare(path, request, *, persist=True, expected_context=None):
     if request.get("undo_of") and (skipped := _skipped_lines(ledger, request["undo_of"])):
         proposal["preview"]["reopen_skipped_lines"] = skipped
     proposal["digest"] = repository.fingerprint(proposal)
-    if persist:
-        target = runtime_dir(path) / "work" / "proposals" / (proposal["id"] + ".json")
-        atomic_write_json(target, proposal)
     return proposal
 
 
@@ -220,7 +226,16 @@ def commit(path, proposal, *, receipt_details=False):
 
 def undo(path, operation_id, *, apply=False):
     ledger = repository.load(path, create=False)
-    change = next((c for c in ledger.get("changes", []) if c.get("id") == operation_id), None)
+    operations = reversal(ledger, operation_id)
+    proposal = prepare(path, {"reason": "Undo operation " + operation_id, "undo_of": operation_id, "operations": operations})
+    return commit(path, proposal) if apply else proposal
+
+
+def reversal(ledger, operation_id):
+    matches = [c for c in ledger.get("changes", []) if c.get("id") == operation_id]
+    if len(matches) > 1:
+        raise ValueError("Ambiguous operation ID")
+    change = matches[0] if matches else None
     if not change or not (change.get("changes") or _skipped_lines(ledger, operation_id)):
         raise ValueError("No row change to undo for that operation")
     if any(c.get("undo_of") == operation_id for c in ledger.get("changes", [])):
@@ -233,5 +248,6 @@ def undo(path, operation_id, *, apply=False):
         action = "delete" if delta["before"] is None else "add" if delta["after"] is None else "update"
         operations.append({"action": action, "collection": delta["collection"], "id": delta["id"],
                            "before": current, "after": delta["before"]})
-    proposal = prepare(path, {"reason": "Undo operation " + operation_id, "undo_of": operation_id, "operations": operations})
-    return commit(path, proposal) if apply else proposal
+        if action == "update":
+            operations[-1]["unset"] = sorted(current.keys() - delta["before"].keys())
+    return operations
