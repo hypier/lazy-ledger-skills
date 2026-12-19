@@ -3,6 +3,8 @@
 This module has no dependency on the converter or the new runtime. Compare all
 underlying keys as well as totals, so offsetting errors cannot pass.
 """
+from __future__ import annotations
+
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 from decimal import Decimal

@@ -28,8 +28,10 @@ from datetime import date, timedelta
 import json
 import re
 import sqlite3
+import sys
 
 from . import funds
+from .errors import sqlite_failure
 
 
 _VIEWS = {"transactions", "summary", "accounts", "members", "work_funds", "budget", "reconcile"}
@@ -362,9 +364,7 @@ def query(conn, filters):
         revision = conn.execute("SELECT COALESCE(MAX(revision),0) FROM operations").fetchone()[0]
         return {"revision": revision, "data": _read(conn, f)}
     except sqlite3.Error as error:
-        if getattr(error, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            raise ValueError("busy", {}) from None
-        raise ValueError("invalid_request", {}) from None
+        raise ValueError(sqlite_failure(error), {}) from None
     finally:
         if own and conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -378,6 +378,17 @@ _FUNCTIONS = {
     "lag", "lead", "length", "like", "lower", "ltrim", "max", "min", "nullif", "rank", "replace",
     "round", "row_number", "rtrim", "strftime", "substr", "sum", "time", "total", "trim", "upper",
 }
+
+
+def _idle_reader(action, name, value, database, source):
+    """Python <3.11 cannot uninstall an authorizer. Permit normal internal reads
+    between calls. Every caller-supplied statement still uses authorize below.
+    """
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA and value is None and name in ("query_only", "database_list", "function_list"):
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
 
 
 def read_sql(conn, sql, params=()):
@@ -419,8 +430,12 @@ def read_sql(conn, sql, params=()):
                 raise ValueError("invalid_request", {})
             return [dict(zip(names, row)) for row in cursor]
         finally:
-            conn.set_authorizer(None)
-    except (sqlite3.Error, OverflowError, TypeError) as error:
-        if denied or isinstance(error, sqlite3.ProgrammingError):
+            conn.set_authorizer(None if sys.version_info >= (3, 11) else _idle_reader)
+    except (sqlite3.Error, sqlite3.Warning, OverflowError, TypeError) as error:
+        # An omitted function can fail at prepare time before SQLite calls
+        # the authorizer. It is still outside the public function allowlist.
+        unknown = str(error).lower().removeprefix("no such function: ")
+        if (denied or isinstance(error, (sqlite3.ProgrammingError, sqlite3.Warning))
+                or (str(error).startswith("no such function: ") and unknown not in _FUNCTIONS)):
             raise ValueError("read_only", {}) from None
         raise ValueError("invalid_request", {}) from None

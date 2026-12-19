@@ -27,3 +27,13 @@ def conflict(exc, **context):
         elif isinstance(value, str) or type(value) is int:
             result[key] = value
     return result
+
+
+def sqlite_failure(error):
+    """Python before 3.11 does not expose SQLite's primary result codes."""
+    code = getattr(error, "sqlite_errorcode", 0) & 255
+    if code in (5, 6) or (not code and str(error).startswith(("database is locked", "database table is locked"))):
+        return "busy"
+    if code == 8 or (not code and "readonly database" in str(error)):
+        return "read_only"
+    return "invalid_request"

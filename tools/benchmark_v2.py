@@ -137,8 +137,12 @@ def measure(root, scripts, size, trials, engine):
     seed.mkdir()
     name = "sample.json" if engine == "v2" else "sample.db"
     invoke("seed", [seed / name])
-    if engine == "sqlite" and list(seed.iterdir()) != [seed / name]:
-        raise RuntimeError("seed must be closed and checkpointed")
+    if engine == "sqlite":
+        # Persistent-WAL builds can retain an empty log on clean close.
+        wal = seed / (name + "-wal")
+        files = set(seed.iterdir())
+        if files != {seed / name} and not (files == {seed / name, wal} and wal.stat().st_size == 0):
+            raise RuntimeError("seed must be closed and checkpointed")
     result = {}
     for action in ("summary", "record"):
         for mode in ("cold_process", "resident"):

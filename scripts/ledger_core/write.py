@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import db, funds, match
 from .statement import cents
-from .errors import conflict, require
+from .errors import conflict, require, sqlite_failure
 
 ACTIONS = {"record", "edit", "delete", "import", "link", "split", "settle", "undo",
            "account", "budget", "rule", "settings", "reconcile"}
@@ -919,10 +919,7 @@ def write(req, dry_run, *, conn, allow_direct=False):
             _log(conn, request_hash, changes, saved, req["action"], req.get("target_op_id"))
         return saved
     except sqlite3.Error as exc:
-        code = getattr(exc, "sqlite_errorcode", 0) & 255
-        name = {sqlite3.SQLITE_BUSY: "busy", sqlite3.SQLITE_LOCKED: "busy",
-                sqlite3.SQLITE_READONLY: "read_only"}.get(code, "invalid_request")
-        result["conflicts"].append({"code": name})
+        result["conflicts"].append({"code": sqlite_failure(exc)})
     except (ValueError, KeyError, TypeError, OverflowError, IndexError, AttributeError, RecursionError) as exc:
         result["conflicts"].append(conflict(exc))
     result["result_hash"] = None

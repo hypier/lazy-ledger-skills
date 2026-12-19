@@ -15,7 +15,7 @@ from unittest.mock import patch
 from sqlite_entry_case import LedgerCase, ScratchCase, account, purchase
 from test_round3_api import Fixture
 import ledger_server
-from ledger_core import db
+from ledger_core import db, query, write
 from ledger_core.domain.model import empty_ledger
 from ledger_core.services import analysis, business, habits, inspections, presentation, reports
 from ledger_core.storage import repository
@@ -531,6 +531,23 @@ class ReadOnlyConnectionTest(LedgerCase):
                     with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
                         fresh.execute("DELETE FROM transactions")
         self.assertEqual(self.query()["total"], 1)
+
+    def test_writer_contention_keeps_the_authorized_read_session_usable(self):
+        confirmed = self.confirmed(self.request("record", purchase()))
+        with closing(db.connect(self.db, readonly=True)) as reader, closing(db.connect(self.db)) as owner:
+            with db.transaction(owner), closing(db.connect(self.db)) as waiting:
+                waiting.execute("PRAGMA busy_timeout=1")
+                result = write.write(confirmed, False, conn=waiting)
+                self.assertFalse(result["saved"])
+                self.assertEqual(result["conflicts"], [{"code": "busy"}])
+                self.assertEqual(query.read_sql(reader, "SELECT count(*) AS n FROM transactions"), [{"n": 0}])
+                for sql in ("SELECT random()", "SELECT * FROM sqlite_schema", "SELECT 1; SELECT 2"):
+                    with self.assertRaisesRegex(ValueError, "read_only"):
+                        query.read_sql(reader, sql)
+            self.commit(confirmed)
+            self.assertEqual(query.read_sql(reader, "SELECT cents FROM transactions"), [{"cents": 317}])
+            self.assertEqual(reader.execute("PRAGMA query_only").fetchone()[0], 1)
+            self.assertEqual(reader.total_changes, 0)
 
 
 class DocumentStoreTest(ScratchCase):
