@@ -2,7 +2,6 @@
 import copy
 import itertools
 import json
-import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -284,23 +283,6 @@ class Validation(unittest.TestCase):
         self.rejects(data, "route_mismatch")
 
 
-# The schema owner supplies schema.sql at integration. For the independent
-# worker run FUNDS_TEST_SCHEMA points to the frozen SQL block in a temporary root.
-# This reduced test-only fixture also permits a standalone run before integration.
-_FIXTURE = """
-PRAGMA journal_mode=WAL;
-CREATE TABLE accounts(id,name,role,type,opening_cents,opening_confirmed,owner_id,recon_group,archived);
-CREATE TABLE transactions(id,kind,cents,account_id,to_account_id,day,precision,at_us,day_order,
-                          source,work_source,original_id,excluded_from_totals,category);
-CREATE TABLE allocations(tx_id,part,kind,cents,member_id,parent_tx,parent_part,recognized_on);
-CREATE TABLE source_refs(namespace,ref,tx_id);
-CREATE TABLE operations(revision,op_id,request_hash,action,committed_us,changes,receipt);
-CREATE TABLE meta(singleton,book_id,schema_version,currency,tz,settings);
-CREATE TABLE balance_observations(scope_key,observed_on,revision,seq,cents);
-CREATE TABLE budgets(month,category,cents);
-"""
-
-
 class Queries(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -308,9 +290,7 @@ class Queries(unittest.TestCase):
         self.path = Path(temp.name) / "demo.sqlite"
         self.db = sqlite3.connect(self.path)
         self.addCleanup(self.db.close)
-        schema = Path(os.environ.get("FUNDS_TEST_SCHEMA", SCRIPTS / "ledger_core" / "schema.sql"))
-        sql = schema.read_text() if "FUNDS_TEST_SCHEMA" in os.environ or schema.exists() else _FIXTURE
-        self.db.executescript(sql)
+        self.db.executescript((SCRIPTS / "ledger_core" / "schema.sql").read_text())
         self.ro = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
         self.addCleanup(self.ro.close)
         self.ro.row_factory = sqlite3.Row

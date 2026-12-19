@@ -1,10 +1,9 @@
-"""Disk-only synthetic contract tests for A, before the B and C integration."""
+"""Synthetic disk integration through the SQLite writer, matching and funds modules."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 from datetime import date
-from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -17,75 +16,16 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import ledger_core
-from ledger_core import backup, db, write
-
-
-class MatchFixture:
-    @staticmethod
-    def normalize(item, *, tz):
-        assert tz == "Asia/Shanghai"
-        return dict(item, cents=int(Decimal(item["amount"]) * 100), precision=-2, at_us=None,
-                    day=item["occurred_at"], refs=item.get("refs", []))
-
-    @staticmethod
-    def match(row, candidates):
-        for candidate in candidates:
-            if any(ref in candidate["refs"] for ref in row["refs"]) or row.get("link_to") == candidate["id"]:
-                status = "existing" if row["cents"] == candidate["cents"] else "conflict"
-                if status == "existing" and row.get("link_to"):
-                    status = "link"
-                return dict(status=status, target_id=candidate["id"], reason="source_conflict",
-                            candidate_ids=[candidate["id"]])
-        if not row["refs"] and candidates and not row.get("distinct_from"):
-            return dict(status="conflict", candidate_ids=[c["id"] for c in candidates], reason="likely_duplicate")
-        return dict(status="new", target_id=None, candidate_ids=[], reason="fixture")
-
-    @staticmethod
-    def link_patch(row, target):
-        result = dict(refs=target["refs"] + row["refs"])
-        if row.get("channel"):
-            result["channel"] = row["channel"]
-        return result
-
-
-class FundsFixture:
-    @staticmethod
-    def validate(snapshot):
-        for tx in snapshot["transactions"]:
-            parts = [a for a in snapshot["allocations"] if a["tx_id"] == tx["id"]]
-            if sum(a["cents"] for a in parts) != tx["cents"]:
-                raise ValueError("invalid_allocation", {"tx_id": tx["id"], "private": "omit"})
-
-    @staticmethod
-    def effects(snapshot):
-        # Only the synthetic fixtures below, no production accounting code.
-        balances = {a["id"]: a["opening_cents"] for a in snapshot["accounts"]}
-        for tx in snapshot["transactions"]:
-            if tx["account_id"]:
-                sign = -1 if tx["kind"] in ("expense", "transfer") else 1
-                balances[tx["account_id"]] += sign * tx["cents"]
-            if tx["to_account_id"]:
-                balances[tx["to_account_id"]] += tx["cents"]
-        totals = {}
-        members = {}
-        for a in snapshot["allocations"]:
-            totals[a["kind"]] = totals.get(a["kind"], 0) + a["cents"]
-            if a["member_id"]:
-                members.setdefault(a["member_id"], {"expense": 0})["expense"] += a["cents"]
-        return dict(balances=balances, allocations=totals, stats=dict(members=members, expense=totals.get("expense", 0)))
+from ledger_core import backup, db, query, write
 
 
 def sample(ref="001", **overrides):
     return {**dict(kind="expense", amount="3.17", account_id="H", occurred_at="2032-11-01",
-                   date_only=True, refs=[dict(namespace="test", ref=ref)]), **overrides}
+                   date_only=True, refs=[dict(namespace="bank/I", ref=ref)]), **overrides}
 
 
-class Core(unittest.TestCase):
+class LedgerCase(unittest.TestCase):
     def setUp(self):
-        fixtures = patch.multiple(ledger_core, create=True, funds=FundsFixture, match=MatchFixture)
-        fixtures.start()
-        self.addCleanup(fixtures.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -132,6 +72,26 @@ class Core(unittest.TestCase):
         self.assertIsNone(result["result_hash"])
         return result["conflicts"][0]["code"]
 
+    def view(self, view, **filters):
+        with closing(db.connect(self.path, readonly=True)) as conn:
+            result = query.query(conn, dict(view=view, **filters))
+            self.assertEqual(result["revision"], db.revision(self.conn))
+            return result["data"]
+
+    def roundtrip(self):
+        out = backup.backup(self.conn, self.backups)
+        path = self.root / "restored.db"
+        self.assertEqual(backup.restore(out, path), db.revision(self.conn))
+        with closing(db.connect(path, readonly=True)) as other:
+            db.check_integrity(other)
+            for view in ("summary", "transactions", "members", "work_funds", "accounts", "reconcile", "budget"):
+                self.assertEqual(query.query(other, {"view": view})["data"], self.view(view))
+            self.assertEqual(backup.backup(other, self.backups).read_bytes(), out.read_bytes())
+        with self.assertRaisesRegex(ValueError, "unsafe_path"):
+            backup.restore(out, path)
+
+
+class Core(LedgerCase):
     def test_exact_modes_hash_replay_and_readonly_preview(self):
         conn = self.conn
         self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
@@ -190,8 +150,7 @@ class Core(unittest.TestCase):
         script = """
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
-from test_sqlite_core import MatchFixture, FundsFixture, ledger_core, db, write
-ledger_core.match, ledger_core.funds = MatchFixture, FundsFixture
+from ledger_core import db, write
 c = db.connect(sys.argv[2])
 if sys.argv[3] == 'before':
     write._log = lambda *a: os._exit(71)
@@ -200,7 +159,7 @@ os._exit(72 if r['saved'] else 1)
 """
         self.conn.close()
         for phase, code in (("before", 71), ("after", 72)):
-            args = [sys.executable, "-I", "-B", "-c", script, str(Path(__file__).parent),
+            args = [sys.executable, "-I", "-B", "-c", script, str(Path(__file__).resolve().parents[1] / "scripts"),
                     str(self.path), phase, json.dumps(req)]
             self.assertEqual(subprocess.run(args, timeout=10).returncode, code)
             with closing(db.connect(self.path)) as c:
@@ -241,14 +200,14 @@ os._exit(72 if r['saved'] else 1)
         tx = self.direct("a", items=[sample()])["rows"][0]["id"]
         self.save("d", "delete", tx_id=tx)
         other = self.direct("b", items=[sample("other", amount="8.00")])["rows"][0]["id"]
-        self.conn.execute("INSERT INTO source_refs VALUES ('test','001',?)", (other,))
+        self.conn.execute("INSERT INTO source_refs VALUES ('bank/I','001',?)", (other,))
         self.assertEqual(self.code(self.preview("u", "undo", target_op_id="d")), "undo_conflict")
         self.assertEqual(self.conn.execute("SELECT id FROM transactions").fetchone()[0], other)
         self.assertEqual(self.conn.execute("SELECT count(*) FROM allocations").fetchone()[0], 1)
 
     def test_link_edit_field_images_and_undo(self):
         tx = self.direct("a", items=[sample()])["rows"][0]["id"]
-        self.direct("b", "link", [dict(tx_id=tx, refs=[dict(namespace="card", ref="010")])])
+        self.direct("b", "link", [dict(tx_id=tx, refs=[dict(namespace="credit/J", ref="010")])])
         self.direct("c", "edit", [dict(tx_id=tx, note="keep")])
         self.direct("d", "edit", [dict(tx_id=tx, category="demo")])
         self.undo("c")
@@ -269,6 +228,9 @@ os._exit(72 if r['saved'] else 1)
                  dict(part="2", member_id="M2", kind="expense", cents=117)]
         result = self.direct("buy", items=[sample(allocations=parts)])
         self.assertEqual(result["stats_delta"]["members"]["M2"]["expense"], 117)
+        self.assertEqual(result["stats_delta"]["budgets"]["2032-11"][""], 317)
+        self.assertEqual(self.view("members")["totals"]["expense"], 317)
+        self.assertEqual(self.view("summary")["counts"]["expense"], 1)
         self.assertEqual(self.code(self.preview("u", "undo", target_op_id="setup")), "dependency_exists")
         result = self.direct("move", items=[sample("t", kind="transfer", to_account_id="K", amount="1")])
         self.assertEqual(result["balance_delta"], {"K": 100, "H": -100})
@@ -323,21 +285,22 @@ os._exit(72 if r['saved'] else 1)
         tomb = self.direct("delete-me", items=[sample("tomb")])["rows"][0]["id"]
         self.save("d", "delete", tx_id=tomb)
         rows = [sample("batch", row=1), sample("owner", row=2, link_to=target)]
-        with patch.object(MatchFixture, "match", wraps=MatchFixture.match) as matcher:
-            preview = self.preview("both", "import", rows, file_hash="f" * 64, controls={})
-            candidates = {t["id"]: t for t in matcher.call_args.args[1]}
-            self.assertEqual(set(candidates), {target, owner, day, tomb, preview["rows"][0]["id"]})
-            self.assertTrue(candidates[tomb]["deleted"])
-        with patch.object(MatchFixture, "link_patch", wraps=MatchFixture.link_patch) as link:
-            proof = dict(tx_id=target, channel="app", refs=[dict(namespace="app", ref="12")])
-            result = self.direct("proof", "link", [proof])
-            self.assertEqual(link.call_count, 1)
-            self.assertEqual(result["rows"][0]["channel"], "app")
-            self.assertEqual(result["rows"][0]["id"], target)
-            self.assertEqual({r["ref"] for r in result["rows"][0]["refs"]}, {"old", "12"})
+        preview = self.preview("both", "import", rows, file_hash="f" * 64, controls={})
+        self.assertEqual(self.code(preview), "source_conflict")
+        self.assertEqual(set(preview["conflicts"][0]["candidates"]), {target, owner})
+        # A day-only card row can match the payment day or a neighbouring posting day.
+        platform = sample(channel="wechat", refs=[dict(namespace="wechat", ref="3")])
+        weak = self.preview("weak", items=[platform])
+        self.assertEqual(self.code(weak), "likely_duplicate")
+        self.assertEqual(set(weak["conflicts"][0]["candidates"]), {day, tomb})
+        proof = dict(tx_id=target, channel="wechat", refs=[dict(namespace="wechat", ref="12")])
+        result = self.direct("proof", "link", [proof])
+        self.assertEqual(result["rows"][0]["channel"], "wechat")
+        self.assertEqual(result["rows"][0]["id"], target)
+        self.assertEqual({r["ref"] for r in result["rows"][0]["refs"]}, {"old", "12"})
         original = self.undo("proof")["rows"][0]
         self.assertIsNone(original["channel"])
-        self.assertEqual(original["refs"], [dict(namespace="test", ref="old")])
+        self.assertEqual(original["refs"], [dict(namespace="bank/I", ref="old")])
 
     def test_split_and_undo_only_change_allocations(self):
         tx = self.direct("payment", items=[sample()])["rows"][0]["id"]
@@ -356,7 +319,10 @@ os._exit(72 if r['saved'] else 1)
         self.direct("second", "reconcile", [dict(item, cents=12500)])
         sql = "SELECT cents FROM balance_observations ORDER BY observed_on DESC, revision DESC, seq DESC"
         self.assertEqual(self.conn.execute(sql).fetchone()[0], 12500)
-        self.assertEqual(self.undo("second")["balance_delta"]["H"], 0)
+        self.assertEqual(self.view("reconcile")["rows"][0]["latest"]["cents"], 12500)
+        self.assertEqual(self.undo("second")["balance_delta"], {})
+        account = self.view("accounts", account_id="H")["rows"][0]
+        self.assertEqual((account["balance"], account["confirmed"]["cents"]), (0, 12300))
         self.assertEqual(self.conn.execute(sql).fetchone()[0], 12300)
         self.assertEqual(self.code(self.preview("remove", "undo", target_op_id="accounts")), "dependency_exists")
         self.roundtrip()
@@ -383,10 +349,10 @@ os._exit(72 if r['saved'] else 1)
         self.assertEqual(self.code(self.preview("d", "delete", tx_id=out)), "refund_exists")
         reuse = sample("more", work_source="org", excluded_from_totals=True, occurred_at="2032-12-02",
                        allocations=[pay])
-        with patch.object(FundsFixture, "validate", wraps=FundsFixture.validate) as check:
-            later = self.direct("reuse", items=[reuse])["rows"][0]["id"]
-            self.assertEqual({tx["id"] for tx in check.call_args.args[0]["transactions"]},
-                             {source, out, refund_id, later})
+        later = self.direct("reuse", items=[reuse])["rows"][0]["id"]
+        work = self.view("work_funds")
+        self.assertEqual(work["totals"]["custody_open"], 0)
+        self.assertEqual({link["tx_id"] for link in work["rows"][0]["links"]}, {out, refund_id, later})
         refused = self.preview("u", "undo", target_op_id="refund")
         self.assertEqual(self.code(refused), "undo_conflict")
         self.assertEqual(refused["conflicts"][0]["blocking_op_ids"], ["reuse"])
@@ -424,15 +390,6 @@ os._exit(72 if r['saved'] else 1)
             with self.assertRaisesRegex(ValueError, "read_only"):
                 fn(*args)
         self.assertFalse(list(self.root.glob("source*")))
-
-    def roundtrip(self):
-        out = backup.backup(self.conn, self.backups)
-        path = self.root / "restored.db"
-        self.assertEqual(backup.restore(out, path), db.revision(self.conn))
-        with closing(db.connect(path, readonly=True)) as other:
-            self.assertEqual(backup.backup(other, self.backups).read_bytes(), out.read_bytes())
-        with self.assertRaisesRegex(ValueError, "unsafe_path"):
-            backup.restore(out, path)
 
     def test_init_load_restore_tamper_and_paths(self):
         tx = self.direct("buy", items=[sample()])["rows"][0]["id"]

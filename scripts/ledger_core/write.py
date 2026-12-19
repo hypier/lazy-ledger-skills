@@ -8,14 +8,15 @@ import sqlite3
 import time
 from zoneinfo import ZoneInfo
 
-from . import db
+from . import db, funds, match
+from .statement import cents
 from .errors import conflict, require
 
 ACTIONS = {"record", "edit", "delete", "import", "link", "split", "settle", "undo",
            "account", "budget", "rule", "settings", "reconcile"}
 CONTROL_KEYS = ("count", "income_cents", "expense_cents", "refund_cents", "transfer_cents")
 CONFIG = ("accounts", "meta", "budgets", "merchant_rules")
-TX_FIELDS = {"kind", "amount", "occurred_at", "date_only", "account_id", "to_account_id",
+TX_FIELDS = {"kind", "amount", "occurred_at", "source_tz", "date_only", "account_id", "to_account_id",
              "day_order", "source", "channel", "work_source", "merchant", "category", "note",
              "original_id", "excluded_from_totals", "refs", "allocations", "member_id",
              "link_to", "distinct_from", "currency"}
@@ -32,15 +33,6 @@ def _day(v):
         return date.fromisoformat(v)
     except ValueError:
         raise ValueError("invalid_time", {}) from None
-
-
-def _amount(value):
-    require(isinstance(value, str) and re.fullmatch(r"[0-9]{1,17}(?:\.[0-9]{1,2})?", value),
-            "invalid_amount")
-    whole, _, frac = value.partition(".")
-    cents = int(whole) * 100 + int(frac.ljust(2, "0"))
-    require(0 < cents <= db.MAX_INT, "invalid_amount")
-    return cents
 
 
 def _delta(after, before):
@@ -125,8 +117,6 @@ def _scope(scope):
 
 def _validate(snapshot):
     """Non-financial references and configuration. C owns the entire allocation matrix."""
-    from . import funds
-
     meta, = snapshot["meta"]
     db.validate_meta(meta)
     settings = meta["settings"]
@@ -134,6 +124,7 @@ def _validate(snapshot):
     members = settings.get("members", {})
     require(isinstance(members, dict) and all(map(_text, members)))
     require(isinstance(settings.get("categories", {}), dict) and isinstance(settings.get("display", {}), dict))
+    funds.category_parents(settings)
     accounts = {a["id"]: a for a in snapshot["accounts"]}
     for a in accounts.values():
         require(all(_text(a[k]) for k in ("id", "name", "type")) and a["role"] in ("household", "work"))
@@ -283,8 +274,18 @@ class Plan:
                           if v["tx_id"] == tx["id"]])
 
     def validate(self):
-        from . import funds
-
+        # Reparenting a category changes historical budget contributions, including
+        # expenses recognized after the cash day. Undo must see the same population.
+        previous = self.before["meta"][(1,)]["settings"]
+        current = self.after["meta"][(1,)]["settings"]
+        if previous.get("categories") != current.get("categories"):
+            old_tree = funds.category_parents(previous)
+            new_tree = funds.category_parents(current)
+            changed = [key for key in old_tree.keys() | new_tree.keys()
+                       if funds.category_path(key, old_tree) != funds.category_path(key, new_tree)]
+            for row in self.conn.execute("SELECT id FROM transactions WHERE category IN (SELECT value FROM json_each(?))",
+                                         (db.canonical(changed),)):
+                self.fetch(row[0])
         self.closure()
         before, after = _snapshot(self.before), _snapshot(self.after)
         for table, rows in after.items():
@@ -360,7 +361,7 @@ class Plan:
             item.setdefault("category", "")
             if "amount" in item:
                 require("cents" not in item)
-                item["cents"] = _amount(item.pop("amount"))
+                item["cents"] = cents(item.pop("amount"))
         db.check_fields(self.spec[table], item, partial=True)
         key = db.key(table, item)
         old = self.after[table].get(key)
@@ -441,21 +442,16 @@ class Plan:
         return candidates
 
     def match(self, row, exclude=None, restoring=False):
-        from . import match
-
         candidates = self.candidates(row, exclude)
         result = match.match(row, candidates)
         status, target = result["status"], result.get("target_id")
-        refs = {(r["namespace"], r["ref"]) for r in row["refs"]}
-        for c in candidates:
-            if c.get("deleted") and (c["id"] == target or c["id"] == row.get("link_to")
-                                     or refs.intersection((r["namespace"], r["ref"]) for r in c["refs"])):
-                raise ValueError("deleted_match", dict(tx_id=c["id"], blocking_op_ids=[self.deleted[c["id"]][0]]))
         if status == "conflict" or (status != "new" and (exclude or restoring)):
-            code = result.get("reason")
-            if code not in ("source_conflict", "deleted_match", "invalid_reference", "confirmation_required"):
-                code = "likely_duplicate"
-            raise ValueError(code, dict(candidates=result.get("candidate_ids", [])))
+            code = result.get("reason") or "likely_duplicate"
+            ids = result["candidate_ids"]
+            detail = dict(candidates=ids)
+            if code == "deleted_match" and len(ids) == 1:
+                detail.update(tx_id=ids[0], blocking_op_ids=[self.deleted[ids[0]][0]])
+            raise ValueError(code, detail)
         require(status in ("new", "link", "existing"))
         if status != "new":
             require(target and self.fetch(target), "tx_not_found")
@@ -544,11 +540,7 @@ class Plan:
         del self.after["transactions"][(identity,)]
 
     def normalize(self, item):
-        from . import match
-
         require(item.pop("currency", self.meta["currency"]) == self.meta["currency"], "invalid_amount")
-        if "amount" in item:
-            _amount(item["amount"])
         if "distinct_from" in item:
             ids = item["distinct_from"]
             require(isinstance(ids, list) and ids and all(map(_text, ids)) and "link_to" not in item)
@@ -557,17 +549,15 @@ class Plan:
         require(isinstance(item.get("refs", []), list), "invalid_reference")
         for ref in item.get("refs", []):
             require(isinstance(ref, dict) and ref.keys() == {"namespace", "ref"}, "invalid_reference")
-            if ref["namespace"].startswith("row/"):
+            if isinstance(ref["namespace"], str) and ref["namespace"].startswith("row/"):
                 require(self.action == "import" and ref["namespace"] == "row/" + self.req["file_hash"]
                         and ref["ref"] == str(item["row"]), "invalid_reference")
-        row = match.normalize(deepcopy(item), tz=self.meta["tz"])
-        require(row["cents"] == _amount(item["amount"]), "invalid_amount")
-        for field in ("link_to", "distinct_from"):
-            if field in item:
-                row[field] = item[field]
-        row.setdefault("refs", [])
-        row.setdefault("allocations", [])
-        require(isinstance(row["refs"], list), "invalid_reference")
+        row = match.normalize(item, tz=self.meta["tz"])
+        # Derived values are evidence for locating a source row, never unique keys.
+        locators = [r["ref"] for r in row["refs"] if r["namespace"] == "derived"]
+        if locators:
+            self.result.setdefault("locators", []).append(dict(row=item.get("row"), refs=locators))
+            row["refs"] = [r for r in row["refs"] if r["namespace"] != "derived"]
         return row
 
     def record(self, item, index):
@@ -624,8 +614,6 @@ class Plan:
                 require(a and not a["archived"], "invalid_reference", tx_id=tx["id"])
 
     def merge(self, identity, row, status):
-        from . import match
-
         tx = self.fetch(identity)
         before = self.full(dict(tx))
         if status == "link":
@@ -636,7 +624,6 @@ class Plan:
             tx.update(patch)
             self.references(identity, refs)
         self.active_accounts(tx)
-        self.references(identity, row["refs"])
         after = self.full(tx)
         return ("link" if before != after else "existing"), after
 
@@ -673,7 +660,7 @@ class Plan:
             return self.action, self.full(tx)
 
         if self.action == "link":
-            require(item.keys() <= {"refs", "occurred_at", "date_only", "account_id", "to_account_id",
+            require(item.keys() <= {"refs", "occurred_at", "source_tz", "date_only", "account_id", "to_account_id",
                                     "source", "channel", "merchant", "amount", "kind", "currency"})
             require(item.get("refs") or item.get("occurred_at") or item.get("account_id"))
             row = self.normalize(_as_item(tx, self.meta["tz"], item) | {"link_to": identity})
@@ -681,7 +668,7 @@ class Plan:
             return self.merge(identity, row, status)
 
         require(item and item.keys() <= TX_FIELDS - {"allocations", "original_id", "link_to", "refs"})
-        require("date_only" not in item or "occurred_at" in item, "invalid_time")
+        require(not item.keys() & {"date_only", "source_tz"} or "occurred_at" in item, "invalid_time")
         if item.keys() - {"merchant", "category", "note", "channel", "distinct_from"}:
             self.linked(tx)
         row = self.normalize(_as_item(tx, self.meta["tz"], item))
