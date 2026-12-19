@@ -2,13 +2,22 @@
 
 `ledger open` opens the live local ledger at `/app`. The fixed React pages
 in `frontend/openui/src/workbench.jsx` ship as built assets with the skill.
-All five tabs work without AI. 总览 shows recent transactions and outstanding
-items. 流水 supports lookup, entry, corrections and confirmed deletion.
-账户 shows current book assets, liabilities and monthly budgets. Expand
-核对详情 to check observations and dates against calculated balances.
-统计 compares comparable periods and charts daily amounts, transaction types,
-categories and accounts. Select an amount to open the underlying transactions.
-体检 includes evidence, grouping and the reconciliation queue.
+All six tabs work without AI. 总览 includes current balances and monthly
+trends. Open 本月结余 for members, transfers, work settlements and recent rows.
+流水 supports search, entry, corrections, confirmed deletion and undo from the
+receipt. In 全部月份 the overview covers the entire book while the list follows
+its own filters. 账户 opens all-month account history. Expand 核对详情 to
+compare confirmed balances with the corresponding book values.
+预算 sets monthly limits or an explicit general budget. 统计 compares periods
+and opens 月度报表. 更多 includes 账目体检, 待核对, evidence, grouping and
+links to static reports. In all-month checks the monthly comparison uses
+the latest recorded month.
+
+Existing bookmarks under `/app` remain valid. `#transactions` and `#ledger`
+open transactions, `#book` aliases `#accounts`, `#reports`, `#charts`, `#bill`
+and `#statistics` open statistics, and `#reconcile` and `#checkup` open checks.
+New destinations are `#budget`, `#more`, `#monthly` and `#review`. Filters live
+in memory for back/forward navigation and are cleared on page reload.
 
 Only an explicit click on 在本机解读 requests an already available browser
 model. It receives the month, currency and four totals (income, expense, refund
