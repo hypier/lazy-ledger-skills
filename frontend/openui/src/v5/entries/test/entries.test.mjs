@@ -383,78 +383,118 @@ test('form supports income, refund, transfer and real account totals after refre
   assert.equal(await page.evaluate(() => window.receipts.length), 3);
 });
 
-for (const width of [320, 390]) {
-  test(`signed amounts stay on one line beside merchant, source and edit at ${width}px`, async t => {
-    const { page, open, origin, ledger } = await setup(t, width, true);
-    async function record(operation_id, items) {
+function amountLayout(nodes) {
+  return nodes.map(node => {
+    const row = node.closest('tr');
+    const table = row.closest('table');
+    const grid = getComputedStyle(row).display === 'grid';
+    const cell = node.parentElement.getBoundingClientRect();
+    const action = row.cells[5].getBoundingClientRect();
+    const edit = row.querySelector('button').getBoundingClientRect();
+    const aligned = grid || [...row.cells].every((td, i) => {
+      const heading = table.tHead.rows[0].cells[i].getBoundingClientRect();
+      const body = td.getBoundingClientRect();
+      return heading.left === body.left && heading.right === body.right;
+    });
+    const range = document.createRange();
+    const chars = Array.from(node.textContent, (_, i) => {
+      range.setStart(node.firstChild, i);
+      range.setEnd(node.firstChild, i + 1);
+      return range.getBoundingClientRect();
+    });
+    return {
+      value: node.textContent, first: chars[0].top, last: chars.at(-1).top, aligned,
+      font: getComputedStyle(node).fontSize, column: [cell.left, cell.right], actionWidth: action.width,
+      oneLine: chars.every(char => char.top === chars[0].top),
+      fits: chars.every(char => char.width > 0 && char.left >= cell.left - 1 && char.right <= cell.right + 1)
+        && cell.left >= row.cells[0].getBoundingClientRect().right
+        && (grid ? cell.bottom <= edit.top : cell.right <= edit.left && action.width >= 102)
+        && edit.right <= action.right + 1 && edit.width >= 60 && edit.height >= 38
+        && table.scrollWidth <= table.clientWidth + 1
+        && [...row.cells].every(td => td.scrollWidth <= td.clientWidth + 1),
+    };
+  });
+}
+
+const amountWidths = [
+  320, 390, 760, 761, 768, 802, 803, 819, 820, 850, 851, 906, 907, 960, 961, 966, 967, 980, 981, 1024, 1536,
+];
+for (const [amount, formatted, merchant] of [
+  [183567.46, '−¥183,567.46', '家具'],
+  [1234567.89, '−¥1,234,567.89', '家具配送LongMerchantNameWithoutSpaces家具配送服务中心'],
+  [12345678.98, '−¥12,345,678.98', '较长的合成商户名称用于核对最近流水'],
+]) {
+  test(`signed amounts stay on one line beside merchant, source and edit for ${formatted}`, async t => {
+    const { page, open, origin, ledger } = await setup(t, 768, true);
+    async function seed(endpoint, data) {
       const version = await (await page.request.get(origin + '/api/view')).json();
-      const saved = await page.request.post(origin + '/api/record', { data: {
-        expected_revision: version.revision, context_token: version.write_token, operation_id,
-        items: items.map(item => ({ account: 'acc_bank', ...item })),
+      const saved = await page.request.post(origin + '/api/' + endpoint, { data: {
+        expected_revision: version.revision, context_token: version.write_token, operation_id: 'large-' + endpoint,
+        ...data,
       } });
       assert.ok(saved.ok(), await saved.text());
     }
-    await record('phone-amounts', [
+    await seed('record', { items: [
       { date: '2026-12-11', type: 'income', amount: 142560.92, merchant: '奖金' },
-      { date: '2026-12-12', type: 'expense', amount: 183567.46, merchant: '家具' },
+      { date: '2026-12-12', type: 'expense', amount, merchant, note: '送货安装' },
       { date: '2026-12-13', type: 'refund', amount: 1234.56, merchant: '退款' },
       { date: '2026-12-14', type: 'transfer', amount: 35000.12, merchant: '调拨', to_account: 'acc_cash' },
-    ]);
+    ].map(item => ({ account: 'acc_bank', ...item })) });
+    await seed('budgets', { month: '2026-12', amount: 22500.92 });
+    const before = await ledger();
     await page.addInitScript(() => { window.initialRoute = { page: 'entries', month: '2026-12', filters: {} }; });
     await open();
     const amounts = table(page).locator('td.ve-number strong');
-    const values = ['¥35,000.12', '+¥1,234.56', '−¥183,567.46', '+¥142,560.92'];
-    const layouts = [];
+    const values = ['¥35,000.12', '+¥1,234.56', formatted, '+¥142,560.92'];
+    const resize = width => page.setViewportSize({ width, height: 940 });
     async function measure(name, expected = values) {
       await expect(amounts).toHaveText(expected);
-      await capture(page, name);
-      const metrics = await amounts.evaluateAll(nodes => nodes.map(node => {
-        const row = node.closest('tr');
-        const text = row.cells[0].getBoundingClientRect();
-        const edit = row.querySelector('button').getBoundingClientRect();
-        const bounds = row.getBoundingClientRect();
-        const range = document.createRange();
-        const chars = Array.from(node.textContent, (_, i) => {
-          range.setStart(node.firstChild, i);
-          range.setEnd(node.firstChild, i + 1);
-          return range.getBoundingClientRect();
-        });
-        return {
-          value: node.textContent, first: chars[0].top, last: chars.at(-1).top,
-          oneLine: chars.every(char => char.top === chars[0].top),
-          fits: chars.every(char => char.width > 0 && char.left >= text.right &&
-            char.right <= bounds.right + 1 && char.bottom <= edit.top) && edit.right <= bounds.right + 1,
-        };
-      }));
-      if (process.env.OPENUI_SCREENSHOT_DIR) t.diagnostic(name + ': ' + JSON.stringify(metrics));
-      layouts.push(...metrics);
+      const label = name + '-' + amount;
+      for (const width of amountWidths) {
+        await resize(width);
+        if (process.env.OPENUI_SCREENSHOT_DIR) {
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        }
+        await capture(page, label);
+        const metrics = await amounts.evaluateAll(amountLayout);
+        if (process.env.OPENUI_SCREENSHOT_DIR) t.diagnostic(label + '-' + width + ': ' + JSON.stringify(metrics));
+        for (const item of metrics) {
+          assert.ok(item.oneLine && item.fits && item.aligned && item.font === '17px',
+            `${name} at ${width}px: ${JSON.stringify(item)}`);
+        }
+      }
     }
     await measure('amount-month');
     await button(page, '查看全部月份').click();
     await expect(page.getByText('4 笔')).toBeVisible();
     await expect(page.locator('.ve-scope')).toHaveText('全部月份');
     await measure('amount-all');
+    const sources = table(page).locator('summary');
+    for (const source of await sources.all()) await source.click();
+    await expect(table(page).locator('details[open]')).toHaveCount(4);
+    await measure('amount-expanded');
+    await button(page, '返回单月').click();
+    await expect(page.getByText('4 笔')).toBeVisible();
+    await expect(table(page).locator('details[open]')).toHaveCount(4);
+    await measure('amount-month-expanded');
 
-    const merchant = '家具配送LongMerchantNameWithoutSpaces家具配送服务中心';
-    await record('phone-merchant', [
-      { date: '2026-11-30', type: 'expense', amount: 183567.46, merchant, note: '送货安装' },
-    ]);
-    const before = await ledger();
-    await drill(page, '2026-11', { account: 'acc_bank', basis: 'expense' });
+    await drill(page, '2026-12', { account: 'acc_bank', basis: 'expense' });
+    await measure('amount-source', [formatted]);
     await expect(table(page)).toContainText(merchant);
-    await table(page).locator('summary').click();
     await expect(table(page).getByText('送货安装')).toBeVisible();
-    await measure('amount-source', ['−¥183,567.46']);
-    await button(table(page), '编辑').click();
-    await expect(field(dialog(page), '金额')).toHaveValue('183567.46');
-    await page.keyboard.press('Escape');
-    await button(page, '隐私').click();
-    await expect(amounts).toHaveText(['••••']);
-    assert.doesNotMatch(await table(page).ariaSnapshot(), /183,?567|¥/);
-    assert.deepEqual(await ledger(), before);
-    for (const item of layouts) {
-      assert.ok(item.oneLine && item.fits, JSON.stringify(item));
+    for (const width of [320, 390, 768, 1536]) {
+      await resize(width);
+      await button(table(page), '编辑').click();
+      await expect(field(dialog(page), '金额')).toHaveValue(String(amount));
+      await page.keyboard.press('Escape');
+      await button(page, '隐私').click();
+      await expect(amounts).toHaveText(['••••']);
+      const accessible = await table(page).ariaSnapshot();
+      assert.ok(!accessible.includes('¥') && !accessible.replaceAll(',', '').includes(String(amount)));
+      await button(page, '隐私').click();
+      await expect(amounts).toHaveText([formatted]);
     }
+    assert.deepEqual(await ledger(), before);
   });
 }
 
