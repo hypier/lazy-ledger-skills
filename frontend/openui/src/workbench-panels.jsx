@@ -14,15 +14,15 @@ export function Section({ title, children, action, className = '' }) {
 }
 
 function CurrentBalances({ view, amount, open, refresh }) {
-  const { revision, currency, write_token } = view;
+  const { revision, currency } = view;
   const [assets, setAssets] = useState(null);
   useEffect(() => {
     const controller = new AbortController();
-    projection('accounts', { revision, currency, write_token }, controller.signal)
+    projection('accounts', { revision, currency }, controller.signal)
       .then(data => { if (!controller.signal.aborted) setAssets(data); })
       .catch(() => { if (!controller.signal.aborted) setAssets({ error: true }); });
     return () => controller.abort();
-  }, [revision, currency, write_token]);
+  }, [revision, currency]);
   if (!assets) return <p role="status">正在读取当前资产…</p>;
   if (assets.error) return <p role="alert">当前资产读取失败。<button type="button" onClick={refresh}>重新载入</button></p>;
   return <div>
@@ -42,13 +42,13 @@ export function AllMonths({ view, loading, singleMonth, navigate, privateMode, o
     {label && label + ' '}{privateMode ? '••••' : money(value, view.currency)}
   </span>;
   const drill = filters => navigate('entries', { month: 'all', filters });
-  const inspect = page => navigate(page, { month: singleMonth, filters: { scope: 'all' } });
+  const inspect = page => navigate(page, { month: singleMonth });
   return <section className="wb-all" aria-label="全账本汇总">
     <div className="wb-scope">
-      <div><h2>全账本汇总 · {view.coverage.total} 笔</h2><small>汇总涵盖全部月份，筛选只影响下方流水。</small></div>
+      <div><h2>全账本汇总 · 计入收支 {view.coverage.total} 笔</h2><small>汇总涵盖全部月份，筛选只影响下方流水。</small></div>
       <div>
-        <button type="button" onClick={() => inspect('review')}>全期待核对 · {view.issues.length} 项</button>
-        <button type="button" onClick={() => inspect('checkup')}>全期体检</button>
+        <button type="button" onClick={() => inspect('accounts')}>账户核对</button>
+        <button type="button" onClick={() => inspect('work_funds')}>工作资金</button>
       </div>
     </div>
     <div className="wb-totals">
@@ -60,16 +60,16 @@ export function AllMonths({ view, loading, singleMonth, navigate, privateMode, o
       <summary>账户、成员收入、转账与最近流水</summary>
       <div className="wb-breakdown">
         <div>
-          {expanded && <CurrentBalances key={view.write_token} {...{ view, amount }} refresh={onRefresh}
+          {expanded && <CurrentBalances key={view.revision} {...{ view, amount }} refresh={onRefresh}
             open={() => navigate('accounts', { month: singleMonth })} />}
           <h3>成员收入</h3>
           {Object.entries(members).map(([member, value]) => <button type="button" key={member}
-            onClick={() => drill({ basis: 'income', member })}>{privateMode ? '成员' : member}<b>{amount(value)}</b></button>)}
-          <small>{amount(view.raw_income, '原流水收入')}，家庭收入按账本规则调整。</small>
+            onClick={() => drill({ basis: 'income', member })}>{privateMode ? '成员' : ({ unassigned: '未分配', untagged: '未标注' })[member] || member}<b>{amount(value)}</b></button>)}
+          <small>家庭收入按分配统计。</small>
         </div>
         <div>
-          <button type="button" onClick={() => drill({ basis: 'transfer' })}>转账 · {transfers.count} 笔<b>{amount(transfers.total)}</b></button>
-          {transfers.account && <small>{privateMode ? '参考账户' : transfers.account.name} · {amount(transfers.inflow, '转入')}
+          {transfers && <button type="button" onClick={() => drill({ basis: 'transfer' })}>转账 · {transfers.count} 笔<b>{amount(transfers.total)}</b></button>}
+          {transfers?.account && <small>{privateMode ? '参考账户' : transfers.account.name} · {amount(transfers.inflow, '转入')}
             {' · '}{amount(transfers.outflow, '转出')} · {amount(transfers.net, '净转入')}</small>}
           {work && <>
             <button type="button" onClick={() => drill({ basis: 'work' })}>工作净所得 · {work.count} 笔<b>{amount(work.net)}</b></button>

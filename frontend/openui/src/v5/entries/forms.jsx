@@ -1,148 +1,121 @@
-import React from 'react';
-import { Select, Review, money, named, types, typeOptions } from './ui.jsx';
+import React, { useState } from 'react';
+import { decimal, labels } from './fields.mjs';
 
-// The view's methods are filters for recorded transactions only. A new book has none.
-const methods = [
-  { id: 'wechat', label: '微信' }, { id: 'alipay', label: '支付宝' }, { id: 'card', label: '信用卡' },
-  { id: 'bank', label: '银行卡' }, { id: 'cash', label: '现金' }, { id: 'other', label: '其他' },
-];
-const labels = {
-  date: '日期', type: '性质', amount: '金额', account: '账户', to_account: '转入账户',
-  method: '方式', category: '分类', merchant: '对方', note: '备注',
-};
-const positive = value => /^\d+(\.\d{1,2})?$/.test(value) && Number(value) > 0;
-
-export function initialFields(row) {
-  return {
-    date: row?.occurred_at.slice(0, 10) || new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date()),
-    type: row?.type || 'expense', amount: row?.amount == null ? '' : String(row.amount),
-    account: row?.account_id || row?.account || '', to_account: row?.to_account_id || row?.to_account || '',
-    method: row?.method || '', category: row?.category || '', merchant: row?.merchant || '', note: row?.note || '',
-  };
+function Account({ data, name, label, value, required }) {
+  return <label>{label}<select name={name} defaultValue={value || ''} required={required}>
+    <option value="">未指定</option>
+    {data.accounts.map(a => <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}
+  </select></label>;
 }
 
-export function formSubmission(row, initial, draft, splits) {
-  const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
-    row ? value !== initial[key] : value !== ''));
-  const ready = !!draft.date && positive(draft.amount) && (!!splits || Object.keys(changes).length > 0) &&
-    (draft.type !== 'transfer' || draft.account && draft.to_account && draft.account !== draft.to_account);
-  const item = splits ? { ...changes, splits } : changes;
-  const fields = row ? { ...item } : { items: [item] };
-  if (row && fields.date && row.occurred_at.length > 10) {
-    fields.occurred_at = fields.date + row.occurred_at.slice(10);
-    delete fields.date;
-  }
-  return { fields, ready, changed: Object.keys(changes) };
+function Parts({ row, required }) {
+  const [parts, set] = useState(() => row.allocations?.map((a, key) => ({ ...a, key })) || []);
+  return <section className="ve-wide ve-split" aria-label="分配">
+    <div className="ve-line"><strong>成员与工作款分配</strong>
+      <button type="button" onClick={() => set([...parts, { key: crypto.randomUUID() }])}>添加分项</button></div>
+    {!parts.length && <small>{required ? '请添加完整的分项。' : '普通收支可留空。未拆分转账仅用于内部划转或还款本金。'}</small>}
+    {!!parts.length && <>
+      <label>原单口径<select name="excluded_from_totals" required defaultValue={row.excluded_from_totals ?? ''}>
+        <option value="">按实际用途选择</option><option value="0">包含家庭收支或个人退款</option>
+        <option value="1">排除普通收支，所得与扣减按分项</option>
+      </select></label>
+      <small>代付、退公司指向原代管份。代付退款指向原代付份，另填原出款编号。金额填正数。</small>
+    </>}
+    {parts.map((a, i) => <div key={a.key} className="ve-grid">
+      <label>分项编号<input name="part" required defaultValue={a.part ?? String(i + 1)} /></label>
+      <label>用途<select name="purpose" required defaultValue={a.kind || ''}>
+        <option value="">请选择</option>
+        {Object.entries(labels).map(([k, title]) => <option value={k} key={k}>{title}</option>)}
+      </select></label>
+      <label>分项金额<input name="share" inputMode="decimal" required defaultValue={decimal(a.cents)} /></label>
+      <label>成员编号<input name="member_id" list="members" defaultValue={a.member_id} /></label>
+      <label>父单编号<input name="parent_tx" defaultValue={a.parent_tx} /></label>
+      <label>父份编号<input name="parent_part" defaultValue={a.parent_part} /></label>
+      <button type="button" className="ve-link" onClick={() => set(parts.filter(p => p !== a))}>移除此分项</button>
+    </div>)}
+  </section>;
 }
 
-function Amount({ value, change, ...props }) {
-  return <input type="number" min="0.01" step="0.01" inputMode="decimal" placeholder="填写金额"
-    {...props} value={value || ''} onChange={event => change(event.target.value)} />;
-}
-
-export function Fields({ view, initial, draft, change, changed, editing, splitting }) {
-  const { options } = view;
-  const accounts = options.accounts.filter(a => !a.archived || a.id === initial.account || a.id === initial.to_account)
-    .map(a => ({ id: a.id, label: a.name }));
-  const transfer = draft.type === 'transfer';
-  const select = (key, choices, required = false) => <Select value={draft[key]} label={labels[key]} options={choices}
-    disabled={editing && splitting && ['type', 'account', 'to_account'].includes(key)}
-    required={required} blank={required ? '请选择' : '未指定'} change={value => change(key, value)} />;
-
-  function display(key, value) {
-    if (!value) return key === 'category' && editing ? '其他' : '未指定';
-    if (key === 'amount') return money(value, view.currency);
-    if (key === 'type') return types[value];
-    if (key === 'account' || key === 'to_account') return accounts.find(a => a.id === value)?.label || value;
-    if (key === 'method') return methods.find(m => m.id === value)?.label || value;
-    return value;
-  }
-  const fields = <>
-    <div className="ve-grid">
-      <label>日期<input type="date" required disabled={editing && splitting} value={draft.date} onChange={e => change('date', e.target.value)} /></label>
-      {select('type', typeOptions.filter(item => item.id !== 'balance_adjustment'), true)}
-      <label>金额<Amount value={draft.amount} required disabled={editing && splitting} change={value => change('amount', value)} /></label>
-      {select('account', accounts, transfer)}
-      {transfer && select('to_account', accounts.filter(a => a.id !== draft.account), true)}
-      {select('method', methods)}
-      {select('category', named(options.entry_categories || options.categories))}
-      <label className={transfer ? undefined : 've-wide'}>对方<input value={draft.merchant} onChange={e => change('merchant', e.target.value)} /></label>
-      <label className="ve-wide">备注<textarea rows={2} value={draft.note} onChange={e => change('note', e.target.value)} /></label>
-    </div>
-    {transfer && <small>{editing && splitting ? '拆分沿用原日期、金额和转账账户。' : '请选择不同的转出和转入账户。'}</small>}
-    {editing && !!changed.length && <table className="ve-diff" aria-label="修改前后">
-      <thead><tr><th>字段</th><th>修改前</th><th>修改后</th></tr></thead>
-      <tbody>{changed.map(key => <tr key={key}>
-        <th scope="row">{labels[key]}</th><td>{display(key, initial[key])}</td><td>{display(key, draft[key])}</td>
-      </tr>)}</tbody>
-    </table>}
-  </>;
-  return splitting ? <details className="ve-original">
-    <summary>{editing ? '核对原单与修改备注' : '修改转账信息'}</summary>
-    {fields}
-  </details> : fields;
-}
-
-export function quickSubmission(text, preview) {
-  // A list parser may interpret the total and its parts as separate transactions.
-  if (/拆分|分项|待转款|走账|代管(?!费)|工作所得.*(?:其中|待转|分给)|转入.*其中/.test(text) || preview?.needs_confirmation ||
-      preview?.rows.some(row => row.needs_confirmation || row.splits?.length)) {
-    return { ready: false, confirmSplit: true };
-  }
-  if (!preview) return { label: '预览流水', ready: true };
-  const { rows } = preview;
-  const missing = rows.filter(row => !positive(row.amount)).length;
-  const accounts = rows.some(row => row.needs_account || row.type === 'transfer' &&
-    (!row.account || !row.to_account || row.account === row.to_account));
-  const partial = preview.can_save_clear && missing > 0 && missing < rows.length && !accounts &&
-    rows.every(row => row.amount == null || positive(row.amount));
-  const count = rows.length - missing;
-  return {
-    label: partial ? '先记明确的 ' + count + ' 笔' : '确认记入 ' + rows.length + ' 笔',
-    fields: partial ? { text, save_clear: true } : { text }, ready: partial || !missing && !accounts,
-    hint: partial ? '其余 ' + missing + ' 笔将留在待补金额里，也可以修改上方文字后重新预览。' : '',
-    issue: partial ? '' : (missing ? '请补充金额。' : '') + (accounts ? '请写清付款账户，转账请写清转出和转入账户。' : ''),
-  };
-}
-
-export function QuickPreview({ preview, submission, currency }) {
+function Transaction({ action, data, row }) {
+  const [kind, change] = useState(row.kind || 'expense');
+  const partsOnly = ['settle', 'split'].includes(action);
+  const [retime, setRetime] = useState(!row.id);
   return <>
-    <Review label="入账预览" rows={preview.rows} currency={currency} />
-    {submission.hint && <small>{submission.hint}</small>}
-    {submission.issue && <p role="alert" className="ve-alert">{submission.issue}</p>}
+    {row.id && <label className="ve-wide">流水编号<input name="tx_id" readOnly value={row.id} /></label>}
+    {!partsOnly && <>
+      <label>性质<select name="kind" value={kind} onChange={e => change(e.target.value)}>
+        <option value="expense">支出</option><option value="income">收入</option>
+        <option value="refund">退款</option><option value="transfer">转账</option>
+      </select></label>
+      <label>金额<input name="amount" inputMode="decimal" required defaultValue={decimal(row.cents)} /></label>
+      {retime ? <label className="ve-wide">日期或完整时刻<input name="occurred_at" required
+        placeholder="YYYY-MM-DD 或带时区的时刻" defaultValue={row.occurred_at || data.today} /></label>
+        : <button className="ve-wide" type="button" onClick={() => setRetime(true)}>保留原时刻 · 点此修改</button>}
+      <Account {...{ data }} label={kind === 'transfer' ? '转出账户' : '账户'} name="account_id" value={row.account_id}
+        required={kind === 'transfer'} />
+      {kind === 'transfer' && <Account {...{ data }} label="转入账户" name="to_account_id" value={row.to_account_id} required />}
+      <label>分类<input name="category" defaultValue={row.category} /></label>
+      <label>商户<input name="merchant" defaultValue={row.merchant} /></label>
+      <label>备注<input name="note" defaultValue={row.note} /></label>
+      <label>渠道<input name="channel" defaultValue={row.channel} /></label>
+      <label>同日顺序<input name="day_order" type="number" min="1" defaultValue={row.day_order} /></label>
+      <label>凭证域<input name="namespace" /></label><label>凭证号<input name="ref" /></label>
+      {kind === 'refund' && <label>原出款编号<input name="original_id" defaultValue={row.original_id} /></label>}
+    </>}
+    <label>工作来源<input name="work_source" defaultValue={row.work_source} /></label>
+    {action === 'settle' && <label className="ve-wide">更正旧链接的依据（新增核销留空）
+      <input name="evidence" placeholder="保留实际现金，只更正有证据的关联" />
+    </label>}
+    <Parts row={row} required={partsOnly} />
   </>;
 }
 
-export function pendingSubmission(operation, items, drafts) {
-  const answers = items.filter(({ line }) => drafts[line]?.skip || drafts[line]?.amount)
-    .map(({ line }) => drafts[line].skip ? { line, skip: true } : { line, amount: drafts[line].amount });
-  const skipped = answers.filter(item => item.skip).length;
-  const count = answers.length - skipped;
-  const summary = [count && '补记 ' + count + ' 笔', skipped && '跳过 ' + skipped + ' 笔'].filter(Boolean).join('，');
-  return {
-    fields: { resume_operation: operation, answers },
-    ready: answers.length > 0 && answers.every(item => item.skip || positive(item.amount)),
-    label: summary ? '确认' + summary : '确认补记',
-  };
-}
-
-export function PendingFields({ items, drafts, change }) {
-  return <>
-    {items.map(item => {
-      const line = item.line;
-      const answer = drafts[line] || {};
-      return <div key={line} className="ve-answer">
-        <label>
-          <strong>{item.note || item.merchant || item.category}</strong>
-          <small>{[item.occurred_at.slice(0, 10), types[item.type], item.category, item.account].filter(Boolean).join(' · ')}</small>
-          <Amount aria-label={'第 ' + line + ' 笔金额'} value={answer.amount} disabled={!!answer.skip}
-            change={amount => change(line, { ...answer, amount })} />
-        </label>
-        <label><input type="checkbox" checked={!!answer.skip}
-          onChange={e => change(line, { ...answer, skip: e.target.checked })} />这笔不用记</label>
-      </div>;
-    })}
-    {items.length > 1 && <small>留空的项目可以下次再填。</small>}
-    {items.some(item => drafts[item.line]?.skip) && <small>勾选的项目将从待补列表移除，不生成流水。</small>}
-  </>;
+export function Fields({ action, data, row = {}, month, target }) {
+  switch (action) {
+    case 'delete': return <label className="ve-wide">仅删除这笔流水<input readOnly name="id" value={row.id} /></label>;
+    case 'undo': return <label className="ve-wide">待撤销的操作编号（恢复请填删除回执编号）
+      <input name="target_op_id" required defaultValue={target} /></label>;
+    case 'import': return <>
+      <label className="ve-wide">来源标识<input name="provider" required placeholder="如 wechat" /></label>
+      <label>发卡方标识<input name="issuer" placeholder="银行或卡流水号必填" /></label>
+      <Account data={data} name="account_id" label="来源账户" />
+      <label className="ve-wide">来源时区<input name="source_tz" placeholder="如 Asia/Shanghai" /></label>
+      <label className="ve-wide">账户映射（每行填账单名称=账户编号）<textarea name="accounts" /></label>
+      <label className="ve-wide">本机账单<input type="file" name="file" required accept=".tsv,.csv,.xlsx,.json" /></label>
+    </>;
+    case 'settings': return <>
+      <label>成员编号<input name="member_id" required list="members" /></label>
+      <label>成员名称<input name="name" required /></label>
+    </>;
+    case 'account': return <>
+      <label>账户编号<input name="id" required defaultValue={row.id} readOnly={!!row.id} /></label>
+      <label>账户名称<input name="name" required defaultValue={row.name} /></label>
+      <label>类型<input name="type" required placeholder="bank / credit / cash" defaultValue={row.type} /></label>
+      <label>用途<select name="role" defaultValue={row.role || 'household'}>
+        <option value="household">家庭账户</option><option value="work">工作账户</option>
+      </select></label>
+      <label>持有人编号<input name="owner_id" list="members" defaultValue={row.owner_id} /></label>
+      <label>核对组<input name="recon_group" defaultValue={row.recon_group} /></label>
+      <label>主账户设置<select name="default"><option value="">保留现有默认户</option>
+        <option value="yes">设为默认户</option></select></label>
+      <label>期初余额<input name="opening" required defaultValue={decimal(row.opening_cents ?? 0)} /></label>
+      <label>期初状态<select name="opening_confirmed" defaultValue={row.opening_confirmed ?? 0}>
+        <option value="0">未确认</option><option value="1">已确认</option>
+      </select></label>
+    </>;
+    case 'budget': return <>
+      <label className="ve-wide">预算月份（留空为每月模板）<input type="month" name="month" defaultValue={month} /></label>
+      <label>分类（留空为总额）<input name="category" defaultValue={row.category} /></label>
+      <label>额度<input name="amount" inputMode="decimal" required defaultValue={decimal(row.cents ?? row.limit_cents)} /></label>
+    </>;
+    case 'reconcile': return <>
+      <p className="ve-wide">仅记录确认事实。合核请勾选所有相关账户，账面金额保持不变。</p>
+      {data.accounts.map(a => <div className="ve-answer" key={a.id}>
+        <label><input name="accounts" value={a.id} type="checkbox" />{a.name} · {a.id}</label>
+      </div>)}
+      <label>核对日期<input name="observed_on" type="date" required defaultValue={data.today} /></label>
+      <label>确认余额<input name="amount" required /></label>
+    </>;
+    default: return <Transaction {...{ action, data, row }} />;
+  }
 }

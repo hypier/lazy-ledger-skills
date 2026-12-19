@@ -1,81 +1,16 @@
-# Ledger contract, version 2
+# 账本结构与口径
 
-The core is `scripts/ledger_core/`. Domain code owns decimal money, account
-movements, consumption and settlement; storage owns persistence and revision
-checks; services own user profile, runtime capabilities and Git snapshots.
-Legacy command handlers continue through these boundaries.
+单库由 meta、accounts、transactions、allocations、source_refs、operations、
+budgets、merchant_rules 和 balance_observations 组成。只能通过运行接口读写。
+数据库金额、控制数和差额为整数分，录入 amount 为十进制字符串。
 
-A ledger has `schema_version`, stable `ledger_id`, increasing `revision`,
-`currency`, timestamps, `git_preference` and document collections:
-`transactions`, `accounts`, `budgets`, `categories`, `habits`, `bills`,
-`review_queue`. Unknown fields are preserved. A malformed collection or unknown
-schema version is an error, not an empty collection. Version 1 is readable;
-`migrate` previews and explicitly adopts version 2.
+查询返回 revision 和 data。列表含 rows、分页前 total。transactions 含原单、分配与凭证。
+summary 按分配统计 totals、counts、members 与分类毛支出。members 区分普通未标注
+untagged 和工作未分配 unassigned。accounts 返回含期初及收支的账面余额，排除工作户计算
+家庭合计。work_funds 区分当期所得和截止日累计已核、待核及自有余额。
+budget 返回按月和分类的有效额度。reconcile 返回每个范围的 latest 和 history。
 
-Transactions retain IDs, positive two-decimal amount, type (`expense`, `income`,
-`refund`, `transfer`), currency, occurred_at, category, source, confidence and
-optional merchant, note, account IDs/names and source evidence. This release
-supports a single currency per ledger; no implicit currency conversion.
-An unknown account remains unassigned. A transfer requires both accounts.
-
-Accounts have opening_balance and `opening_confirmed`. Default account templates
-start with an unconfirmed zero, which is a calculation baseline only. Setting
-an opening explicitly confirms it. New ledgers have no default payment account.
-`excluded_from_totals` affects personal consumption, not actual cash movement.
-`balance_effect: false` is reserved for core-generated noncash writeoff rows.
-
-An advance is an expense with `advance: open`. Its actual account outflow stays
-on the original date. Each `advance_settlements` entry names an actual income
-transaction, its amount and date. Settlement cannot exceed the remaining
-amount or precede the advance. The repayment row has a related_transaction_id
-and reimbursement/repayment relation, so it is not personal earnings.
-
-Writeoff creates a new expense for the remainder on the writeoff date, with
-`relation: writeoff`, `balance_effect: false` and the related original ID. The
-original gets `written_off_amount`, `writeoff_transaction_id` and written_off
-state. It is excluded from consumption to avoid double counting. Legacy
-written-off rows without the new link retain their original-date behavior;
-migration does not fabricate a historical writeoff date.
-
-An account can explicitly carry `role` of `work` or `household`. Omission
-retains household treatment. A work-to-household transfer may have
-`splits` with unique stable `id`, `kind` of `income` or `custody`, and positive
-cent-exact `amount`. Their sum must equal the transfer. Only income may have
-an explicit string `member_id`. Missing values are omitted and shown as
-`未分配`, independent of the original `x_member`. For income splits only,
-the exact label `未分配` after trimming also means no assignment. Omit
-`member_id` in that case. Explicit null remains invalid. Read historical
-labels as unassigned without rewriting the stored splits. Only the outgoing row
-stores `custody_settlements` with `incoming_id`, `split_id` and `amount`.
-Read all links, append just new links. Never backfill these optional fields.
-
-`counts_as` provides the ordinary membership rule. Work allocations use
-`expense_amount` and income evidence for the actual contributions.
-Decimal arithmetic is rounded at the numeric JSON boundary. Account totals are
-lifetime flows; period totals describe only the requested period. Do not equate
-a partial ledger's net flow with actual available cash.
-
-The authoritative profile lives in `<stem>-runtime/user-profile.md`, not in the
-compatibility preferences/habits caches. See [habits.md](habits.md). Capability
-versions live in `runtime.json`; see [runtime.md](runtime.md). A persisted `changes`
-list records row before/after images and revision. `operations` stores add/record
-idempotency receipts; repeating the same ID with different input is refused.
-
-The recoverable transaction bundle includes the ledger, profile and runtime
-manifest. Git history adds an optional snapshot of those three portable files.
-Local machine permissions and remote configuration do not travel in the bundle.
-See [history.md](history.md) for supported sync and restore behavior.
-
-## Household member attribution
-
-Register optional `x_member` (string) before writing member labels. It describes
-the member to whom a transaction belongs, not its merchant or payment account.
-`summarize` exposes `by_income_member` using the same income eligibility rules
-as overall totals; missing attribution appears as `未标注`, never inferred from
-account names. Internal transfers and excluded receipts remain outside income.
-`summary`, `show` and list filters accept `--member` for exact explicit labels;
-account balances still describe whole accounts, not member assets. This is an
-optional grouping/filter over existing semantics, not a new income type or a
-change to historical totals. Family membership and coverage belong in the user
-profile; importing some member income does not establish complete household
-spending or balances.
+确认余额用 reconcile 动作，条目含规范 JSON 字符串 scope_key、observed_on 和有符号
+整数 cents。单户范围为 `["account",["H"]]`，合核为 `["group",["H","K"]]`，
+账户编号排序去重。确认值减同日同范围账面值为差额。同日后写优先，撤销可回落。
+仅记录确认事实，不能反写期初、改余额或添加虚构流水。
