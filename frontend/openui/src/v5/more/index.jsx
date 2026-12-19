@@ -41,8 +41,12 @@ function LegacyReports() {
 }
 
 function Menu({ checkup = false }) {
-  const { data, navigate, privateMode } = useTools();
-  const { month, issues, coverage } = data;
+  const { data, month, latestMonth, navigate, openScope, privateMode } = useTools();
+  const { issues, coverage } = data;
+  // The all-month view supplies newest-first months. Its monthly report falls back to today on an empty book.
+  const comparisonMonth = coverage.total === 0 ? null : data.month === 'all'
+    ? data.months?.[0] || latestMonth || coverage.last?.slice(0, 7)
+    : data.monthly_report.month;
   const names = [...new Set(issues.map(issue => issueName(issue.code)))];
   const go = page => () => navigate(page, { month });
   return <>
@@ -53,16 +57,22 @@ function Menu({ checkup = false }) {
     </div>}
     <div className="mt-columns">
       <section aria-label="核对工具">
-        <h2>核对工具</h2>
-        {checkup && <MenuItem icon="bell" title="待核对" count={issues.length} hint="查看核对详情与处理建议" onClick={go('review')} />}
+        <div className="mt-between">
+          <h2>核对工具</h2>
+          {checkup && data.month !== 'all' && <Action link onClick={() => openScope('review', true)}>查看全期核对</Action>}
+        </div>
+        {checkup && <MenuItem icon="bell" title="待核对" count={issues.length}
+          hint={(data.month === 'all' ? '全部月份' : data.month) + ' · 查看详情与处理建议'} onClick={() => openScope('review')} />}
         <Tool icon="files" title="导入覆盖" hint={'账单覆盖与关联 · ' + coverage.sources.length + ' 份账单'}><Coverage /></Tool>
         <Tool icon="search" title="证据追溯" hint="按来源单号、流水编号或商户查找"><EvidencePanel /></Tool>
         <MenuItem icon="account" title="账户核对" hint="查看确认余额和核对依据" onClick={go('accounts')} />
       </section>
       <section aria-label="分析工具">
         <h2>分析工具</h2>
-        <Tool icon="group" title="临时归集" hint="按行程、商户或成员归集流水"><Analysis group /></Tool>
-        <Tool icon="chart" title="月度支出体检" hint="比较同期支出，查找变化原因"><Analysis /></Tool>
+        <Tool icon="group" title="临时归集" hint="按行程、商户或成员归集流水"><Analysis group month={data.month} /></Tool>
+        <Tool icon="chart" title="月度支出体检" hint={comparisonMonth ? comparisonMonth + ' · 比较同期支出' : '暂无流水'}>
+          {comparisonMonth ? <Analysis month={comparisonMonth} /> : <p className="mt-empty">暂无流水，无法比较月度支出。</p>}
+        </Tool>
         {!checkup && <Tool icon="pulse" title="本机 AI 分析" hint="使用浏览器已安装的模型解读收支">
           {privateMode ? <p>请先关闭隐私模式再解读收支。</p> :
             <WorkbenchContext.Provider value={{ data }}><LocalAnalysis /></WorkbenchContext.Provider>}
@@ -82,11 +92,16 @@ function Menu({ checkup = false }) {
   </>;
 }
 
-function Page({ children, back = false, ...props }) {
+function Page({ children, scopePage, ...props }) {
   const { month, refreshKey, privateMode, navigate, onChanged } = props;
   const [notice, setNotice] = useState(null);
-  const view = useView(month, refreshKey);
+  // Keep the route's source month even when requesting the whole book.
+  const all = scopePage && props.filters?.scope === 'all';
+  const view = useView(all ? 'all' : month, refreshKey);
   const { data, retry: refresh } = view;
+  function openScope(page, full = all) {
+    navigate(page, { month, filters: full ? { scope: 'all' } : {} });
+  }
   function changed(receipt) {
     setNotice({ month, message: '已保存流水分类。' +
       (receipt.history?.state === 'pending' ? '本地快照待重试，无需再次保存。' : '') });
@@ -94,11 +109,14 @@ function Page({ children, back = false, ...props }) {
     onChanged(receipt);
   }
   return <div className="v5-more">
-    {back && <Action link onClick={() => navigate('more', { month })}><Icon name="back" />返回更多</Action>}
+    {scopePage && <div className="mt-between">
+      <Action link onClick={() => navigate('more', { month })}><Icon name="back" />返回更多</Action>
+      <Action link onClick={() => openScope(scopePage, !all)}>{all ? '返回单月 · ' + month : '全部月份'}</Action>
+    </div>}
     {notice && notice.month === month && <p role="status" className="mt-success">{notice.message}</p>}
     <Feedback {...view} />
     {data && <Tools.Provider key={data.write_token} value={{
-      ...props, data, refresh, changed, ...formatters(data, privateMode),
+      ...props, data, refresh, changed, openScope, ...formatters(data, privateMode),
     }}>{children}</Tools.Provider>}
   </div>;
 }
@@ -108,9 +126,16 @@ export function More(props) {
 }
 
 export function Checkup(props) {
-  return <Page {...props} back><Inspection /><Menu checkup /></Page>;
+  return <Page {...props} scopePage="checkup"><Inspection /><Menu checkup /></Page>;
+}
+
+function ReviewPage(props) {
+  // Reloading the snapshot should not undo a user's change to the queue filters.
+  const [selection, setSelection] = useState(props.filters || {});
+  return <Page {...props} scopePage="review"><Queue selection={selection} setSelection={setSelection} /></Page>;
 }
 
 export function Review(props) {
-  return <Page {...props} back><Queue key={JSON.stringify([props.filters?.id, props.filters?.code])} /></Page>;
+  const { month, filters } = props;
+  return <ReviewPage key={JSON.stringify([month, filters?.scope, filters?.id, filters?.code])} {...props} />;
 }

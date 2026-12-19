@@ -1,19 +1,22 @@
-import React, { useState } from 'react';
+import React from 'react';
 import * as api from '../../workbench-api.mjs';
 import { types } from '../../workbench-panels.jsx';
 import { Action, Feedback, Icon, issueName, useInspection, useTools } from './shared.jsx';
 import { Evidence } from './evidence.jsx';
 
 function AccountLink({ id }) {
-  const { navigate, data } = useTools();
+  const { navigate, month } = useTools();
   return <Action link onClick={() => navigate('accounts', {
-    month: data.month, filters: id ? { account: id } : {},
+    month, filters: id ? { account: id } : {},
   })}>核对账户</Action>;
 }
 
 function Finding({ code, item }) {
-  const { text, amount, account } = useTools();
+  const { text, amount, account, data } = useTools();
   const { facts, if_confirmed: impact, ids = [] } = item;
+  const accounts = facts?.account_ids;
+  const accountId = Array.isArray(accounts) && accounts.length === 1 &&
+    data.options.accounts.some(row => row.id === accounts[0]) ? accounts[0] : undefined;
   function flowLabel(flow) {
     const route = [account(flow.account_id)];
     if (flow.to_account_id) route.push(account(flow.to_account_id));
@@ -23,7 +26,7 @@ function Finding({ code, item }) {
     {item.reopened && <span className="mt-tag">{text(item.reopened)}</span>}
     <p>{text(item.detail)}</p>
     {code === 'balance_difference' && facts && <p>
-      {text(account(facts.account_ids?.[0]))} · {facts.day} 确认日账面 {amount(facts.book_balance)}，确认余额 {amount(facts.reported_balance)}。
+      {accountId && text(account(accountId)) + ' · '}{facts.day} 确认日账面 {amount(facts.book_balance)}，确认余额 {amount(facts.reported_balance)}。
     </p>}
     {code === 'statement_mismatch' && facts && <p>
       {facts.expected_count != null && '原件 ' + facts.expected_count + ' 笔，清单 ' + facts.actual_count + ' 笔。'}
@@ -39,23 +42,24 @@ function Finding({ code, item }) {
     <div className="mt-inline">
       {ids.map((id, i) => <Evidence key={id} id={id}>查看流水{ids.length > 1 ? ' ' + (i + 1) : ''}</Evidence>)}
       {facts?.provider && <Evidence source={facts.provider}>查看来源流水</Evidence>}
-      {['balance_difference', 'negative_balance'].includes(code) && <AccountLink id={facts?.account_ids?.[0]} />}
+      {['balance_difference', 'negative_balance'].includes(code) && <AccountLink id={accountId} />}
     </div>
   </div>;
 }
 
 export function Inspection() {
-  const { data, text, navigate } = useTools();
+  const { data, text, openScope } = useTools();
   const task = useInspection();
   const { result: report, busy } = task;
+  const period = data.month === 'all' ? '全部月份' : data.month;
   function inspect(deep) {
-    task.run(deep ? '正在详查全账本，核对数据结构和历史趋势…' : '正在检查所选月份…',
+    task.run(deep ? '正在详查全账本，核对数据结构和历史趋势…' : '正在检查' + period + '…',
       () => api.checkup(data.month, deep));
   }
   return <section aria-label="账目体检">
     <div className="mt-banner">
       <div><h2><Icon name="pulse" />账目体检</h2>
-        <p>{data.month === 'all' ? '全部月份' : data.month} · 核对账单、余额、重复、还款、退款和分类。检查不会改动账本。</p>
+        <p>{period} · 核对账单、余额、重复、还款、退款和分类。检查不会改动账本。</p>
       </div>
       <div className="mt-inline">
         <Action primary disabled={!!busy} onClick={() => inspect(false)}>{report ? '重新检查' : '检查账目'}</Action>
@@ -66,7 +70,7 @@ export function Inspection() {
     {!busy && !task.error && report && <div className="mt-results">
       <div className="mt-between">
         <h3>{report.integrity ? '全账本详查结果' : '基础体检结果'}</h3>
-        <Action link onClick={() => navigate('review', { month: data.month })}>查看核对队列<Icon name="arrow" /></Action>
+        <Action link onClick={() => openScope('review', !!report.integrity || data.month === 'all')}>查看核对队列<Icon name="arrow" /></Action>
       </div>
       {report.integrity && <>
         <p>全账本详查包含数据结构和历史趋势。{report.analysis_skipped ? '数据异常，已暂停金额分析。' :
@@ -88,10 +92,9 @@ export function Inspection() {
   </section>;
 }
 
-export function Queue() {
-  const { data, filters = {}, text, amount, navigate, refresh, privateMode } = useTools();
-  const [code, setCode] = useState(filters.code || '');
-  const [id, setId] = useState(filters.id || '');
+export function Queue({ selection, setSelection }) {
+  const { data, text, amount, openScope, refresh, privateMode } = useTools();
+  const { code = '', id } = selection;
   const codes = new Set(data.issues.map(item => item.code));
   if (code) codes.add(code);
   const rows = data.issues.filter(item => (!code || item.code === code) &&
@@ -100,15 +103,18 @@ export function Queue() {
     <div className="mt-between">
       <h2><Icon name="bell" />待核对 <span className="mt-tag">{rows.length} 项</span></h2>
       <div className="mt-inline">
-        <select aria-label="核对类型" value={code} onChange={event => setCode(event.target.value)}>
+        <select aria-label="核对类型" value={code} onChange={event => setSelection({ id, code: event.target.value })}>
           <option value="">全部类型</option>
           {[...codes].map(value => <option key={value} value={value}>{issueName(value)}</option>)}
         </select>
-        {(code || id) && <Action link onClick={() => { setCode(''); setId(''); }}>清除筛选</Action>}
+        {(code || id) && <Action link onClick={() => setSelection({})}>清除筛选</Action>}
         <Action onClick={refresh}>刷新队列</Action>
       </div>
     </div>
-    <p>{data.month === 'all' ? '全部月份' : data.month} · 打开证据不会变更核对状态。</p>
+    <div className="mt-between">
+      <p>{data.month === 'all' ? '全部月份' : data.month} · 打开证据不会变更核对状态。</p>
+      <Action link onClick={() => openScope('checkup')}>查看体检</Action>
+    </div>
     {rows.length ? <ul className="mt-list">{rows.map((item, index) => <li className="mt-between" key={item.id || index}>
       <div>
         <strong>{issueName(item.code)}</strong>{item.merchant && ' · ' + text(item.merchant)}
@@ -122,9 +128,9 @@ export function Queue() {
       </div>
       <div className="mt-inline">
         {item.transaction_id && <Evidence id={item.transaction_id} issue={item}>核对详情</Evidence>}
-        {['balance_difference', 'negative_balance'].includes(item.code) && <AccountLink />}
+        {['balance_difference', 'negative_balance'].includes(item.code) && <AccountLink id={item.account_id} />}
         {!item.transaction_id && !['balance_difference', 'negative_balance'].includes(item.code) &&
-          <Action link onClick={() => navigate('checkup', { month: data.month })}>查看体检</Action>}
+          <Action link onClick={() => openScope('checkup')}>查看体检</Action>}
       </div>
     </li>)}</ul> : <p className="mt-empty">{code || id ? '没有符合筛选条件的事项。' : '当前范围没有待核对事项。'}</p>}
   </section>;
