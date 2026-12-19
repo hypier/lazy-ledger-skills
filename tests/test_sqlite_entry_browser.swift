@@ -12,6 +12,18 @@ if #available(macOS 14, *) { configuration.preferences.inactiveSchedulingPolicy 
 let view = WKWebView(frame: CGRect(x: 0, y: 0, width: Int(args[2])!, height: 844), configuration: configuration)
 
 class Navigation: NSObject, WKNavigationDelegate {
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(action.request.url == url ? .allow : .cancel)
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        print(error)
+        exit(3)
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        print("Web content process stopped")
+        exit(4)
+    }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         webView.callAsyncJavaScript(source, arguments: [:], in: nil, in: .page) { result in
             switch result {

@@ -506,8 +506,8 @@ class Source:
             require(default in (None, prefs["default_account_id"]), "default_conflict")
             default = default or prefs["default_account_id"]
         require(default is None or not self.accounts[default].get("archived"), "default_account")
-        return default, {"members": self.members, "category_parents": self.parents,
-                         "presentation": self.profile.get("presentation", {})}
+        return default, {"members": self.members, "categories": self.parents,
+                         "display": self.profile.get("presentation", {})}
 
     def merchant_rules(self):
         categories, aliases = {}, {}

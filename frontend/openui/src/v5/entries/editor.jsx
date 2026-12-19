@@ -4,12 +4,12 @@ import { formPayload, decimal, labels, importOptions } from './fields.mjs';
 import { Fields } from './forms.jsx';
 import { Icon } from './ui.jsx';
 
-const titles = { record: '记一笔', edit: '编辑流水', delete: '删除流水', undo: '撤销操作 / 恢复',
+const titles = { record: '记一笔', edit: '编辑流水', link: '补充凭证', delete: '删除流水', undo: '撤销操作 / 恢复',
   import: '导入账单', account: '设置账户', settings: '设置成员', budget: '设置预算', reconcile: '确认余额',
   split: '分配原单', settle: '核销原单' };
 const stats = { income: '收入', expense: '支出', refund: '退款', net: '结余', custody_open: '代管待核', owned: '家庭自有' };
 const controls = ['count', 'income_cents', 'expense_cents', 'refund_cents', 'transfer_cents'];
-const disposition = { new: '新增', existing: '已存在', link: '补证', skip: '确认跳过', cancelled: '源端取消', conflict: '待核' };
+const disposition = { new: '新增', existing: '已存在', link: '补证', skipped: '确认跳过', cancelled: '源端取消', pending: '待核' };
 
 function Changes({ title, values, names = {} }) {
   return <div><strong>{title}</strong>
@@ -65,7 +65,7 @@ function Receipt({ receipt, payload, onDecision, busy }) {
   </>;
 }
 
-export function EntryDialog({ edit, month, onClose, onChanged, privateMode }) {
+export function EntryDialog({ edit, month, onClose, onChanged, privateMode, loadedRevision }) {
   const { data, row } = edit;
   const [action, setAction] = useState(edit.action);
   const [trial, setTrial] = useState(null);
@@ -124,7 +124,7 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode }) {
     {privateMode ? <p>请先显示金额再核对操作。</p> : <>
       {error && <p className="ve-alert" role="alert">{error}</p>}
       {!trial && edit.action === 'edit' && <label>操作<select value={action} disabled={busy} onChange={e => choose(e.target.value)}>
-        {['edit', 'split', 'settle', 'delete'].map(k => <option key={k} value={k}>{titles[k]}</option>)}
+        {['edit', 'link', 'split', 'settle', 'delete'].map(k => <option key={k} value={k}>{titles[k]}</option>)}
       </select></label>}
       <form onSubmit={preview} autoComplete="off" hidden={!!trial}>
         <fieldset disabled={busy || !!trial} className="ve-grid">
@@ -147,7 +147,8 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode }) {
           {pending && <button type="button" disabled={busy} className={action === 'delete' ? 've-danger' : 've-primary'}
             onClick={() => submit(() => trial.payload, true)}>
             {error ? '用原请求重试' : action === 'delete' ? '确认删除' : '确认保存'}</button>}
-          {saved && <button type="button" className="ve-primary" onClick={onClose}>完成</button>}
+          {saved && <button type="button" className="ve-primary" onClick={onClose}
+            disabled={loadedRevision != null && loadedRevision < trial.receipt.revision}>完成</button>}
         </div>
       </>}
     </>}

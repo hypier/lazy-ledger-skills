@@ -122,7 +122,8 @@ def make_handler(ledger_path):
                 if self.command == "POST":
                     if path == "/api/write" and not url.query:
                         body = commands.decode(self._read("application/json"))
-                        return _send(self, 200, commands.write_request(database, body))
+                        result = commands.write_request(database, body)
+                        return _send(self, 400 if result["conflicts"] else 200, result)
                     if path == "/api/parse":
                         params = _params(url.query)
                         if set(params) != {"format", "provider"}:

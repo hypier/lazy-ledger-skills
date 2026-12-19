@@ -60,6 +60,18 @@ def check_summary(data, flow):
                 equal(counts.get(kind, 0), flow["counts"].get((key, kind), 0), "member_count")
 
 
+def check_work(actual, expected):
+    equal(actual["settled"], expected.get("settled", 0), "settled")
+    equal(actual["custody_open"], expected.get("pending", 0), "pending")
+    for field in ("open_count", "settled_count"):
+        equal(actual[field], expected.get(field, 0), field)
+    for kind in ("custody", "pay", "return", "pay_refund"):
+        equal(actual[kind], expected.get("gross", {}).get(kind, 0), "work_gross")
+        equal(actual[kind + "_count"], expected.get("counts", {}).get(kind, 0), "work_count")
+    equal(actual["part_count"], expected.get("parts", 0), "work_parts")
+    equal(actual["link_count"], expected.get("links", 0), "work_links")
+
+
 def check_views(query, conn, want):
     """Check C's published API in addition to exact business keys from read_sql."""
     statements = want["statements"]
@@ -82,6 +94,11 @@ def check_views(query, conn, want):
         members = view(query, conn, "members", **filters)
         equal(members["totals"], flow["totals"], "members_view")
         equal(members["total"], len(flow["members"]), "member_rows")
+        members_by_id = indexed(members["rows"], lambda r: r["member_id"])
+        equal(set(members_by_id), set(flow["members"]), "member_ids")
+        for key, values in flow["members"].items():
+            for kind in flow["totals"]:
+                equal(members_by_id[key][kind], values.get(kind, 0), "member_amount")
         budget = view(query, conn, "budget", **filters)
         cells = indexed(budget["rows"], lambda r: (r["month"], r["category"]))
         equal({k: (v["limit"], v["spent"], v["remaining"]) for k, v in cells.items()},
@@ -93,15 +110,36 @@ def check_views(query, conn, want):
         equal({k: (r["opening_cents"], r["inflow"], r["outflow"], r["balance"]) for k, r in by_id.items()},
               {k: (r["opening"], r["income"], r["expense"], r["balance"]) for k, r in stock["accounts"].items()},
               "account_close")
+        equal(accounts["totals"]["owned"], stock["owned"], "accounts_owned")
         scopes = view(query, conn, "reconcile", end=end)
         latest = {}
         for r in scopes["rows"]:
             key = r["scope_key"]
             obs = r["latest"]
-            latest[key if isinstance(key, str) else canonical(key)] = (obs["observed_on"], obs["cents"])
-        equal(latest, {k: v[:2] for k, v in stock["observations"].items()}, "observed_close")
+            key = canonical(key)
+            latest[key] = (obs["observed_on"], obs["cents"], -obs["difference"])
+            history = [(o["observed_on"], o["seq"], o["cents"]) for o in r["history"]]
+            equal(history, sorted((d, i, n) for i, (scope, d, n) in enumerate(want["observations"])
+                                  if scope == key and d <= last), "scope_history")
+        equal(latest, stock["observations"], "observed_close")
         work = view(query, conn, "work_funds", **filters)
         equal(work["income"], sum(flow["work"].values()), "work_income")
+        equal(work["owned"], stock["owned"], "work_owned")
+        check_work(work["totals"], stock["custody"].get((), {}))
+        sources = indexed(work["by_source"], lambda r: (r["work_source"], r["account_id"]))
+        equal(set(sources), {k for k in stock["custody"] if len(k) == 2}, "work_sources")
+        for key, actual in sources.items():
+            check_work(actual["totals"], stock["custody"][key])
+        chains = indexed(work["rows"], lambda r: (r["work_source"], r["account_id"], r["tx_id"], r["part"]))
+        equal(set(chains), {k for k in stock["custody"] if len(k) == 4}, "work_chain")
+        for key, actual in chains.items():
+            chain = stock["custody"][key]
+            equal((actual["settled"], actual["custody_open"], len(actual["links"])),
+                  (chain["settled"], chain["pending"], chain["links"]), "work_chain_balance")
+            for link in actual["links"]:
+                part = want["parts"][link["tx_id"], link["part"]]
+                equal((link["kind"], link["cents"], (link["parent_tx"], link["parent_part"])),
+                      (part.kind, part.amount, part.parent), "work_parent")
         equal(work["total"], stock["custody"].get((), {}).get("parts", 0), "custody_parts")
 
 
@@ -111,6 +149,9 @@ def inspect(database, want):
         # SQLite integrity diagnostics are not admitted by the SELECT-only SQL interface.
         equal([r[0] for r in conn.execute("PRAGMA integrity_check")], ["ok"], "integrity")
         equal(list(conn.execute("PRAGMA foreign_key_check")), [], "foreign_keys")
+    # Integrity PRAGMAs may open a temp database. Keep the single-file SQL
+    # authorizer on its own read-only connection.
+    with closing(db.connect(explicit(database), readonly=True)) as conn:
         tables = {"meta": query.read_sql(conn, "SELECT * FROM meta")}
         # A restore may insert in a different physical order from the migration.
         keys = dict(accounts="id", transactions="id", allocations="tx_id,part", merchant_rules="match_key",

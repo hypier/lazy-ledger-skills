@@ -88,7 +88,8 @@ export function decide(payload, conflict, decision) {
   const copy = structuredClone(payload);
   const item = conflict.row == null
     ? copy.items?.length === 1 && copy.items[0]
-    : copy.items?.find(i => i.row === conflict.row);
+    : copy.action === 'import' ? copy.items?.find(i => i.row === conflict.row)
+      : copy.items?.[conflict.row - 1];
   if (!item) throw error('invalid_request');
   delete item.link_to;
   delete item.distinct_from;

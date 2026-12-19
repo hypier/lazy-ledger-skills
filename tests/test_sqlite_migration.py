@@ -1,5 +1,5 @@
-"""Offline v2 migration. Optional Stage-0 shim exists only in this test module."""
-from contextlib import closing, contextmanager
+"""Offline v2 migration. Exercise real disk modules."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -7,13 +7,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts"), str(ROOT / "tests")]
 import test_sqlite_migration_fixture as f
+from ledger_core import db, match, query, write
 from tools import check_v2, migrate_v2
 from tools.v2_source import Rejected, canonical
 from tools.v2_audit import compare
@@ -41,6 +40,12 @@ class TestMigration(unittest.TestCase):
 
     def expected(self, pkg):
         return check_v2.oracle(*self.seal(pkg), self.root)
+
+    def roundtrip(self, pkg):
+        source, digest = self.seal(pkg)
+        destination = self.root / f"roundtrip-{self.serial}.db"
+        migrate_v2.migrate(source, digest, destination)
+        self.assertTrue(check_v2.verify(source, digest, destination, self.root)["roundtrip"])
 
     def reject(self, pkg):
         with self.assertRaises(Rejected):
@@ -129,14 +134,24 @@ class TestMigration(unittest.TestCase):
             self.assertEqual(want["refs"][token], owner)
             self.assertEqual([r["tx_id"] for r in tables["source_refs"]
                               if (r["namespace"], r["ref"]) == token], [owner])
-        if (ROOT / "scripts/ledger_core/db.py").exists() or os.environ.get("SQLITE_MIGRATION_SCHEMA"):
-            with contract():
-                from ledger_core import db, query
-                migrate_v2.migrate(*self.seal(pkg), self.db)
-                with closing(db.connect(self.db, readonly=True)) as conn:
-                    for token, owner in imported.items():
-                        matches = query.read_sql(conn, "SELECT tx_id FROM source_refs WHERE namespace=? AND ref=?", token)
-                        self.assertEqual(matches, [{"tx_id": owner}])
+        migrate_v2.migrate(*self.seal(pkg), self.db)
+        with closing(db.connect(self.db, readonly=True)) as conn:
+            for token, owner in imported.items():
+                matches = query.read_sql(conn, "SELECT tx_id FROM source_refs WHERE namespace=? AND ref=?", token)
+                self.assertEqual(matches, [{"tx_id": owner}])
+        with closing(db.connect(self.db)) as conn:
+            before = query.query(conn, dict(view="summary"))["data"]
+            for issuer, account, day, kind, value, owner in (
+                ("issuer1", "H", "04", "消费", "3.17", "sale"),
+                ("issuer2", "K", "01", "收入", "2.00", "shift"),
+            ):
+                path = self.root / "card.csv"
+                path.write_text(f"消费日期,交易性质,入账金额,交易号\n2032-11-{day},{kind},{value},0001\n", encoding="utf8")
+                parsed = match.parse_statement(path, provider="credit", options=dict(issuer=issuer, account_id=account))
+                result = self.commit(conn, issuer, "import", **parsed)
+                self.assertEqual(result["dispositions"][0]["id"], owner)
+                self.assertEqual(query.query(conn, dict(view="summary"))["data"], before)
+            self.assertEqual(conn.execute("SELECT count(*) FROM transactions").fetchone()[0], 14)
         next(r for r in tables["source_refs"] if r["namespace"] == "bank/issuer2")["namespace"] = "bank/other"
         with self.assertRaisesRegex(Rejected, "refs"):
             compare(want, tables, receipt)
@@ -186,6 +201,7 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(reports["end", "2032-10-31"]["observations"][group][1], 8000)
         self.assertEqual(reports["end", "2032-11-30"]["observations"][group][1], 12700)
         self.assertEqual(reports["final"]["observations"][group][1], 12700)
+        self.roundtrip(pkg)
 
     def test_no_activity_carries_custody_until_refund(self):
         pkg = f.external()
@@ -197,6 +213,7 @@ class TestMigration(unittest.TestCase):
                           ("2032-11-30", "2032-12-31", "2033-01-31", "2033-02-28")],
                          [30000, 30000, 40000, 0])
         self.assertEqual(reports["month", "2032-12-01"]["counts"], {})
+        self.roundtrip(pkg)
 
     def test_external_refund_before_reuse(self):
         pkg = f.external()
@@ -211,7 +228,7 @@ class TestMigration(unittest.TestCase):
         self.reject(pkg)
         pkg["confirmed"]["rows"]["refund"]["day_order"] = 1
         pkg["confirmed"]["rows"]["return"]["day_order"] = 2
-        self.prepare(pkg)
+        self.roundtrip(pkg)
         pkg["confirmed"]["rows"]["return"]["day_order"] = 1
         self.reject(pkg)
         row(pkg, "return")["occurred_at"] = "2032-11-29"
@@ -231,6 +248,7 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(totals["counts"], {"custody": 1, "pay": 1, "return": 1, "pay_refund": 1})
         self.assertEqual((totals["parts"], totals["links"], totals["settled_count"]), (2, 5, 2))
         self.assertEqual(report["all"]["totals"], dict(income=0, expense=1000, refund=500, net=-500))
+        self.roundtrip(pkg)
 
     def test_adjustment_remainder_negative_and_full_settlement_ignored(self):
         pkg = f.package()
@@ -241,6 +259,7 @@ class TestMigration(unittest.TestCase):
         row(pkg, "pay").update(amount=2)
         tables, _ = self.prepare(pkg)
         self.assertEqual([p["kind"] for p in tables["allocations"] if p["tx_id"] == "pay"], ["pay"])
+        self.roundtrip(pkg)
 
     def test_invalid_sources_and_unresolved_facts(self):
         for label, change in [
@@ -331,163 +350,102 @@ class TestMigration(unittest.TestCase):
             migrate_v2.prepare(path, "b" * 64, self.root)
 
     def test_disk_contract(self):
-        with contract() as shim:
-            for i, factory in enumerate((f.package, f.external)):
-                package, digest = self.seal(factory())
-                if shim:
-                    shim.query = fixture_views(self.expected(factory()))
-                db = self.root / f"demo{i}.sqlite"
-                original = package.read_bytes()
-                self.assertEqual(migrate_v2.migrate(package, digest, db)["revision"], 1)
-                if i == 0:
-                    from ledger_core import db as database, query
-                    with closing(database.connect(db, readonly=True)) as conn:
-                        observed = query.read_sql(conn,
-                            "SELECT revision,seq,cents FROM balance_observations WHERE scope_key=? "
-                            "AND observed_on<=? ORDER BY observed_on DESC,revision DESC,seq DESC",
-                            ('["group",["H","K"]]', "2032-11-30"))
-                        self.assertEqual(observed, [dict(revision=1, seq=2, cents=12500),
-                                                    dict(revision=1, seq=0, cents=12300)])
-                self.assertTrue(check_v2.verify(package, digest, db, self.root)["roundtrip"])
-                with self.assertRaisesRegex(Rejected, "unsafe_path"):
-                    migrate_v2.migrate(package, digest, db)
-                self.assertEqual(original, package.read_bytes())
-                with closing(sqlite3.connect(db)) as conn, conn:
-                    conn.execute("UPDATE transactions SET cents=cents+1 WHERE id='pay'")
-                with self.assertRaisesRegex(Rejected, "control_mismatch"):
-                    check_v2.verify(package, digest, db, self.root)
+        for i, factory in enumerate((f.package, f.external)):
+            package, digest = self.seal(factory())
+            db = self.root / f"demo{i}.sqlite"
+            original = package.read_bytes()
+            self.assertEqual(migrate_v2.migrate(package, digest, db)["revision"], 1)
+            if i == 0:
+                from ledger_core import db as database, query
+                with closing(database.connect(db, readonly=True)) as conn:
+                    observed = query.read_sql(conn,
+                        "SELECT revision,seq,cents FROM balance_observations WHERE scope_key=? "
+                        "AND observed_on<=? ORDER BY observed_on DESC,revision DESC,seq DESC",
+                        ('["group",["H","K"]]', "2032-11-30"))
+                    self.assertEqual(observed, [dict(revision=1, seq=2, cents=12500),
+                                                dict(revision=1, seq=0, cents=12300)])
+            self.assertTrue(check_v2.verify(package, digest, db, self.root)["roundtrip"])
+            with self.assertRaisesRegex(Rejected, "unsafe_path"):
+                migrate_v2.migrate(package, digest, db)
+            self.assertEqual(original, package.read_bytes())
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE transactions SET cents=cents+1 WHERE id='pay'")
+            with self.assertRaisesRegex(Rejected, "control_mismatch"):
+                check_v2.verify(package, digest, db, self.root)
+
 
     def test_page_and_month_contract(self):
-        seen = []
+        pkg = f.package()
+        pkg["ledger"]["transactions"].extend(f.tx(f"page-{i}", "expense", "0.01", "11-15") for i in range(389))
+        path, digest = self.seal(pkg)
+        migrate_v2.migrate(path, digest, self.db)
+        self.assertTrue(check_v2.verify(path, digest, self.db, self.root)["roundtrip"])
+        with closing(db.connect(self.db, readonly=True)) as conn:
+            all_rows = check_v2.view(query.query, conn, "transactions")["rows"]
+            pages = [query.query(conn, dict(view="transactions", limit=200, offset=n))["data"]["rows"]
+                     for n in (0, 200, 400)]
+            self.assertEqual([len(p) for p in pages], [200, 200, 3])
+            self.assertEqual(all_rows, sum(pages, []))
+            self.assertEqual(len({r["id"] for r in all_rows}), 403)
+        want = self.expected(pkg)
+        with closing(db.connect(self.db)) as conn:
+            conn.execute("UPDATE budgets SET cents=cents+1 WHERE category=''")
+            with self.assertRaisesRegex(Rejected, "month_category"):
+                check_v2.check_views(query.query, conn, want)
 
-        def paged(conn, params):
-            offset = params["offset"]
-            seen.append(offset)
-            return dict(revision=1, data=dict(total=403, rows=list(range(offset, min(403, offset + params["limit"])))))
+    def test_missing_row_and_scope_change(self):
+        package, digest = self.seal(f.package())
+        for i, change in enumerate((
+            """DELETE FROM allocations WHERE tx_id='unknown'; DELETE FROM transactions WHERE id='unknown';""",
+            """UPDATE balance_observations SET scope_key='["account",["K"]]' WHERE seq=2;""",
+        )):
+            path = self.root / f"fault{i}.db"
+            migrate_v2.migrate(package, digest, path)
+            with closing(db.connect(path)) as conn:
+                conn.executescript(change)
+            with self.assertRaisesRegex(Rejected, "control_mismatch"):
+                check_v2.verify(package, digest, path, self.root)
 
-        self.assertEqual(check_v2.view(paged, None, "transactions")["rows"], list(range(403)))
-        self.assertEqual(seen, [0, 200, 400])
-        with self.assertRaisesRegex(Rejected, "incomplete_page"):
-            check_v2.view(lambda *_: dict(revision=1, data=dict(total=2, rows=[])), None, "accounts")
-        want = self.expected(f.package())
-        sample = fixture_views(want)
+    def commit(self, conn, op, action, **kwargs):
+        req = dict(book_id="demo", op_id=op, expected_revision=db.revision(conn), action=action, **kwargs)
+        preview = write.write(dict(req, mode="preview"), True, conn=conn)
+        self.assertFalse(preview["conflicts"], preview["conflicts"])
+        confirmed = dict(req, mode="confirm", result_hash=preview["result_hash"], confirm=True)
+        result = write.write(confirmed, False, conn=conn)
+        self.assertTrue(result["saved"], result)
+        self.assertTrue(write.write(confirmed, False, conn=conn)["replayed"])
+        return result
 
-        def wrong_month_total(conn, params):
-            result = sample(conn, params)
-            if params["view"] == "budget":
-                for r in result["data"]["rows"]:
-                    if r["category"] == "":
-                        r["spent"] -= 1
-            return result
+    def test_reimport_after_migration_and_delete_restore(self):
+        migrate_v2.migrate(*self.seal(f.package()), self.db)
+        with closing(db.connect(self.db)) as conn:
+            for target in ("init", "old"):
+                failure = write.write(dict(book_id="demo", expected_revision=1, action="undo", op_id="denied",
+                                           mode="preview", target_op_id=target), True, conn=conn)
+                self.assertEqual(failure["conflicts"], [{"code": "undo_conflict"}])
 
-        with self.assertRaisesRegex(Rejected, "month_category"):
-            check_v2.check_views(wrong_month_total, None, want)
-
-
-def fixture_views(gold):
-    """Render frozen synthetic expectations in C's published shapes. No production code."""
-    from datetime import date, timedelta
-
-    def query(conn, filters):
-        name = filters["view"]
-        start = filters.get("start")
-        last = (date.fromisoformat(filters["end"]) - timedelta(days=1)).isoformat() if "end" in filters else None
-        reports = gold["statements"]
-        stock = reports["end", last] if last else reports["final"]
-        flow = reports["all"] if not start else reports["month" if start[:7] == last[:7] else "span", start]
-        rows, data = [], {}
-        if name == "transactions":
-            rows = [dict(t, allocations=[p for p in gold["parts"] if p[0] == k],
-                         refs=[v for v in gold["refs"].values() if v == k]) for k, t in gold["cash"].items()]
-        elif name == "summary":
-            kinds = ("income", "expense", "refund")
-            data.update(totals=flow["totals"], count=flow["count"],
-                        counts={k: flow["counts"].get(k, 0) for k in kinds},
-                        members={tag: {k: v.get(k, 0) for k in flow["totals"]} for tag, v in flow["members"].items()},
-                        member_counts={tag: {k: flow["counts"].get((tag, k), 0) for k in kinds}
-                                       for tag in flow["members"]})
-        elif name == "members":
-            data.update(totals=flow["totals"])
-            rows = list(flow["members"].values())
-        elif name == "budget":
-            rows = [dict(month=start[:7], category=k, limit=n, spent=v, remaining=n-v)
-                    for k, (n, v) in reports["budget", start].items()]
-        elif name == "accounts":
-            data.update(unknown_count=stock["unknown"])
-            rows = [dict(id=k, opening_cents=v["opening"], inflow=v["income"], outflow=v["expense"],
-                         balance=v["balance"]) for k, v in stock["accounts"].items()]
-        elif name == "reconcile":
-            rows = [dict(scope_key=k, latest=dict(observed_on=v[0], cents=v[1]))
-                    for k, v in stock["observations"].items()]
-        elif name == "work_funds":
-            data.update(income=sum(flow["work"].values()))
-            rows = [v for k, v in stock["custody"].items() if len(k) == 4]
-        if name != "summary":
-            start = filters["offset"]
-            data.update(total=len(rows), rows=rows[start:start + filters["limit"]])
-        return dict(revision=1, data=data)
-
-    return query
-
-
-@contextmanager
-def contract():
-    """Prefer actual A/C after integration. External frozen DDL is test-only."""
-    if (ROOT / "scripts/ledger_core/db.py").exists():
-        yield
-        return
-    path = os.environ.get("SQLITE_MIGRATION_SCHEMA")
-    if not path:
-        raise unittest.SkipTest("provide temporary frozen schema.sql until A/C integration")
-    ddl = Path(path).read_text()
-
-    def connect(path, readonly=False):
-        db = sqlite3.connect(path.as_uri() + ("?mode=ro" if readonly else ""), uri=True)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        return db
-
-    def insert(db, tables):
-        for table, rows in tables.items():
-            for item in rows:
-                fields = ",".join(item)
-                params = ",".join("?" for _ in item)
-                db.execute(f"INSERT INTO {table} ({fields}) VALUES ({params})", tuple(item.values()))
-
-    def load_initial(path, tables, *, receipt):
-        if not path.parent.is_dir() or path.exists():
-            raise AssertionError("load_initial needs a new path")
-        with closing(connect(path)) as db, db:
-            db.executescript(ddl)
-            db.execute("INSERT INTO operations VALUES (1,'init','test','init',0,NULL,'[]',?)", (canonical(receipt),))
-            insert(db, {k: v for k, v in tables.items() if k != "meta"})
-            insert(db, {"meta": tables["meta"]})
-        return 1
-
-    def read_sql(conn, sql, params=()):
-        return [dict(r) for r in conn.execute(sql, params)]
-
-    def backup(conn, output_dir):
-        output = output_dir / "shim.json"
-        tables = {r[0]: read_sql(conn, "SELECT * FROM " + r[0] + " ORDER BY rowid")
-                  for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        for row in tables["transactions"]:
-            row.pop("date_only")
-        output.write_text(canonical(tables))
-        return output
-
-    def restore(json_path, new_db_path):
-        with closing(connect(new_db_path)) as db, db:
-            db.executescript(ddl)
-            db.execute("PRAGMA defer_foreign_keys=ON")
-            insert(db, json.loads(json_path.read_bytes()))
-
-    import ledger_core
-    shim = SimpleNamespace(read_sql=read_sql)
-    with patch.multiple(ledger_core, create=True, db=SimpleNamespace(connect=connect),
-                        write=SimpleNamespace(load_initial=load_initial), query=shim,
-                        backup=SimpleNamespace(backup=backup, restore=restore)):
-        yield shim
+            def snapshot():
+                return query.query(conn, dict(view="summary"))["data"]
+            before = snapshot()
+            self.commit(conn, "delete-old", "delete", tx_id="unknown")
+            self.assertEqual(before["totals"]["expense"] - snapshot()["totals"]["expense"], 2)
+            self.commit(conn, "restore-old", "undo", target_op_id="delete-old")
+            self.assertEqual(snapshot(), before)
+            for provider, options, csv in (
+                ("wechat", {}, "交易时间,交易单号,商户单号,收/支,金额\n2032-11-03T09:21:05.125+08:00,0001,0001,支出,3.17\n"),
+                ("credit", {"issuer": "issuer1"}, "消费日期,交易说明,入账金额,交易性质,交易号\n2032-11-04,kiosk,3.17,消费,0001\n"),
+            ):
+                path = self.root / "import.csv"
+                path.write_text(csv, encoding="utf8")
+                parsed = match.parse_statement(path, provider=provider, options=dict(options, account_id="H"))
+                result = self.commit(conn, provider, "import", **parsed)
+                self.assertIn(result["dispositions"][0]["status"], ("link", "existing"))
+                self.assertEqual(self.commit(conn, provider + "-repeat", "import", **parsed)
+                                 ["dispositions"][0]["status"], "existing")
+                self.assertEqual(snapshot(), before)
+            refs = conn.execute("SELECT namespace, tx_id FROM source_refs WHERE ref='0001' ORDER BY namespace")
+            self.assertEqual([tuple(r) for r in refs], [(k, "sale") for k in ("credit/issuer1", "wechat", "wechat_order")])
+            self.assertEqual(conn.execute("SELECT count(*) FROM transactions").fetchone()[0], 14)
 
 
 if __name__ == "__main__":

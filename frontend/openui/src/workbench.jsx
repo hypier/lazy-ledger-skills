@@ -48,7 +48,7 @@ function Workbench({ book, error, refresh, refreshKey }) {
     <Page {...common} hidePrivacyToggle latestMonth={book.months[0]}
       renderSummary={month === 'all' ? (view, loading) =>
         <AllMonths {...common} view={view} loading={loading} onRefresh={refresh} /> : undefined} />
-    {edit && <EntryDialog {...{ edit, month, privateMode }} onChanged={saved} onClose={() => setEdit(null)} />}
+    {edit && <EntryDialog {...{ edit, month, privateMode }} loadedRevision={error ? null : book.revision} onChanged={saved} onClose={() => setEdit(null)} />}
   </Shell>;
 }
 

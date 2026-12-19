@@ -59,19 +59,25 @@ function Transaction({ action, data, row }) {
       <label>备注<input name="note" defaultValue={row.note} /></label>
       <label>渠道<input name="channel" defaultValue={row.channel} /></label>
       <label>同日顺序<input name="day_order" type="number" min="1" defaultValue={row.day_order} /></label>
-      <label>凭证域<input name="namespace" /></label><label>凭证号<input name="ref" /></label>
-      {kind === 'refund' && <label>原出款编号<input name="original_id" defaultValue={row.original_id} /></label>}
+      {action === 'record' && <>
+        <label>凭证域<input name="namespace" /></label><label>凭证号<input name="ref" /></label>
+      </>}
+      {kind === 'refund' && action === 'record' && <label>原出款编号<input name="original_id" defaultValue={row.original_id} /></label>}
     </>}
     <label>工作来源<input name="work_source" defaultValue={row.work_source} /></label>
     {action === 'settle' && <label className="ve-wide">更正旧链接的依据（新增核销留空）
       <input name="evidence" placeholder="保留实际现金，只更正有证据的关联" />
     </label>}
-    <Parts row={row} required={partsOnly} />
+    {action !== 'edit' && <Parts row={row} required={partsOnly} />}
   </>;
 }
 
 export function Fields({ action, data, row = {}, month, target }) {
   switch (action) {
+    case 'link': return <>
+      <label>流水编号<input name="tx_id" readOnly value={row.id} /></label>
+      <label>凭证域<input name="namespace" required /></label><label>凭证号<input name="ref" required /></label>
+    </>;
     case 'delete': return <label className="ve-wide">仅删除这笔流水<input readOnly name="id" value={row.id} /></label>;
     case 'undo': return <label className="ve-wide">待撤销的操作编号（恢复请填删除回执编号）
       <input name="target_op_id" required defaultValue={target} /></label>;
@@ -81,7 +87,7 @@ export function Fields({ action, data, row = {}, month, target }) {
       <Account data={data} name="account_id" label="来源账户" />
       <label className="ve-wide">来源时区<input name="source_tz" placeholder="如 Asia/Shanghai" /></label>
       <label className="ve-wide">账户映射（每行填账单名称=账户编号）<textarea name="accounts" /></label>
-      <label className="ve-wide">本机账单<input type="file" name="file" required accept=".tsv,.csv,.xlsx,.json" /></label>
+      <label className="ve-wide">本机账单<input type="file" name="file" required accept=".tsv,.csv" /></label>
     </>;
     case 'settings': return <>
       <label>成员编号<input name="member_id" required list="members" /></label>

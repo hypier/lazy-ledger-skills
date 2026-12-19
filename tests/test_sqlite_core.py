@@ -381,12 +381,16 @@ os._exit(72 if r['saved'] else 1)
         self.assertEqual(db.revision(self.conn), 2)
 
     def test_legacy_json_paths_fail_before_touching_disk(self):
-        from ledger_core.services import business, maintenance
+        from ledger_core.services import business, history, imports, maintenance, migrations, preview, remotes, reports
         from ledger_core.storage import documents, repository
         source = self.root / "source.json"
         for fn, args in ((business.execute, (source, "record", {})), (repository.save, (source, {})),
                          (documents.atomic_write_json, (source, {})), (documents.ledger_lock, (source,)),
-                         (maintenance.prefer_command, (None,))):
+                         (maintenance.prefer_command, (None,)), (reports.archive, (source, {})),
+                         (imports.import_legacy, (source, source)), (imports.prepare, (source, source)),
+                         (migrations.apply, (source, {})), (migrations.migrate_core, (source,)),
+                         (history.record, (source,)), (history.sync, (source,)), (history.restore, (source, "x")),
+                         (remotes.restore, (source, source)), (preview.run, (source, "x", source, source))):
             with self.assertRaisesRegex(ValueError, "read_only"):
                 fn(*args)
         self.assertFalse(list(self.root.glob("source*")))

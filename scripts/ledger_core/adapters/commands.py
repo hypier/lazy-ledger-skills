@@ -9,18 +9,12 @@ import re
 import stat
 import tempfile
 
+from ..errors import conflict
+from ..write import ACTIONS
+
 MAX_BODY_BYTES = 5_000_000
 VIEWS = ("transactions", "summary", "accounts", "members", "work_funds", "budget", "reconcile")
 FILTERS = ("start", "end", "account_id", "member_id", "category", "offset", "limit")
-ACTIONS = {"record", "edit", "delete", "import", "link", "split", "settle", "undo",
-           "account", "budget", "rule", "settings", "reconcile"}
-CODES = set("""
-invalid_mode confirmation_required result_hash_required result_mismatch stale_revision
-op_id_conflict invalid_time invalid_allocation likely_duplicate source_conflict deleted_match
-tx_not_found settlement_exists refund_exists undo_conflict route_mismatch invalid_order
-settlement_exceeded pay_not_found refund_exceeded invalid_request invalid_amount
-invalid_reference control_mismatch dependency_exists busy unsafe_path read_only backup_invalid
-""".split())
 
 
 def reject(code="invalid_request"):
@@ -29,17 +23,7 @@ def reject(code="invalid_request"):
 
 def failure(error):
     """Do not expose parser, database, filesystem or exception text."""
-    code = "invalid_request"
-    details = {}
-    if isinstance(error, ValueError) and error.args and isinstance(error.args[0], str) and error.args[0] in CODES:
-        code = error.args[0]
-        if len(error.args) == 2 and isinstance(error.args[1], dict):
-            details = error.args[1]
-    conflict = {"code": code}
-    for key in ("row", "tx_id", "part", "candidates", "blocking_op_ids"):
-        if key in details:
-            conflict[key] = details[key]
-    return {"saved": False, "replayed": False, "conflicts": [conflict]}
+    return {"saved": False, "replayed": False, "conflicts": [conflict(error)]}
 
 
 def isolated_db(path, *, new=False):
@@ -197,7 +181,7 @@ def read_sql(path, sql):
 
 def parse_request(path, raw, *, provider, format, options=None):
     database = isolated_db(path)
-    if not raw or len(raw) > MAX_BODY_BYTES or format not in ("csv", "tsv", "xlsx", "json"):
+    if not raw or len(raw) > MAX_BODY_BYTES or format not in ("csv", "tsv"):
         reject()
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", provider):
         reject()
@@ -210,6 +194,15 @@ def parse_request(path, raw, *, provider, format, options=None):
                     reject()
             elif not _nonempty(v):
                 reject()
+        if "accounts" in options:
+            # The entry maps confirmed statement labels to IDs. The parser
+            # needs account types for exact platform funding-method matches.
+            accounts = read_sql(database, "SELECT id, type FROM accounts WHERE archived=0")
+            types = {row["id"]: row["type"] for row in accounts}
+            if not set(options["accounts"].values()) <= types.keys():
+                reject("invalid_reference")
+            options = dict(options, accounts=[dict(name=name, id=key, type=types[key])
+                                             for name, key in options["accounts"].items()])
     from ledger_core import match
     # Neither client supplies a filename. The parser sees a private, short-lived file.
     with tempfile.TemporaryDirectory(dir=database.parent) as folder:

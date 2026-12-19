@@ -200,7 +200,7 @@ export function Entries(props) {
     </div>}
     {!privateMode && <div className="ve-tools">
       <button type="button" className="ve-link" onClick={() => props.open('import')}>导入账单</button>
-      <button type="button" className="ve-link" onClick={() => props.open('undo', null, view, props.lastDelete)}>撤销操作 / 恢复</button>
+      <button type="button" className="ve-link" onClick={() => props.open('undo', null, undefined, props.lastDelete)}>撤销操作 / 恢复</button>
     </div>}
     {transactions && <div aria-busy={loading}>
       {transactions.rows.length > 0 ? <>

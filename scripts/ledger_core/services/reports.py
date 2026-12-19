@@ -6,7 +6,7 @@ from ..domain.model import now_iso
 from ..domain.metrics import summarize, budget_progress, account_balances, category_parent_map, expense_amount
 from ..domain.semantics import counts_as
 from ..storage import repository
-from ..storage.documents import atomic_write_json, write_text_secure, read_json
+from ..storage.documents import _retired, read_json
 from .profile import runtime_dir
 from .proposals import context_token
 
@@ -144,43 +144,7 @@ def html_document(markdown):
     return '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>账务报告</title><style>body{max-width:72ch;margin:2rem auto;padding:1rem;font:16px/1.7 system-ui;color:#22332b;background:#fafbf8;overflow-wrap:anywhere}h1{font-size:1.6rem}h2{font-size:1.2rem;margin-top:2rem}main{padding:1rem}a{color:#245f49}</style><main>' + ''.join(content) + '</main></html>'
 
 
-def archive(path, report, *, format="markdown", layout=None, view=None):
-    check(report)
-    if view is not None:
-        if format not in {"openui", "view-json"} or view["snapshot_digest"] != report["digest"]:
-            raise ValueError("Composed view does not match snapshot or format")
-        from . import generative_ui as ui
-        output = ui.document(view) if format == "openui" else json.dumps(view, ensure_ascii=False, indent=2) + "\n"
-    else:
-        output = render(report, format, layout=layout)
-    target = runtime_dir(path) / "reports" / report["id"]
-    target.mkdir(parents=True, exist_ok=False)
-    atomic_write_json(target / "data.json", report)
-    extension = {"markdown": "md", "json": "json", "html": "html", "openui": "html", "view-json": "json"}[format]
-    artifact = target / ("report." + extension)
-    write_text_secure(artifact, output)
-    manifest = {"version": 1, "report_id": report["id"], "data_digest": report["digest"], "renderer": "core-report-v1", "format": format}
-    if format in {"openui", "view-json"}:
-        from . import generative_ui as ui
-        import hashlib
-        view = view if view is not None else ui.project(report, layout)
-        atomic_write_json(target / "view.json", view)
-        atomic_write_json(target / "layout.json", view["layout"])
-        write_text_secure(target / "view.openui", view["lang"])
-        write_text_secure(target / "fallback.md", ui.fallback(view))
-        extra = []
-        if view.get("mode") == "html":
-            write_text_secure(target / "source.html", view["html_source"])
-            extra = ["source.html"]
-        manifest.update(renderer=view["renderer"], layout_version=1,
-                        files={name: hashlib.sha256((target / name).read_bytes()).hexdigest()
-                               for name in (artifact.name, "view.json", "layout.json", "view.openui", "fallback.md", *extra)})
-        try:
-            manifest["build"] = ui.asset_bytes()[0]
-        except (OSError, ValueError, KeyError):
-            manifest["build"] = None
-    atomic_write_json(target / "manifest.json", manifest)
-    return {"report_id": report["id"], "data": str(target / "data.json"), "artifact": str(artifact)}
+archive = _retired
 
 
 def read_archive(path, report_id):

@@ -43,6 +43,15 @@ export function formPayload(action, form, data, row) {
   if (item.occurred_at) item.date_only = /^\d{4}-\d\d-\d\d$/.test(item.occurred_at);
   if (action === 'record') item.source = 'manual';
   if (field('ref') || field('namespace')) item.refs = [optional('namespace', 'ref')];
+  if (action === 'edit') {
+    // Send only edited cash fields. Allocation and evidence changes have
+    // their own actions and must not rewrite a linked payment implicitly.
+    for (const key of Object.keys(item)) {
+      if (key === 'amount' ? cents(item[key]) === row.cents :
+        !['tx_id', 'occurred_at', 'date_only'].includes(key) && item[key] === row[key]) delete item[key];
+    }
+    return one(item);
+  }
   const parts = form.getAll('part').map((part, i) => {
     const entry = { part: part.trim(), kind: form.getAll('purpose')[i], cents: cents(form.getAll('share')[i]) };
     for (const key of ['member_id', 'parent_tx', 'parent_part']) {

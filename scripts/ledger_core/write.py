@@ -644,8 +644,13 @@ class Plan:
             parts = self.parts(identity)
             if tx["original_id"] or any(a["parent_tx"] for a in parts):
                 require(self.action == "settle" and self.req["mode"] != "direct", "confirmation_required")
-                require(_text(item.get("evidence")) and
-                        item.get("previous_allocations") == sorted(parts, key=lambda a: a["part"]),
+                previous = item.get("previous_allocations")
+                require(_text(item.get("evidence")) and isinstance(previous, list)
+                        and all(isinstance(a, dict) for a in previous), "confirmation_required")
+                # The form sends the complete before-image without the redundant
+                # transaction ID. If supplied explicitly it must match as well.
+                supplied = [{"tx_id": identity, **a} for a in previous]
+                require(db.canonical(supplied) == db.canonical(sorted(parts, key=lambda a: a["part"])),
                         "confirmation_required")
                 require(all(a.get("kind") != "neutral" for a in item["allocations"]), "invalid_allocation")
                 self.result.setdefault("corrections", []).append(dict(tx_id=identity, evidence=item["evidence"]))

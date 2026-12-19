@@ -11,8 +11,7 @@ from ..domain.sources import (CandidateIndex, distinct_sources, merchant_similar
 from ..domain.vocabulary import VALID_METHODS
 from ..statement import ALIASES, cell, classify
 from ..storage import repository
-from ..storage.documents import atomic_write_json
-from .profile import runtime_dir
+from ..storage.documents import _retired
 from . import proposals
 
 
@@ -166,18 +165,7 @@ def _bind_accounts(ledger, item, account, existing):
     return None
 
 
-def prepare(path, filename, *, provider=None, account=None, expected_count=None, expected_total=None, links=None, distinct=None, confirmed_image=False):
-    ledger = repository.load(path, create=False)
-    report, operations = reconcile(ledger, filename, provider=provider, account=account, expected_count=expected_count,
-                                   expected_total=expected_total, links=links, distinct=distinct, confirmed_image=confirmed_image)
-    source = report["source"]
-    if report["ready"]:
-        report["proposal"] = proposals.prepare(path, {"reason": "Import " + source["filename"], "operations": operations,
-                                                       "evidence": {"file_hash": source["file_hash"], "provider": source["provider"]}},
-                                                expected_context=proposals.context_token(ledger))
-    target = runtime_dir(path) / "work" / "imports" / (source["file_hash"] + ".json")
-    atomic_write_json(target, report)
-    return report
+prepare = import_legacy = _retired
 
 
 def reconcile(ledger, filename, *, provider=None, account=None, expected_count=None, expected_total=None,
@@ -303,18 +291,3 @@ def reconcile(ledger, filename, *, provider=None, account=None, expected_count=N
                 "source_total": total, "coverage": {"min": min((r["candidate"]["occurred_at"] for r in source["rows"]), default=None), "max": max((r["candidate"]["occurred_at"] for r in source["rows"]), default=None)},
                 "completeness": "source_totals_checked" if expected_count is not None or source["declared_totals"] or expected_total is not None else "rows_only"}})
     return report, operations
-
-
-def import_legacy(path, filename, *, currency=None, allow_duplicate=False, confirmed_image=False):
-    """Compatibility entry uses the same reconciliation and commit engine."""
-    from ..storage.documents import ledger_lock
-    with ledger_lock(path):
-        if not Path(path).exists():
-            repository.save(path, repository.load(path, currency=currency or "CNY"))
-        distinct = [str(r["line"]) for r in parse_file(filename)["rows"]] if allow_duplicate else []
-        report = prepare(path, filename, distinct=distinct, confirmed_image=confirmed_image)
-        if not report["ready"]:
-            raise ValueError("Import needs review; use import prepare to inspect errors, overlaps and source totals")
-        receipt = proposals.commit(path, report["proposal"])
-        ids = [op["id"] for op in report["proposal"]["operations"] if op["action"] == "add" and op.get("collection", "transactions") == "transactions"]
-        return {"input": str(filename), "added": len(ids), "ids": ids, "receipt": receipt}

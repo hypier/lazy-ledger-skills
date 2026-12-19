@@ -1,5 +1,8 @@
-"""Isolated entry contracts. No ledger discovery, SQLite kernel or real transactions."""
-from contextlib import redirect_stderr, redirect_stdout
+"""CLI, browser and local HTTP integration against synthetic WAL databases."""
+from contextlib import closing, redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from io import BytesIO, StringIO
@@ -16,143 +19,61 @@ from unittest.mock import patch
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-import ledger_core
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
+from ledger_core import db, write
 from ledger_core.adapters import commands
 import ledger_server
 import ledger_tool
+from test_sqlite_integration import movement, part
 
-TX = dict(id="T", kind="expense", day="2032-11-02", cents=317, account_id="H", merchant="样例",
-          allocations=[dict(kind="expense", part="1", cents=317)], refs=[])
-ITEM = dict(kind="expense", amount="3.17", occurred_at=TX["day"], date_only=True, account_id="H")
+ITEM = dict(kind="expense", amount="3.17", occurred_at="2032-11-02", date_only=True, account_id="H")
 PREVIEW = dict(book_id="demo", expected_revision=7, op_id="demo-op", mode="preview", dry_run=True,
                action="record", items=[ITEM])
 DIGEST = "a" * 64
 CONFIRM = dict(PREVIEW, mode="confirm", dry_run=False, confirm=True, result_hash=DIGEST)
 DIRECT = dict(PREVIEW, mode="direct", dry_run=False)
-STATS = dict(income=0, expense=317, refund=0, net=-317, owned=-317, custody_open=0)
-META = dict(book_id="demo", currency="CNY", tz="Asia/Shanghai", settings='{"members":{"M1":"甲"}}', revision=7,
-            first_day=TX["day"], last_day=TX["day"])
-ACCOUNTS = [dict(id=k, name=k + "户", type="bank", role="work" if k == "W" else "household",
-                 balance=0, opening_confirmed=1) for k in ("H", "K", "W")]
-
-
-class Contracts:
-    """Transparent spies with fixed synthetic receipts, never a replacement business engine."""
-
-    def __init__(self):
-        self.calls = []
-        self.inputs = []
-        self.options = []
-        self.outputs = []
-        self.queries = []
-        self.connections = []
-        self.previews = {}
-
-    def connect(self, path, *, readonly=False):
-        self.connections.append((path, readonly))
-        return SimpleNamespace(readonly=readonly, close=lambda: None)
-
-    def write_report(self, output_dir, filename, content):
-        self.outputs.append((output_dir, filename, json.loads(content)))
-
-    def backup(self, conn, output_dir):
-        assert conn.readonly
-        self.outputs.append(output_dir)
-        return output_dir / "synthetic.json"
-
-    def restore(self, json_path, new_db_path):
-        self.outputs.append((new_db_path, json_path.read_bytes()))
-
-    def read_sql(self, conn, sql):
-        assert conn.readonly
-        return [META]
-
-    def query(self, conn, filters):
-        assert conn.readonly
-        self.queries.append(filters)
-        view = filters["view"]
-        confirmed = {"observed_on": TX["day"], "cents": 0, "balance": -17, "difference": 17}
-        members = {"unassigned": dict(income=-70, expense=0, refund=0, net=-70),
-                   "untagged": dict(income=0, expense=317, refund=0, net=-317)}
-        summary = dict(totals=dict(income=-70, expense=317, refund=0, net=-387), count=2,
-                       counts=dict(income=1, expense=1, refund=0), members=members,
-                       budgets={filters.get("start", TX["day"])[:7]: {"": 317, "日用": 317}})
-        custody = dict(tx_id="C", part="hold", cents=500, work_source="demo", account_id="H",
-                       pay=200, pay_refund=100, settled=100, custody_open=400, links=[
-                           dict(tx_id="P", part="pay1", cents=200, kind="pay", day=TX["day"],
-                                parent_tx="C", parent_part="hold", root_tx="C", root_part="hold"),
-                           dict(tx_id="R", part="refund1", cents=100, kind="pay_refund", day="2032-12-01",
-                                parent_tx="P", parent_part="pay1", root_tx="C", root_part="hold"),
-                       ])
-        data = {
-            "summary": summary,
-            "transactions": dict(rows=[TX], total=1),
-            "accounts": dict(rows=[dict(ACCOUNTS[0], balance=-17, confirmed=confirmed), *ACCOUNTS[1:]],
-                             total=3, totals=dict(assets=0, liabilities=17, net_assets=-17)),
-            "work_funds": dict(rows=[custody], total=1, income=-70, by_income_member={"unassigned": -70},
-                               owned=-417, totals={"custody_open": 400}, household_balance=-17),
-            "members": dict(rows=[dict(member_id=key, totals=value) for key,value in members.items()], total=2),
-            "budget": {"rows": [{"month": "2032-11", "category": "", "limit": 300,
-                                  "spent": 317, "remaining": -17}], "total": 1},
-            "reconcile": {"rows": [{"scope_key": '["account",["H"]]', "latest": confirmed,
-                                     "history": [confirmed]}], "total": 1},
-        }
-        return dict(revision=7, data=data[view])
-
-    def parse_statement(self, path, *, provider, options=None):
-        self.inputs.append((path, provider, path.read_bytes(), path.parent.stat().st_mode & 0o777))
-        self.options.append(options)
-        first = dict(ITEM, row=8, source_type=provider, source_cancelled=False)
-        if provider in ("bank", "credit"):
-            if not options or not options.get("issuer"):
-                raise ValueError("invalid_reference", {"row": 8})
-            first["refs"] = [{"namespace": provider + "/" + options["issuer"], "ref": "0001"}]
-        cancelled = dict(ITEM, row=9, source_type=provider, source_cancelled=True)
-        return dict(items=[first, cancelled], controls={"count": None} if provider == "credit" else {}, file_hash="b" * 64)
-
-    def write(self, req, dry_run, *, conn, allow_direct=False):
-        self.calls.append((req, dry_run, allow_direct))
-        assert conn.readonly == dry_run
-        assert "dry_run" not in req
-        if req.get("items"):
-            item = req["items"][0]
-            if item.get("note") == "stale":
-                raise ValueError("stale_revision", {"blocking_op_ids": ["O2", "O1"], "secret": "PRIVATE"})
-            if item.get("note") == "error":
-                raise RuntimeError("PRIVATE")
-            if (req["action"] == "import" or item.get("note") == "same") and not (
-                    item.get("distinct_from") or item.get("link_to") or item.get("skip")):
-                raise ValueError("likely_duplicate", {"row": item.get("row"), "candidates": ["T"]})
-        key = req["op_id"]
-        if dry_run:
-            self.previews[key] = req
-        elif not allow_direct:
-            if req.get("result_hash") != DIGEST or key in self.previews and req != dict(
-                    self.previews[key], mode="confirm", confirm=True, result_hash=DIGEST):
-                raise ValueError("result_mismatch", {})
-        return dict(op_id=key, revision=7 if dry_run else 8, saved=not dry_run, replayed=False,
-                    rows=[TX], balance_delta={"H": -317}, allocation_delta={"expense": 317},
-                    stats_delta=STATS, conflicts=[], dispositions=[], result_hash=DIGEST)
 
 
 class Entry(unittest.TestCase):
     def setUp(self):
+        self.start_book()
+
+    def start_book(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name)
         self.db = self.folder / "scratch.sqlite"
-        self.db.touch()
-        self.core = Contracts()
-        for name in ("db", "query", "match", "write", "backup"):
-            substitute = patch.object(ledger_core, name, self.core, create=True)
-            substitute.start()
-            self.addCleanup(substitute.stop)
+        db.initialize(self.db, book_id="demo")
+        self.today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        for key in ("H", "K", "W"):
+            self.seed(key, "account", dict(id=key, type="bank", role="work" if key == "W" else "household",
+                name=key + "户", default=key == "H", opening_confirmed=key == "H"))
+        self.seed("members", "settings", dict(members={"M1": "甲"}))
+        self.seed("limit", "budget", dict(cents=936))
+        for k, n in enumerate((17, 0)):
+            self.seed("obs" + str(k), "reconcile", dict(scope_key=["account", ["H"]], cents=n, observed_on=self.today))
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), ledger_server.make_handler(self.db))
         self.addCleanup(self.server.server_close)
         Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01}, daemon=True).start()
         self.addCleanup(self.server.shutdown)
         self.origin = "http://127.0.0.1:" + str(self.server.server_port)
+
+    def seed(self, op, action, *items):
+        with closing(db.connect(self.db)) as conn:
+            req = dict(book_id="demo", op_id=op, action=action, items=list(items),
+                       expected_revision=db.revision(conn), mode="direct")
+            result = write.write(req, False, conn=conn, allow_direct=True)
+            self.assertTrue(result["saved"], result)
+            return result["rows"][0]
+
+    def revision(self):
+        return self.http(path="/api/session", method="GET")["revision"]
+
+    def confirmed(self, req):
+        trial = self.http(req)
+        self.assertFalse(trial["conflicts"], trial)
+        self.assertEqual(trial, self.cli(["write", "--stdin"], req))
+        return dict(req, mode="confirm", dry_run=False, confirm=True, result_hash=trial["result_hash"])
 
     def cli(self, args, raw, expected=0):
         out, err = StringIO(), StringIO()
@@ -170,23 +91,56 @@ class Entry(unittest.TestCase):
             conn.request(method, path, raw, {k: v for k, v in headers.items() if v is not None})
             response = conn.getresponse()
             result = response.read()
-            self.assertEqual(response.status, expected, result[:150])
+            self.assertIn(response.status, expected if isinstance(expected, tuple) else (expected,), result[:300])
             return json.loads(result)
         finally:
             conn.close()
 
     def test_same_preview_confirm_and_query(self):
-        for req in (PREVIEW, CONFIRM):
-            cli = self.cli(["write", "--stdin"], req)
-            self.assertEqual(cli, self.http(req))
-            self.assertEqual(self.core.calls[-2], self.core.calls[-1])
-            self.assertEqual(cli["saved"], not req["dry_run"])
-            self.assertEqual(cli["balance_delta"], {"H": -317})
-        self.assertEqual(self.cli(["query", "--view", "transactions", "--limit", "1"], b""),
-                         self.http(path="/api/query?view=transactions&limit=1", method="GET"))
-        self.assertEqual(self.core.queries, [{"view": "transactions", "limit": 1}] * 2)
-        self.assertEqual(self.cli(["sql", "--stdin"], b"SELECT book_id FROM meta"), [META])
-        self.assertTrue(self.core.connections[-1][1])
+        # The skill example is a real request, executed by the local wrapper.
+        raw = (ROOT / "references/request.md").read_text().split("```json")[1].split("```")[0].strip()
+        proc = subprocess.run([ROOT / "scripts/ledger", "write", "--stdin", "--db", self.db],
+                              cwd=self.folder, input=raw.encode(), capture_output=True, check=True)
+        req = json.loads(raw)
+        preview = self.http(req)
+        self.assertEqual(json.loads(proc.stdout), preview)
+        self.assertEqual(preview["balance_delta"], {"H": -317})
+        self.assertEqual(self.revision(), 7)
+        self.assertFalse(preview["saved"])
+        confirmed = self.confirmed(req)
+        bad = dict(confirmed, items=[dict(ITEM, amount="3.18")])
+        self.assertEqual(self.http(bad, expected=400), self.cli(["write", "--stdin"], bad, 2))
+        self.assertEqual(self.revision(), 7)
+        saved = self.http(confirmed)
+        self.assertTrue(saved["saved"])
+        self.assertEqual(saved["rows"], preview["rows"])
+        replay = self.cli(["write", "--stdin"], confirmed)
+        self.assertEqual(self.http(confirmed), replay)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(self.revision(), 8)
+        for name in commands.VIEWS:
+            self.assertEqual(self.cli(["query", "--view", name, "--limit", "1"], b""),
+                             self.http(path="/api/query?view=" + name + "&limit=1", method="GET"))
+        self.assertEqual(self.cli(["sql", "--stdin"], b"SELECT book_id FROM meta"), [{"book_id": "demo"}])
+        for sql in (b"DELETE FROM transactions", b"ATTACH ':memory:' AS scratch", b"SELECT 1; SELECT 2"):
+            self.assertEqual(self.cli(["sql", "--stdin"], sql, 2)["conflicts"][0]["code"], "read_only")
+
+    def test_concurrent_confirmation_and_stale(self):
+        first, second = [self.confirmed(dict(PREVIEW, op_id=op)) for op in ("a", "b")]
+        with closing(db.connect(self.db, readonly=True)) as reader, ThreadPoolExecutor(2) as pool:
+            self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            reader.execute("BEGIN")
+            self.assertEqual(db.revision(reader), 7)
+            def call(body):
+                return self.http(body, expected=(200, 400))
+            outcomes = list(pool.map(call, [first, second]))
+            self.assertEqual(sum(r["saved"] for r in outcomes), 1)
+            self.assertEqual(db.revision(reader), 7)
+            reader.rollback()
+            self.assertEqual(db.revision(reader), 8)
+        index = next(i for i, result in enumerate(outcomes) if not result["saved"])
+        self.assertEqual(outcomes[index]["conflicts"], [{"code": "stale_revision"}])
+        self.assertEqual(outcomes[index], self.cli(["write", "--stdin"], (first, second)[index], 2))
 
     def test_modes(self):
         self.assertEqual(self.http(DIRECT, expected=400)["conflicts"][0]["code"], "invalid_mode")
@@ -207,11 +161,10 @@ class Entry(unittest.TestCase):
                     self.assertEqual(self.http(req, expected=400)["conflicts"][0]["code"], code)
         for key in ("dry_run", "mode", "book_id", "op_id", "expected_revision", "action"):
             self.http({k: v for k, v in PREVIEW.items() if k != key}, expected=400)
-        self.assertFalse(self.core.connections)
-        self.cli(["write", "--stdin", "--direct"], DIRECT)
-        self.assertEqual(self.core.calls[-1][1:], (False, True))
+        self.assertEqual(self.revision(), 7)
         bad = self.http(dict(CONFIRM, result_hash="wrong"), expected=400)
         self.assertEqual(bad["conflicts"], [{"code": "result_mismatch"}])
+        self.assertTrue(self.cli(["write", "--stdin", "--direct"], DIRECT)["saved"])
 
     def test_errors_paths_and_legacy_routes(self):
         for request in [b'{"dry_run":true,"dry_run":false}', b'[]', b'{', b'{"n":NaN}',
@@ -230,28 +183,26 @@ class Entry(unittest.TestCase):
         self.http(PREVIEW, expected=400, **{"Content-Type": "text/plain"})
         self.http(PREVIEW, path="/api/parse?format=csv&provider=../x", expected=400,
                   **{"Content-Type": "application/octet-stream"})
-        self.assertFalse(self.core.connections)
-        self.assertFalse(self.core.inputs)
-        for note, status in [("stale", 400), ("error", 500)]:
-            req = dict(PREVIEW, items=[dict(ITEM, note=note)])
-            result = self.http(req, expected=status)
-            self.assertNotIn("PRIVATE", str(result))
-            self.assertEqual(result, self.cli(["write", "--stdin"], req, 2))
-            if note == "stale":
-                self.assertEqual(result["conflicts"][0]["blocking_op_ids"], ["O2", "O1"])
+        self.assertEqual(self.revision(), 7)
+        req = dict(PREVIEW, expected_revision=6, items=[dict(ITEM, note="PRIVATE")])
+        result = self.http(req, expected=400)
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertEqual(result, self.cli(["write", "--stdin"], req, 2))
+        self.assertEqual(result["conflicts"][0]["code"], "stale_revision")
 
     def test_target_and_configuration_guards(self):
         for action in ("edit", "link", "split", "settle"):
             self.http(dict(PREVIEW, action=action, items=[dict(id="T")]), expected=400)
-            self.http(dict(PREVIEW, action=action, items=[dict(tx_id="T")]))
+            missing = self.http(dict(PREVIEW, action=action, items=[dict(tx_id="T")]), expected=400)
+            self.assertEqual(missing["conflicts"][0]["code"], "tx_not_found")
         for action in ("rule", "budget", "account"):
             self.http(dict(PREVIEW, action=action, items=[dict(delete=True)]), expected=400)
             req = dict(DIRECT, action=action, items=[dict(delete=True, confirm=True)])
             self.cli(["write", "--stdin", "--direct"], req, 2)
-        correction = dict(tx_id="T", previous_allocations=TX["allocations"], allocations=TX["allocations"])
+        correction = dict(tx_id="T", previous_allocations=[dict(kind="expense", part="1", cents=317)], allocations=[dict(kind="expense", part="1", cents=317)])
         self.http(dict(PREVIEW, action="settle", items=[correction]), expected=400)
         correction["evidence"] = "synthetic"
-        self.http(dict(PREVIEW, action="settle", items=[correction]))
+        self.http(dict(PREVIEW, action="settle", items=[correction]), expected=400)
         denied = self.cli(["write", "--stdin", "--direct"], dict(DIRECT, action="settle", items=[correction]), 2)
         self.assertEqual(denied["conflicts"][0]["code"], "confirmation_required")
         for row, digest in ((0, DIGEST), (False, DIGEST), (1, DIGEST.upper()), (1, "bad")):
@@ -262,58 +213,122 @@ class Entry(unittest.TestCase):
         query = ["query", "--view", "summary", "--report"]
         for name in ("/bad", "../bad", "a/b", "a\\b", "."):
             self.cli([*query, name], b"", 2)
-        self.assertEqual(self.core.outputs, [])
+        self.assertFalse((self.folder / "reports").exists())
         result = self.cli([*query, "demo.json"], b"")
-        self.assertEqual(self.core.outputs[-1], (self.folder.resolve() / "reports", "demo.json", result))
-        self.assertEqual(self.cli(["backup"], b""), {"backup": "synthetic.json"})
-        self.assertEqual(self.core.outputs[-1], self.folder.resolve() / "backups")
-        self.cli(["restore", "--stdin"], b"{}", 2)
+        target = self.folder / "reports" / "demo.json"
+        self.assertEqual(json.loads(target.read_bytes()), result)
+        self.cli([*query, "demo.json"], b"", 2)
+        target.unlink()
+        target.symlink_to(self.db)
+        self.cli([*query, "demo.json"], b"", 2)
+        name = self.cli(["backup"], b"")["backup"]
+        data = (self.folder / "backups" / name).read_bytes()
+        self.cli(["restore", "--stdin"], data, 2)
         self.db = self.folder / "new.sqlite"
-        self.assertTrue(self.cli(["restore", "--stdin"], b"{}")["restored"])
-        self.assertEqual(self.core.outputs[-1], (self.db.resolve(), b"{}"))
+        self.cli(["restore", "--stdin"], b"{}", 2)
+        self.assertFalse(self.db.exists())
+        self.assertTrue(self.cli(["restore", "--stdin"], data)["restored"])
+        self.assertEqual(self.cli(["query", "--view", "summary"], b""), result)
+        again = self.cli(["backup"], b"")["backup"]
+        self.assertEqual((self.folder / "backups" / again).read_bytes(), data)
 
     def test_import(self):
-        content = b"amount\n3.17"
-        parsed = self.http(content, "/api/parse?provider=demo&format=csv",
-                           **{"Content-Type": "application/octet-stream"})
-        self.assertEqual(parsed, self.cli(["parse", "--stdin", "--provider", "demo", "--format", "csv"], content))
-        self.assertEqual(len(self.core.inputs), 2)
-        for path, provider, raw, permissions in self.core.inputs:
-            self.assertEqual((provider, raw, permissions), ("demo", content, 0o700))
-            self.assertFalse(path.parent.exists())
-        self.assertFalse(self.core.calls)
-        body = dict(PREVIEW, action="import", **parsed)
-        self.assertEqual(self.http(body, expected=400)["conflicts"],
-                         [{"code": "likely_duplicate", "row": 8, "candidates": ["T"]}])
-        body["items"][0]["link_to"] = "T"
-        self.assertEqual(self.cli(["write", "--stdin"], body), self.http(body))
+        tx = self.http(self.confirmed(PREVIEW))["rows"][0]
+        content = b"occurred_at,type,amount,account\n2032-11-02,expense,3.17,card"
+        options = '{"accounts":{"card":"H"}}'
+        parsed = self.http(content, "/api/parse?provider=normalized&format=csv",
+                           **{"Content-Type": "application/octet-stream", "X-Ledger-Options": quote(options)})
+        self.assertEqual(parsed, self.cli(["parse", "--stdin", "--provider", "normalized", "--format", "csv",
+                                          "--accounts", '{"card":"H"}'], content))
+        self.assertFalse(any(p.is_dir() for p in self.folder.iterdir()))
+        self.assertEqual(self.revision(), 8)
+        body = dict(PREVIEW, action="import", op_id="file", expected_revision=8, **parsed)
+        conflict = self.http(body, expected=400)["conflicts"][0]
+        self.assertEqual((conflict["code"], conflict["row"], conflict["candidates"]), ("likely_duplicate", 2, [tx["id"]]))
+        body["items"][0]["link_to"] = tx["id"]
+        confirmed = self.confirmed(body)
+        linked = self.cli(["write", "--stdin"], confirmed)
+        self.assertEqual(linked["dispositions"][0]["status"], "link")
+        self.assertTrue(self.http(confirmed)["replayed"])
+        self.assertEqual(self.http(path="/api/query?view=transactions", method="GET")["data"]["total"], 1)
 
     def test_issuer_cancelled_and_empty_controls(self):
         for provider in ("bank", "credit"):
             cli = ["parse", "--stdin", "--provider", provider, "--format", "csv"]
             path = "/api/parse?provider=" + provider + "&format=csv"
             headers = {"Content-Type": "application/octet-stream"}
-            raw = b"synthetic"
+            raw = ("交易日期,交易号,交易性质,金额,当前状态,account\n2032-11-02,0001,支出,3.17,成功,card\n"
+                   "2032-11-03,0002,支出,9.99,交易关闭,card\n").encode()
             denied = self.http(raw, path, expected=400, **headers)
             self.assertEqual(self.cli(cli, raw, 2), denied)
-            self.assertEqual(denied["conflicts"], [{"code": "invalid_reference", "row": 8}])
-            self.assertIsNone(self.core.options[-1])
+            self.assertEqual(denied["conflicts"], [{"code": "invalid_reference", "row": 2}])
             options = {"issuer": "issuer1", "source_tz": "Asia/Shanghai", "accounts": {"card": "H"}, "account_id": "H"}
             headers["X-Ledger-Options"] = quote(json.dumps(options))
             parsed = self.http(raw, path, **headers)
             self.assertEqual(parsed, self.cli([*cli, "--issuer", "issuer1", "--source-tz", "Asia/Shanghai",
                                                "--accounts", '{"card":"H"}', "--account-id", "H"], raw))
-            self.assertEqual(self.core.options[-2:], [options, options])
+            self.assertEqual(parsed["items"][0]["account_id"], "H")
             self.assertEqual(parsed["items"][0]["refs"], [{"namespace": provider + "/issuer1", "ref": "0001"}])
             self.assertTrue(parsed["items"][1]["source_cancelled"])
-            parsed["items"][0]["distinct_from"] = ["T"]
+            self.assertTrue(all(v is None for v in parsed["controls"].values()))
             req = dict(PREVIEW, action="import", **parsed)
             self.assertEqual(self.http(req), self.cli(["write", "--stdin"], req))
-            for call, _, _ in self.core.calls[-2:]:
-                for key in ("controls", "file_hash", "items"):
-                    self.assertEqual(call[key], parsed[key])
+            preview = self.http(req)
+            self.assertEqual(preview["controls"]["expense_cents"], 317)
+            self.assertEqual([d["status"] for d in preview["dispositions"]], ["new", "cancelled"])
             headers["X-Ledger-Options"] = quote('{"path":"x"}')
             self.http(raw, path, expected=400, **headers)
+
+    def save(self, op, action="record", **extra):
+        body = dict(book_id="demo", op_id=op, action=action, expected_revision=self.revision(),
+                    mode="preview", dry_run=True, **extra)
+        request = self.confirmed(body)
+        result = self.http(request)
+        self.assertTrue(result["saved"], result)
+        replay = self.cli(["write", "--stdin"], request)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["rows"], result["rows"])
+        return result
+
+    def test_correction_with_frontend_before_image(self):
+        root = self.seed("in", "record", movement("in", "income", "11-01",
+                         dict(part("custody", 500), part="a"), dict(part("custody", 300), part="b")))
+        buy = self.seed("buy", "record", movement("buy", "expense", "11-02", part("pay", 300, (root["id"], "a"))))
+        before = [{k: v for k, v in row.items() if k != "tx_id"} for row in buy["allocations"]]
+        change = dict(tx_id=buy["id"], previous_allocations=before, evidence="sample",
+                      allocations=[part("pay", 300, (root["id"], "b"))])
+        for wrong in (dict(before[0], tx_id="wrong"), dict(before[0], cents=299)):
+            packet = dict(PREVIEW, expected_revision=self.revision(), action="settle",
+                          items=[dict(change, previous_allocations=[wrong])])
+            self.assertEqual(self.http(packet, expected=400)["conflicts"][0]["code"], "confirmation_required")
+        result = self.save("correct", "settle", items=[change])
+        self.assertEqual(result["balance_delta"]["H"], 0)
+        self.assertEqual(result["rows"][0]["allocations"][0]["parent_part"], "b")
+        self.assertEqual(self.save("reverse", "undo", target_op_id="correct")["rows"][0], buy)
+
+    def test_funding_refund_mixed_route_and_observation(self):
+        def add(key, event):
+            return self.save(key, items=[event])["rows"][0]["id"]
+
+        root = add("ext", movement("ext", "income", "11-01", part("custody", 500)))
+        buy = add("mix", movement("mix", "expense", "11-02", part("pay", 400, (root, "custody")),
+                                  part("expense", 120, member_id="M1"), excluded_from_totals=False))
+        add("back", movement("back", "expense", "11-03", part("return", 100, (root, "custody"))))
+        add("refund", movement("refund", "refund", "12-03", part("pay_refund", 120, (buy, "pay")),
+            part("refund", 50, (buy, "expense"), member_id="M1"), excluded_from_totals=False, original_id=buy))
+        add("work", movement("work", "transfer", "12-04", part("custody", 500), part("earned", 400),
+                             account_id="W", to_account_id="H"))
+        for view in commands.VIEWS:
+            result = self.http(path="/api/query?view=" + view, method="GET")
+            self.assertEqual(result, self.cli(["query", "--view", view], b""))
+            if view == "work_funds":
+                self.assertEqual(result["data"]["totals"]["custody_open"], 620)
+                self.assertEqual(result["data"]["owned"], 330)
+            if view == "summary":
+                self.assertEqual(result["data"]["totals"], dict(income=400, expense=120, refund=50, net=330))
+        self.save("rollback", "undo", target_op_id="obs1")
+        observation = self.http(path="/api/query?view=reconcile", method="GET")
+        self.assertEqual(observation["data"]["rows"][0]["latest"]["cents"], 17)
 
     def test_wrapper_and_isolation(self):
         argv = str(ROOT / "scripts" / "ledger")
@@ -348,22 +363,47 @@ class Entry(unittest.TestCase):
         subprocess.run(["swiftc", "-module-cache-path", str(self.folder / "modules"), str(script), "-o", str(runner)],
                        check=True, timeout=90)
         for width in (1280, 390):
-            self.core.calls.clear()
-            subprocess.run([str(runner), self.origin + "/app", str(width), str(script.with_suffix(".js"))],
-                           check=True, timeout=40)
-            requests = [req for req, dry_run, direct in self.core.calls if not dry_run]
-            self.assertEqual([r["action"] for r in requests], [
-                "record", "record", "delete", "undo", "import", "reconcile", "settings", "budget", "record",
+            with self.subTest(width=width):
+                self.browser_case(runner, width, script.with_suffix(".js"))
+            if width == 1280:
+                # There are no shared connections. Seed a fresh book for the second viewport.
+                self.server.shutdown()
+                self.server.server_close()
+                self.start_book()
+
+    def browser_case(self, runner, width, script):
+        base = dict(occurred_at=self.today, date_only=True, account_id="H",
+                    excluded_from_totals=True, work_source="external")
+        root = self.seed("hold", "record", dict(base, day_order=1, kind="income", amount="5.01", allocations=[
+            dict(kind="custody", part="hold", cents=500), dict(kind="earned", part="income", cents=1)]))
+        paid = self.seed("pay", "record", dict(base, day_order=2, kind="expense", amount="2.00", allocations=[
+            dict(kind="pay", part="pay1", cents=200, parent_tx=root["id"], parent_part="hold")]))
+        self.seed("refund", "record", dict(base, day_order=3, kind="refund", original_id=paid["id"],
+            amount="1.00", allocations=[dict(kind="pay_refund", part="refund1", cents=100,
+                                            parent_tx=paid["id"], parent_part="pay1")]))
+        self.seed("deduct", "record", dict(base, day_order=4, kind="expense", amount="0.70",
+            allocations=[dict(kind="deduct", part="cut", cents=70, member_id="M1")]))
+        self.seed("target", "record", dict(ITEM, occurred_at=self.today + "T12:00:00+08:00",
+                                           date_only=False, merchant="target"))
+        rev = self.revision()
+        subprocess.run([str(runner), self.origin + "/app", str(width), str(script)], check=True, timeout=40)
+        with closing(db.connect(self.db, readonly=True)) as conn:
+            ops = list(conn.execute("SELECT * FROM operations WHERE revision>? ORDER BY revision", (rev,)))
+            self.assertEqual([o["action"] for o in ops], [
+                "record", "record", "edit", "link", "delete", "undo", "import", "reconcile", "settings", "budget", "record", "budget",
             ])
-            self.assertEqual(requests[1]["items"][0]["distinct_from"], ["T"])
-            self.assertEqual(requests[2]["op_id"], requests[3]["target_op_id"])
-            self.assertEqual(requests[4]["items"][0]["link_to"], "T")
-            self.assertTrue(requests[4]["items"][1]["source_cancelled"])
-            self.assertEqual(requests[4]["controls"], {"count": None})
-            self.assertEqual(self.core.options[-1]["issuer"], "issuer1")
-            self.assertEqual(requests[5]["items"][0]["scope_key"], '["account",["H"]]')
-            self.assertEqual(requests[-1]["items"][0]["allocations"][0]["kind"], "pay_refund")
-            self.assertTrue(all(r["mode"] == "confirm" for r in requests))
+            self.assertEqual(ops[4]["op_id"], ops[5]["undo_of"])
+            receipts = [json.loads(o["receipt"]) for o in ops]
+            self.assertNotEqual(receipts[0]["rows"][0]["id"], receipts[1]["rows"][0]["id"])
+            restored = receipts[5]["rows"][0]
+            self.assertEqual((restored["id"], restored["note"]), (receipts[0]["rows"][0]["id"], "changed"))
+            self.assertEqual(restored["refs"], [dict(namespace="bank/test", ref="0002")])
+            self.assertEqual([d["status"] for d in receipts[6]["dispositions"]], ["link", "cancelled"])
+            self.assertEqual(receipts[6]["controls"]["expense_cents"], 317)
+            self.assertEqual(receipts[7]["rows"][0]["scope_key"], ["account", ["H"]])
+            self.assertEqual(receipts[10]["rows"][0]["allocations"][0]["kind"], "pay_refund")
+            self.assertTrue(all(r["saved"] and not r["conflicts"] for r in receipts))
+            self.assertEqual(conn.execute("SELECT count(*) FROM source_refs WHERE namespace='credit/issuer1'").fetchone()[0], 1)
 
 
 if __name__ == "__main__":

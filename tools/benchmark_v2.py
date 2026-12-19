@@ -1,10 +1,11 @@
-"""Synthetic pinned v2 business.execute benchmark. Never accepts an existing ledger."""
+"""Compare pinned v2 business.execute and SQLite on identical synthetic data. Never accepts an existing ledger."""
 import argparse
 import json
 import math
 import os
 from pathlib import Path
 import platform
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -35,12 +36,63 @@ def request(action):
                             date="2032-12-01", note="sample")])
 
 
-def driver(action, paths, size):
+def seed_database(path, size):
+    from ledger_core import match, write
+    zone = "Asia/Shanghai"
+    tables = dict(meta=[dict(singleton=1, schema_version=1, book_id="synthetic", currency="CNY",
+                             tz=zone, default_account_id="acc_bank", settings={})],
+                  accounts=[dict(id="acc_bank", type="bank", name="银行卡", role="household", owner_id=None,
+                                 recon_group=None, opening_cents=0, opening_confirmed=1, archived=0)],
+                  transactions=[], allocations=[])
+    for row in rows(size):
+        tx = match.normalize(dict(kind=row["type"], amount=f"{row['amount']:.2f}",
+                                  occurred_at=row["occurred_at"]), tz=zone)
+        del tx["allocations"], tx["refs"]
+        tables["transactions"].append(dict(tx, id=row["id"], account_id=row["account_id"], to_account_id=None,
+            category=row["category"], merchant=row["merchant"], source=row["source"], day_order=None,
+            original_id=None, channel=None, work_source=None, note=None, excluded_from_totals=0))
+        tables["allocations"].append(dict(tx_id=row["id"], part="1", kind="expense", cents=tx["cents"],
+            member_id=None, parent_tx=None, parent_part=None, recognized_on=None))
+    write.load_initial(path, tables, receipt={})
+
+
+def sqlite_driver(action, paths, size):
+    from contextlib import closing
+    from ledger_core import db, query, write
+    if action == "seed":
+        seed_database(paths[0], size)
+        return
+    timings = []
+    for path in paths:
+        record = action == "record"
+        if record:
+            params = dict(op_id="synthetic_add", action="record", expected_revision=1, mode="direct",
+                          book_id="synthetic", items=[dict(kind="expense", amount="3.17", category="外食",
+                          occurred_at="2032-12-01", date_only=True, account_id="acc_bank", note="sample")])
+        else:
+            params = dict(view="summary", start=MONTH + "-01", end="2032-12-01")
+        start = perf_counter_ns()
+        with closing(db.connect(path, readonly=not record)) as conn:
+            data = (write.write(params, False, conn=conn, allow_direct=True) if record
+                    else query.query(conn, params))
+            json.dumps(data, ensure_ascii=False, allow_nan=False)
+        timings.append((perf_counter_ns() - start) / 1e6)
+        if record:
+            if not data["saved"] or len(data["rows"]) != 1:
+                raise RuntimeError("write failed")
+        elif data["data"]["count"] != size // 5:
+            raise RuntimeError("wrong period")
+    print(json.dumps(timings))
+
+
+def driver(action, paths, size, engine):
     def offline(event, args):
         if event.startswith("socket.") or event in ("subprocess.Popen", "os.system"):
             raise RuntimeError("offline only")
 
     sys.addaudithook(offline)
+    if engine == "sqlite":
+        return sqlite_driver(action, paths, size)
     from ledger_core.services import business, history
     from ledger_core.storage import repository
     if action == "seed":
@@ -67,28 +119,32 @@ def driver(action, paths, size):
     print(json.dumps(timings))
 
 
-def measure(root, scripts, size, trials):
+def measure(root, scripts, size, trials, engine):
+    root.mkdir()
     import shutil
     env = dict(PATH=os.environ["PATH"], HOME=str(root), TMPDIR=str(root), TZ="Asia/Shanghai",
                XDG_CONFIG_HOME=str(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_ALLOW_PROTOCOL="", LAZY_LEDGER_HOME=str(root))
     code = ("import runpy,sys;sys.path.insert(0,sys.argv[1]);"
-            "m=runpy.run_path(sys.argv[2]);m['driver'](sys.argv[3],sys.argv[5:],int(sys.argv[4]))")
+            "m=runpy.run_path(sys.argv[2]);m['driver'](sys.argv[3],sys.argv[6:],int(sys.argv[4]),sys.argv[5])")
 
     def invoke(action, files):
         return subprocess.check_output([sys.executable, "-I", "-B", "-c", code, str(scripts),
-                                        str(Path(__file__).resolve()), action, str(size), *files],
+                                        str(Path(__file__).resolve()), action, str(size), engine, *files],
                                        cwd=root, env=env)
 
     seed = root / "seed"
     seed.mkdir()
-    invoke("seed", [seed / "sample.json"])
+    name = "sample.json" if engine == "v2" else "sample.db"
+    invoke("seed", [seed / name])
+    if engine == "sqlite" and list(seed.iterdir()) != [seed / name]:
+        raise RuntimeError("seed must be closed and checkpointed")
     result = {}
     for action in ("summary", "record"):
         for mode in ("cold_process", "resident"):
             paths = []
             for i in range(trials + 1):
-                paths.append(shutil.copytree(seed, root / f"{action}-{mode}-{i}") / "sample.json")
+                paths.append(shutil.copytree(seed, root / f"{action}-{mode}-{i}") / name)
             if mode == "resident":
                 values = json.loads(invoke(action, paths))[1:]  # discard warm-up
             else:
@@ -98,12 +154,18 @@ def measure(root, scripts, size, trials):
                     invoke(action, [p])
                     values.append((perf_counter_ns() - start) / 1e6)
             for p in paths[1:]:
-                if len(json.loads(p.read_bytes())["transactions"]) != size + int(action == "record"):
+                if engine == "v2":
+                    count = len(json.loads(p.read_bytes())["transactions"])
+                else:
+                    from contextlib import closing
+                    with closing(sqlite3.connect(p.as_uri() + "?mode=ro", uri=True)) as conn:
+                        count = conn.execute("SELECT count(*) FROM transactions").fetchone()[0]
+                if count != size + int(action == "record"):
                     raise RuntimeError("wrong persisted count")
             values.sort()
             result[f"{action}_{mode}"] = {
                 f"p{p}_ms": round(values[math.ceil(p * trials / 100) - 1], 3) for p in (50, 95)}
-    return dict(baseline=BASE, rows=size, month=MONTH, matches=size // 5, trials_per_case=trials,
+    return dict(engine=engine, baseline=BASE, rows=size, month=MONTH, matches=size // 5, trials_per_case=trials,
                 platform=[platform.system(), platform.release(), platform.machine(), platform.python_version()],
                 history="off", timings=result)
 
@@ -117,7 +179,8 @@ def main():
     if not args.scratch.is_absolute() or args.scratch.resolve() != args.scratch or args.size < 5 or args.trials < 1:
         parser.error("provide a dedicated absolute scratch directory, size >=5 and trials >=1")
     with tempfile.TemporaryDirectory(dir=args.scratch) as tmp, frozen_scripts(tmp) as scripts:
-        print(json.dumps(measure(Path(tmp), scripts, args.size, args.trials)))
+        for engine, source in (("v2", scripts), ("sqlite", Path(__file__).resolve().parents[1] / "scripts")):
+            print(json.dumps(measure(Path(tmp) / engine, source, args.size, args.trials, engine)), flush=True)
 
 
 if __name__ == "__main__":

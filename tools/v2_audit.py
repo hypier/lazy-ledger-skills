@@ -370,6 +370,6 @@ def compare(want, tables, receipt):
     equal(accounts, want["accounts"], "accounts")
     equal(cash, want["cash"], "transactions")
     equal(parts, want["parts"], "allocations")
-    report, periods = statements(accounts, cash, parts, observations, budgets, settings["category_parents"])
+    report, periods = statements(accounts, cash, parts, observations, budgets, settings["categories"])
     equal(report, want["statements"], "statements")
     return dict(months=len(periods), rows=len(cash), parts=len(parts), controls=len(receipt["imports"]))

@@ -45,10 +45,19 @@ def build_parser():
             cmd.add_argument("--account-id")
             cmd.add_argument("--accounts", help="JSON object mapping statement accounts to IDs")
             cmd.add_argument("--source-tz")
-            cmd.add_argument("--format", choices=("csv", "tsv", "xlsx", "json"), required=True)
+            cmd.add_argument("--format", choices=("csv", "tsv"), required=True)
         elif name == "serve":
             cmd.add_argument("--port", type=int, default=8765)
     return parser
+
+
+def output_dir(path, name):
+    directory = path.parent / name
+    try:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    except OSError:
+        commands.reject("unsafe_path")
+    return directory
 
 
 def execute(args, stdin):
@@ -62,7 +71,7 @@ def execute(args, stdin):
             if not args.report or "/" in args.report or "\\" in args.report or args.report in {".", ".."}:
                 commands.reject("unsafe_path")
             content = json.dumps(result, ensure_ascii=False, allow_nan=False, sort_keys=True) + "\n"
-            backup.write_report(path.parent / "reports", args.report, content)
+            backup.write_report(output_dir(path, "reports"), args.report, content)
         return result
     if name == "serve":
         from ledger_server import run_server
@@ -74,7 +83,7 @@ def execute(args, stdin):
     if name == "backup":
         from ledger_core import backup, db
         with closing(db.connect(path, readonly=True)) as conn:
-            result = backup.backup(conn, path.parent / "backups")
+            result = backup.backup(conn, output_dir(path, "backups"))
         return {"backup": Path(result).name}
     if name == "restore":
         from ledger_core import backup
