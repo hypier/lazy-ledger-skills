@@ -493,6 +493,94 @@ class NativeMigration(unittest.TestCase):
         self.assertTrue(self.cli()["ok"])
         self.assertTrue(self.cli(True)["ok"])
 
+    def legacy_link(self):
+        """The fee-free imported platform debit already absorbed an older card record."""
+        main, deleted = self.book["transactions"][:2]
+        self.facts.update(merge={}, changes=[], issuer_domains={"sale": {"credit": "issuer1"}})
+        self.book["revision"] = self.seal["snapshot"]["revision"] = 3
+        self.book["transactions"].pop(1)
+        self.book["transactions"][1]["related_transaction_id"] = "sale"
+        # The archived original card amount is one cent higher.
+        deleted["amount"] = 3.18
+        deleted["sources"][0]["raw"]["入账金额"] = "3.18"
+        batch = self.book["imports"][1]
+        card_hash = sha256(CARD.replace("3.17", "3.18").encode()).hexdigest()
+        deleted["sources"][0]["file_hash"] = batch["file_hash"] = card_hash
+        batch["source_total"] = batch["reconciliation"][0]["amount"] = 3.18
+        batch["reconciliation"][0]["id"] = "card"
+        before = deepcopy(main)
+        main["sources"].append(deepcopy(deleted["sources"][0]))
+        after = deepcopy(main)
+        main["note"] = "later"
+        return [dict(id="join", revision=2, changes=[
+                    dict(collection="transactions", id="card", before=deleted, after=None),
+                    dict(collection="transactions", id="sale", before=before, after=after)]),
+                dict(id="edit", revision=3, changes=[dict(collection="transactions", id="sale",
+                     before=deepcopy(after), after=deepcopy(main))])]
+
+    def shards(self, events):
+        keys = []
+        for event in events:
+            path = self.folder / "change-history" / "temp"
+            key = save(path, event)
+            path.rename(path.with_name(key + ".json"))
+            keys.append(key)
+        self.book["changes"] = dict(storage="sha256-json-v1", files=keys)
+        self.update()
+
+    def test_completed_historical_link_is_not_applied_again(self):
+        self.shards(self.legacy_link())
+        want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        receipt = want["receipt"]
+        self.assertEqual(receipt["original_v2"]["rows"], 5)
+        self.assertEqual(receipt["original_v2"]["accounts"]["H"], 11108)
+        self.assertEqual(receipt["original_v2"]["months"]["2032-01"]["totals"]["expense"], 317)
+        self.assertEqual(receipt["imports"][1]["total_cents"], 318)
+        self.assertEqual(receipt["historical_links"][0]["deleted_id"], "card")
+        self.assertEqual(want["cash"]["sale"]["cents"], 317)
+        self.assertNotIn("card", want["cash"])
+        self.assertEqual(want["refs"]["credit/issuer1", "0001"], "sale")
+        self.assertTrue(self.cli(False, "--preflight")["ok"])
+        self.assertTrue(self.cli()["ok"])
+        self.assertTrue(self.cli(True)["ok"])
+        path = self.root / "replay.csv"
+        path.write_text(CARD.replace("3.17", "3.18"))
+        parsed = match.parse_statement(path, provider="credit", options=dict(account_id="H", issuer="issuer1"))
+        with closing(db.connect(self.db)) as conn:
+            for op in ("reimport", "repeat"):
+                preview = write.write(dict(book_id="candidate", action="import", mode="preview",
+                    op_id=op, expected_revision=1, **parsed), True, conn=conn)
+                self.assertEqual(preview["conflicts"][0]["code"], "source_conflict")
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 5)
+                self.assertEqual(db.revision(conn), 1)
+
+    def test_history_link_is_exact_and_continuous(self):
+        events = self.legacy_link()
+        base = deepcopy(self.book)
+        for bad in ("cent", "source", "different_event", "gap", "live", "duplicate", "unsupported"):
+            with self.subTest(case=bad):
+                self.book = deepcopy(base)
+                tests = deepcopy(events)
+                first, second = tests[0]["changes"]
+                if bad == "cent":
+                    first["before"]["amount"] = 3.19
+                if bad == "source":
+                    first["before"]["sources"][0]["raw"]["交易说明"] = "altered"
+                if bad == "different_event":
+                    tests.insert(0, dict(id="separate", revision=1, changes=[tests[0]["changes"].pop(0)]))
+                if bad == "gap":
+                    tests[1]["changes"][0]["before"]["note"] = "gap"
+                if bad == "live":
+                    self.book["transactions"].append(first["before"])
+                if bad == "duplicate":
+                    self.book["transactions"][-1]["sources"] = first["before"]["sources"]
+                if bad == "unsupported":
+                    for r in (second["before"], second["after"], tests[1]["changes"][0]["before"],
+                              tests[1]["changes"][0]["after"], self.book["transactions"][0]):
+                        r["sources"][0]["raw"].pop("金额")
+                self.shards(tests)
+                self.reject("statement_amount|historical_link|row_owner")
+
     def test_materials_identity_digest_and_redaction(self):
         snapshot = self.seal["snapshot"]
         for field, other, check in (("source_commit", "0" * 40, "snapshot"),

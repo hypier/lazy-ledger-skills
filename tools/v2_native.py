@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from tools.v2_audit import native_baseline
 from tools.v2_baseline import BASE
-from tools.v2_corrections import same, versions
+from tools.v2_corrections import historical_links, same, versions
 from tools.v2_evidence import direction, raw_evidence, statements
 from tools.v2_source import (DIGEST, OBSERVED, TIMESTAMP, Rejected, Source, canonical, cents, checked_input, day,
                              decode, evidence_time, flag, read_package, read_verified, refs, require, text, timestamp,
@@ -79,7 +79,8 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
     validate_facts(book, facts)
     aliases, revisions = history_evidence(book, history, facts)
     original = native_baseline(book, settings, old)
-    controls, coverage, errors, fees = statements(book, facts, snapshot, Path(manifest).parent, revisions)
+    links = historical_links(book, revisions, facts.get("amount_formats", {}))
+    controls, coverage, errors, fees = statements(book, facts, snapshot, Path(manifest).parent, revisions, links)
     coverage["derived_fees"] = len(fees)
     tz = ZoneInfo(text(sealed["tz"]))
     prepared, supplementary, historical = [], [], {}
@@ -87,7 +88,7 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
         try:
             with checked_input():
                 trail = versions(row, revisions.get(row["id"], []), facts["accounts"], tz)
-                item = native_row(dict(row), facts, tz, i, book["currency"], supplementary, trail, historical, fees)
+                item = native_row(dict(row), facts, tz, i, book["currency"], supplementary, trail, historical, fees, links)
                 evidence_time(item, facts["rows"].get(item["id"], {}), tz)
                 prepared.append(item)
         except Rejected as exc:
@@ -106,6 +107,15 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
                                profile=settings, runtime=capabilities, confirmed=facts, statements=controls,
                                prepared=prepared, observations=balances, historical=historical, fees=fees), sha256, old)
     coverage["historical_lines"] = len(historical)
+    coverage["historical_links"] = len(links)
+    source.receipt["historical_links"] = []
+    for deleted_id, (key, extra, deleted, revision) in links.items():
+        require(key not in facts.get("merge", {}) and
+                source.receipt["id_map"].setdefault(deleted_id, key) == key, "historical_link", "control_mismatch")
+        source.receipt["historical_links"].append(dict(deleted_id=deleted_id, survivor=key, revision=revision,
+            original_cents=cents(deleted["amount"]), retained_cents=cents(source.rows[key]["amount"]),
+            provider=extra["provider"], file_hash=extra.get("file_hash"), row=extra.get("row"),
+            transaction_id=extra.get("transaction_id")))
     source.receipt.update(original_v2=original, snapshot=dict(snapshot, manifest_sha256=manifest_sha256),
                           coverage=coverage, supplementary=supplementary, derived_fees=list(fees.values()))
     validate_statements(source)
@@ -239,7 +249,7 @@ def validate_facts(book, facts):
     require(len(set(budgets)) == len(budgets), "duplicate_budget")
 
 
-def native_row(row, facts, tz, index, currency, supplementary, history, targets, fees):
+def native_row(row, facts, tz, index, currency, supplementary, history, targets, fees, links):
     """Read evidence before resolving aliases. Do not mutate the original v2 document."""
     key = row["id"]
     row.setdefault("currency", currency)
@@ -250,7 +260,7 @@ def native_row(row, facts, tz, index, currency, supplementary, history, targets,
             require(fee in (None, pair), "fee_duplicate")
             fee = pair
             row["sources"] = [e for e in row["sources"] if e != source]
-    raw_time, nested = raw_evidence(row, tz, history, facts.get("amount_formats", {}), targets, fees)
+    raw_time, nested = raw_evidence(row, tz, history, facts.get("amount_formats", {}), targets, fees, links)
     if fee and fee["time"]:
         require(not raw_time or timestamp(raw_time, tz) == timestamp(fee["time"], tz), "source_time_conflict")
         raw_time = fee["time"]
@@ -423,7 +433,7 @@ def validate_statements(source):
         batch = next(c for c in source.receipt["imports"] if c["file_hash"] == entry["file_hash"])
         for item in entry["reconciliation"]:
             if item.get("id"):
-                require(batch["lines"][str(item["line"])][1] == source.resolve(item["id"]),
+                require(batch["lines"][str(item["line"])][1] == source.receipt["id_map"].get(item["id"]),
                         "statement_owner", "control_mismatch")
     source.receipt["coverage"]["supplementary"] = len(source.receipt["supplementary"])
     source.receipt["coverage"]["unbatched_rows"] = 0
@@ -456,7 +466,8 @@ def validate_statements(source):
                     and item["state"] != "excluded" and item.get("source_id") == evidence.get("transaction_id"),
                     "statement_line", "control_mismatch", row=index)
             if item["state"] == "new":
-                require(item["day"] == row["occurred_at"][:10], "statement_day", "control_mismatch", row=index)
+                before = source.pkg["historical"].get((digest, line), row)
+                require(item["day"] == before["occurred_at"][:10], "statement_day", "control_mismatch", row=index)
             issuer = entries[digest].get("issuer")
             if issuer is not None:
                 require(issuer == source.facts.get("issuer_domains", {}).get(key, {}).get(evidence["provider"]),

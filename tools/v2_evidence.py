@@ -102,7 +102,7 @@ def direction(raw):
                 cell(raw, "direction"))
 
 
-def reconcile(entry, index, parsed, decisions, convention):
+def reconcile(entry, index, parsed, decisions, convention, links):
     """Reconstruct missing fields only from the same line, never infer disposition from count."""
     from ledger_core.services.imports import cell
     digest, provider = entry["file_hash"], entry["provider"]
@@ -140,7 +140,10 @@ def reconcile(entry, index, parsed, decisions, convention):
                          type=candidate["type"], source_id=file_row["transaction_id"])
             raw = file_row["raw"]
         if row:
-            require(item.get("id", row["id"]) == row["id"] and evidence["provider"] == provider,
+            owner = item.get("id", row["id"])
+            linked = links.get(owner)
+            require((owner == row["id"] or linked and linked[:2] == (row["id"], evidence))
+                    and evidence["provider"] == provider,
                     "statement_owner", "control_mismatch")
             require(evidence.get("transaction_id") == facts.get("source_id", evidence.get("transaction_id")),
                     "statement_reference", "control_mismatch")
@@ -178,7 +181,7 @@ def reconcile(entry, index, parsed, decisions, convention):
     return dict(entry, reconciliation=result)
 
 
-def statements(book, facts, snapshot, root, history):
+def statements(book, facts, snapshot, root, history, links):
     errors = Counter()
     formats = facts.get("amount_formats", {})
     index, fees = source_rows(book, errors, history, formats)
@@ -197,7 +200,7 @@ def statements(book, facts, snapshot, root, history):
                     and DIGEST.fullmatch(entry["file_hash"]), "statement_controls")
             digest = entry["file_hash"]
             parsed = parsed_lines(root, entry, book["currency"]) if digest in supplied else None
-            controls.append(reconcile(entry, index, parsed, decisions.get(digest), formats.get(digest)))
+            controls.append(reconcile(entry, index, parsed, decisions.get(digest), formats.get(digest), links))
         except Rejected as exc:
             errors[exc.args[1]["check"]] += 1
     coverage = dict(batches=len(entries), complete=len(controls), located_rows=len(index),
@@ -205,7 +208,7 @@ def statements(book, facts, snapshot, root, history):
     return controls, coverage, errors, fees
 
 
-def raw_evidence(row, tz, history, formats, targets, fees):
+def raw_evidence(row, tz, history, formats, targets, fees, links):
     """Return only original event times and explicit internal refund links.
 
     A bank posting may occur later. It cannot establish the payment instant.
@@ -230,9 +233,13 @@ def raw_evidence(row, tz, history, formats, targets, fees):
         if split:
             require(row["id"] == split["main_id"] and amount == split["total"], "fee_total")
             amount = split["principal"]
-        previous = origin(history, item, amount, raw)
+        attached = [deleted for key, extra, deleted, _ in links.values() if key == row["id"] and extra == item]
+        require(len(attached) <= 1, "historical_link", "control_mismatch")
+        previous = origin(attached or history, item, amount, raw)
         if previous is not history[0] and item.get("row") is not None:
             targets[digest, item["row"]] = previous
+        if attached:
+            continue  # the old record owns its own time and relationships
         if row["type"] == "refund":
             parents.update(parent for parent in (raw.get("related_transaction_id"), raw.get("original_id")) if parent)
         value = cell(raw, "date").replace("/", "-")

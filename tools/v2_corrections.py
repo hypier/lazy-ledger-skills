@@ -85,3 +85,54 @@ def origin(history, evidence, amount, raw):
             candidates = [r for r in candidates if r.get(field) == raw[field]]
     require(candidates, "source_account", "control_mismatch")
     return candidates[0]
+
+
+def historical_links(book, history, formats):
+    """Prove an already completed evidence-only move. Never join current cash rows."""
+    from tools.v2_evidence import original_amount
+    live = {row["id"]: row for row in book["transactions"]}
+    removed = {}
+    for key, events in history.items():
+        for revision, _, change, event in events:
+            if change.get("before") and "after" in change and change["after"] is None:
+                removed.setdefault(event, []).append((key, change["before"]))
+    result = {}
+    for key, current in live.items():
+        events = history.get(key, [])
+        for i, (rev, _, update, event) in enumerate(events):
+            before, after = update.get("before"), update.get("after")
+            if not (event in removed and before and after and len(removed[event]) == 1):
+                continue
+            deleted_id, deleted = removed[event][0]
+            if deleted_id in live or history[deleted_id][-1][3] != event or deleted.get("id") != deleted_id:
+                continue
+            previous, linked = before.get("sources", []), after.get("sources", [])
+            if len(linked) != len(previous) + 1 or not previous:
+                continue
+            additions = [e for e in linked if e not in previous and e in deleted.get("sources", [])]
+            if len(additions) != 1 or additions[0] not in current.get("sources", []):
+                continue
+            extra = additions[0]
+            amount = original_amount(extra.get("raw", {}), extra["provider"], formats.get(extra.get("file_hash")))
+            if amount is None or amount == cents(current["amount"]):
+                continue
+            require(before["id"] == key and after == dict(before, sources=linked)
+                    and [e for e in linked if e != extra] == previous
+                    and deleted["sources"].count(extra) == 1 and amount == cents(deleted["amount"])
+                    and deleted["type"] == current["type"] and cents(before["amount"]) == cents(current["amount"]),
+                    "historical_link", "control_mismatch")
+            prior, last = after, rev
+            for revision, _, change, _ in events[i + 1:]:
+                require(last < revision and change["before"] == prior and change.get("after")
+                        and change["after"]["id"] == key, "historical_link", "control_mismatch")
+                prior, last = change["after"], revision
+            require(prior == current and current["sources"].count(extra) == 1
+                    and any(e in current["sources"] and e.get("transaction_id")
+                            and e.get("file_hash") != extra.get("file_hash")
+                            and original_amount(e.get("raw", {}), e["provider"], formats.get(e.get("file_hash")))
+                            == cents(current["amount"]) for e in previous),
+                    "historical_link", "control_mismatch")
+            require(not any(extra in row.get("sources", []) for owner, row in live.items() if owner != key)
+                    and deleted_id not in result, "historical_link", "control_mismatch")
+            result[deleted_id] = (key, extra, deleted, rev)
+    return result
