@@ -9,7 +9,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from . import db, funds, match
-from .statement import cents
+from .statement import cents, work_receipt_eligible
 from .errors import conflict, require, sqlite_failure
 
 ACTIONS = {"record", "edit", "delete", "import", "link", "split", "settle", "undo",
@@ -25,6 +25,38 @@ SETTINGS = {"members", "categories", "display"}
 
 def _text(v):
     return isinstance(v, str) and bool(v.strip()) and v == v.strip() and "\0" not in v
+
+
+def _work_receipt(item, decision, accounts):
+    """Keep statement evidence intact and split only the receiving household leg."""
+    require(isinstance(decision, dict) and decision.keys() <= {"source", "account_id", "earned", "member_id"})
+    source = decision.get("source")
+    require(_text(source))
+    receiver = item.get("to_account_id") if item["kind"] == "transfer" else item.get("account_id")
+    account = decision.get("account_id", receiver)
+    require(_text(account) and (not receiver or receiver == account), "route_mismatch")
+    household = accounts.get((account,))
+    require(household and not household["archived"] and household["role"] == "household"
+            and household["type"] not in ("credit", "credit_card"), "route_mismatch")
+    total = cents(item.get("amount"))
+    earned = cents(decision.get("earned"), allow_zero=True)
+    require(earned <= total, "invalid_amount")
+    original = item.pop("member_id", None)
+    member = decision.get("member_id", original)
+    require(not original or member == original, "invalid_allocation")
+    require(earned or not decision.get("member_id"), "invalid_allocation")
+    parts = []
+    if earned:
+        parts.append(dict(part="earned", kind="earned", cents=earned, member_id=member))
+    if earned < total:
+        parts.append(dict(part="custody", kind="custody", cents=total - earned))
+    item.pop("to_account_id", None)
+    item.update(kind="income", account_id=account, work_source=source, excluded_from_totals=1, allocations=parts)
+
+
+def _receipt_parts(parts):
+    # Part IDs may differ on a previously recorded receipt.
+    return sorted((a["kind"], a["cents"], a.get("member_id") or "") for a in parts)
 
 
 def _day(v):
@@ -538,6 +570,16 @@ class Plan:
         if row["refs"] and self.action in ("import", "record", "link"):
             self.check_historical_deletions(row)
         candidates = self.candidates(row, exclude)
+        if (self.action == "import" and row["kind"] == "transfer"
+                and row.get("work_receipt_eligible") is True and work_receipt_eligible(row)):
+            # A fresh parse loses the user's decision. Only the exact same file
+            # and line can replay it. Normal reference, amount and route checks
+            # still apply, and merge leaves the existing allocations untouched.
+            source = dict(namespace="row/" + row["file_hash"], ref=str(row["row"]))
+            if any(not tx.get("deleted") and tx["kind"] == "income" and tx["work_source"]
+                   and tx["excluded_from_totals"] and source in tx["refs"] for tx in candidates):
+                row["kind"] = "income"
+                row["account_id"] = row.pop("to_account_id", None)
         result = match.match(row, candidates)
         status, target = result["status"], result.get("target_id")
         if status == "conflict" or (status != "new" and (exclude or restoring)):
@@ -693,11 +735,15 @@ class Plan:
 
     def record(self, item, index):
         importing = self.action == "import"
+        work_receipt = "work_receipt" in item
         if importing:
             require(item.keys() <= TX_FIELDS | {"row", "file_hash", "skip", "source_cancelled",
-                                               "source_type", "provider"})
+                                               "source_type", "provider", "work_receipt_eligible", "work_receipt"})
             require(item.get("file_hash", self.req["file_hash"]) == self.req["file_hash"], "control_mismatch")
             item["file_hash"] = self.req["file_hash"]
+            if work_receipt:
+                require(item.get("work_receipt_eligible") is True and work_receipt_eligible(item), "route_mismatch")
+                _work_receipt(item, item.pop("work_receipt"), self.after["accounts"])
             cancelled = item.get("source_cancelled", False)
             require(type(cancelled) is bool)
             if cancelled:
@@ -735,6 +781,12 @@ class Plan:
                     self.transfer_sides.setdefault((ns, ref), set()).add(source_kind)
                     self.result.setdefault("transfer_sides", []).append([ns, ref, source_kind])
         if status != "new":
+            if work_receipt:
+                # Linking adds evidence only. Never silently discard a different split.
+                previous = self.fetch(target)
+                require(previous["work_source"] == row["work_source"] and previous["excluded_from_totals"]
+                        and _receipt_parts(self.parts(target)) == _receipt_parts(row["allocations"]),
+                        "source_conflict", candidates=[target])
             return self.merge(target, row, status)
         identity = "tx_" + db.digest([self.req["op_id"], index])[:32]
         require(not self.fetch(identity), "source_conflict")

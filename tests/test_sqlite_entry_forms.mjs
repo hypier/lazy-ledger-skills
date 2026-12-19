@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { configSummary, editTime, formPayload, importOptions, manualDefault } from '../frontend/openui/src/v5/entries/fields.mjs';
-import { previewRequest, confirmation, decide, write } from '../frontend/openui/src/workbench-api.mjs';
+import { previewRequest, confirmation, decide, setWorkReceipt, write } from '../frontend/openui/src/workbench-api.mjs';
 
 const form = fields => {
   const data = new FormData();
@@ -115,6 +115,29 @@ test('repayment account is a per-row explicit decision and cannot overwrite eith
   assert.throws(() => resolve({ ...batch, action: 'record' }, 'H'));
   assert.throws(() => resolve({ ...batch, items: [{ row: 9, kind: 'transfer' }] }, 'H'));
   assert.throws(() => resolve({ ...batch, items: [{ ...payment, kind: 'income' }] }, 'H'));
+});
+
+test('work receipts keep the original rows, locked household route and other decisions through a re-preview', () => {
+  const accounts = ['H', 'B'].map(id => ({ id, role: 'household' }));
+  const incoming = { row: 4, source_type: 'income', kind: 'income', amount: '9.23', work_receipt_eligible: true };
+  const transfer = { ...incoming, row: 7, kind: 'transfer', to_account_id: 'H' };
+  const batch = { action: 'import', items: [incoming, transfer], controls: { count: 2 } };
+  const work = { source: '工行工作款', earned: '6.00', account_id: 'B', member_id: 'M' };
+  const first = setWorkReceipt(batch, 4, work, accounts);
+  const held = { source: work.source, earned: '0.00', account_id: 'H' };
+  const both = setWorkReceipt(first, 7, held, accounts);
+  assert.deepEqual(both.items, [{ ...incoming, work_receipt: work }, { ...transfer, work_receipt: held }]);
+  const conflict = { code: 'likely_duplicate', row: 7, candidates: ['T'] };
+  for (const choice of ['distinct', 'T']) {
+    const marked = decide(both, conflict, choice);
+    assert.deepEqual(marked.items[1].work_receipt, held);
+    assert.deepEqual(setWorkReceipt(marked, 7, null, accounts), first);
+  }
+  assert.deepEqual(decide(both, conflict, 'skip').items[1], { ...transfer, skip: true });
+  assert.throws(() => setWorkReceipt(batch, 7, work, accounts));
+  assert.throws(() => decide(both, { code: 'route_mismatch', row: 7 }, { accountId: 'B' }, accounts));
+  for (const change of [{ skip: true }, { work_receipt_eligible: false }, { account_id: 'B' }])
+    assert.throws(() => setWorkReceipt({ ...batch, items: [{ ...transfer, ...change }] }, 7, held, accounts));
 });
 
 test('manual row decisions and plain edits keep allocation and evidence actions separate', () => {

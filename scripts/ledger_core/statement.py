@@ -191,6 +191,20 @@ def _refs(row, provider, options, kind, digest, number):
     return refs
 
 
+def work_receipt_eligible(item, *, description=""):
+    """Only a receiving leg can be reclassified as an external work receipt."""
+    if (item.get("source_type") != "income" or item.get("source_cancelled") or item.get("skip")
+            or item.get("original_id") or item.get("allocations") or item.get("work_source")
+            or item.get("channel") == "credit" or item.get("provider") == "credit"
+            or any(ref["namespace"].startswith("credit/") for ref in item.get("refs", []))):
+        return False
+    text = " ".join((item.get("note") or "", item.get("merchant") or "", description))
+    if re.search(r"还款|退款|refund|repayment", re.sub(r"\s+", "", text), re.I) or transfer_hint(text) == "credit_repayment":
+        return False
+    return ((item.get("kind") == "income" and not item.get("to_account_id"))
+            or (item.get("kind") == "transfer" and not item.get("account_id")))
+
+
 def _item(row, number, provider, options, digest):
     direction, value = _direction(row)
     if not value:
@@ -240,6 +254,9 @@ def _item(row, number, provider, options, digest):
         item["excluded_from_totals"] = int(flag in ("1", "true", "yes"))
     if kind == "transfer":
         item["excluded_from_totals"] = 1
+    description = " ".join((row.get("交易性质") or "", row.get("交易类型") or "", cell(row, "status")))
+    if work_receipt_eligible(item, description=description):
+        item["work_receipt_eligible"] = True
     return item
 
 

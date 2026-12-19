@@ -18,11 +18,34 @@ class ImportReview(LedgerCase):
             options["issuer"] = issuer
         return parse_request(self.path, text.encode(), provider=provider, format="csv", options=options)
 
+    def test_work_receipt_on_household_statement(self):
+        statement = ("共2笔\n收入：2笔，10020元\n" + BANK +
+                     "2032-02-01,同名转入,,10000,001,,\n"
+                     "2032-02-01,其他收入,,20,002,,\n")
+        packet = self.parse(statement)
+        incoming, other = packet["items"]
+        self.assertEqual(self.code(self.preview("plain", "import", **packet)), "route_mismatch")
+        self.assertTrue(incoming["work_receipt_eligible"] and other["work_receipt_eligible"])
+        incoming["work_receipt"] = dict(source="工行工作款", account_id="H", earned="10000.01")
+        self.assertEqual(self.code(self.preview("large", "import", **packet)), "invalid_amount")
+        incoming["work_receipt"]["earned"] = "6000"
+        receipt = self.save("work", "import", **packet)
+        self.assertEqual(receipt["balance_delta"], {"H": 1002000})
+        self.assertEqual(receipt["controls"]["income_cents"], 1002000)
+        self.assertEqual(receipt["stats_delta"]["income"], 602000)
+        self.assertEqual(self.view("work_funds")["totals"]["custody_open"], 400000)
+        again = self.preview("again", "import", **self.parse(statement))
+        self.assertEqual(again["dispositions"][0]["status"], "existing")
+        self.assertFalse(any(again["balance_delta"].values()))
+        incoming["work_receipt"]["earned"] = "0"
+        self.assertEqual(self.code(self.preview("different", "import", **packet)), "source_conflict")
+
     def test_dual_columns_preserve_payment_direction_and_refund(self):
         packet = self.parse("共2笔\n收入：2笔，545元\n" + CARD +
                             "2032-02-01,自动还款,,500,004,还款\n"
                             "2032-02-01,消费退款,,45,005,退款\n", "credit", "K")
         repayment, _ = packet["items"]
+        self.assertFalse(any(r.get("work_receipt_eligible") for r in packet["items"]))
         self.assertEqual([r["source_type"] for r in packet["items"]], ["income", "income"])
         self.assertEqual([r["kind"] for r in packet["items"]], ["transfer", "refund"])
         self.assertEqual(repayment["to_account_id"], "K")

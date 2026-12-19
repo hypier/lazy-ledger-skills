@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { decimal, editTime, labels, manualDefault } from './fields.mjs';
+import { cents, decimal, editTime, labels, manualDefault } from './fields.mjs';
 
 function Account({ data, name, label, value, required, onChange }) {
   const selection = onChange ? { value, onChange } : { defaultValue: value || '' };
@@ -8,6 +8,64 @@ function Account({ data, name, label, value, required, onChange }) {
     {data.accounts.filter(a => !a.archived || a.id === value).map(a =>
       <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}
   </select></label>;
+}
+
+export function WorkReceiptForm({ item, accounts, members, apply, cancel, busy }) {
+  const work = item.work_receipt;
+  const fixed = item.account_id || item.to_account_id;
+  const [amount, setAmount] = useState(work?.earned ?? '');
+  const [member, setMember] = useState(item.member_id || work?.member_id || '');
+  let earned, custody, warning;
+  if (amount.trim()) {
+    try {
+      earned = cents(amount.trim());
+      custody = cents(item.amount) - earned;
+      if (earned < 0 || custody < 0) warning = '实得金额须在 0 元与本次入账金额之间。';
+    } catch (err) { warning = err.message; }
+  }
+  function submit(event) {
+    event.preventDefault();
+    if (warning || earned == null || !accounts.length) return;
+    const form = new FormData(event.currentTarget);
+    apply({ source: form.get('work_source').trim(), earned: decimal(earned),
+      account_id: fixed || form.get('work_account'), ...(earned && member && { member_id: member }) });
+  }
+  return <form onSubmit={submit} autoComplete="off">
+    <small>第 {item.row} 行 · {item.occurred_at} · {item.merchant || item.note} · 入账 {item.amount} 元</small>
+    {accounts.length ? <fieldset className="ve-grid" disabled={busy}>
+      <label className="ve-wide">收款家庭户
+        <select name="work_account" defaultValue={fixed || work?.account_id || ''} disabled={!!fixed} required>
+          {!fixed && <option value="">请选择收款家庭户</option>}
+          {accounts.map(a => <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}
+        </select>
+      </label>
+      <label className="ve-wide">工作来源
+        <input name="work_source" defaultValue={work?.source ?? '工行工作款'} required pattern=".*\S.*" />
+      </label>
+      <label>实得金额（元）
+        <input name="earned" inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} required />
+      </label>
+      <label>所得成员（可选）
+        <select name="work_member" value={earned ? member : ''} onChange={e => setMember(e.target.value)}
+          disabled={!!item.member_id || !earned || !!warning}>
+          <option value="">未分配</option>
+          {item.member_id && !members?.[item.member_id] && <option value={item.member_id}>{item.member_id}</option>}
+          {Object.entries(members || {}).map(([id, name]) =>
+            <option key={id} value={id}>{typeof name === 'string' ? name : name.name}</option>)}
+        </select>
+      </label>
+      <small className="ve-wide" aria-live="polite">{warning || (custody == null
+        ? '仅实得计入收入，余款按代管处理。全部代管请填 0。'
+        : '计入收入 ' + decimal(earned) + ' 元 · 代管 ' + decimal(custody) + ' 元')}</small>
+    </fieldset> : <small>关联已有流水会保留原分配。可撤销本行工作款后重新核对。</small>}
+    <div className="ve-actions">
+      {work && <button type="button" className="ve-remove" disabled={busy}
+        onClick={() => apply(null)}>撤销工作款并重新预览</button>}
+      <button type="button" disabled={busy} onClick={cancel}>取消编辑</button>
+      {!!accounts.length && <button type="submit" disabled={busy || !!warning || earned == null}
+        className="ve-primary">应用并重新预览</button>}
+    </div>
+  </form>;
 }
 
 function Parts({ row, required }) {

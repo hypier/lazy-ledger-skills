@@ -1,7 +1,8 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
-import { messages, previewRequest, confirmation, decide, duplicateOptions, missingTransfer, parseStatement, write } from '../../workbench-api.mjs';
+import { messages, previewRequest, confirmation, decide, duplicateOptions, missingTransfer, parseStatement,
+  setWorkReceipt, workReceiptAccounts, write } from '../../workbench-api.mjs';
 import { configSummary, formPayload, decimal, labels, importOptions } from './fields.mjs';
-import { Fields } from './forms.jsx';
+import { Fields, WorkReceiptForm } from './forms.jsx';
 import { Icon } from './ui.jsx';
 
 const titles = { record: '记一笔', edit: '编辑流水', link: '补充凭证', delete: '删除流水', undo: '撤销操作 / 恢复',
@@ -47,6 +48,30 @@ function TransferAccount({ transfer, choose, busy }) {
       <div className="ve-actions"><button type="submit" disabled={busy}>补全此行并重新预览</button></div>
     </> : <p>没有可选的{label}，请先核对账户设置。</p>}
   </form>;
+}
+
+function WorkReceipts({ payload, receipt, data, row, select, apply, busy }) {
+  const linked = new Set(receipt.dispositions?.filter(d => ['link', 'existing'].includes(d.status)).map(d => d.row));
+  const items = payload.items.filter(item => item.work_receipt ||
+    (!linked.has(item.row) && workReceiptAccounts(item, data.accounts).length));
+  if (!items.length) return null;
+  const selected = items.find(item => item.row === row);
+  return <section className="ve-split ve-work">
+    <label>按工作款拆分（可选）
+      <select name="work_row" value={row ?? ''} disabled={busy || !!selected}
+        onChange={e => select(Number(e.target.value) || null)}>
+        <option value="">选择一笔入账</option>
+        {items.map(item => <option key={item.row} value={item.row}>
+          第 {item.row} 行 · {item.amount} 元 · {item.merchant || item.note || item.occurred_at}
+          {item.work_receipt && ' · 已选工作款'}
+        </option>)}
+      </select>
+    </label>
+    {items.filter(item => item.work_receipt).map(({ row, work_receipt: work }) =>
+      <small key={row}>第 {row} 行 · {work.source} · 实得 {work.earned} 元</small>)}
+    {selected && <WorkReceiptForm item={selected} accounts={workReceiptAccounts(selected, data.accounts)}
+      members={data.settings?.members} busy={busy} apply={apply} cancel={() => select(null)} />}
+  </section>;
 }
 
 function Receipt({ receipt, payload, accounts, onDecision, busy }) {
@@ -99,6 +124,7 @@ function Receipt({ receipt, payload, accounts, onDecision, busy }) {
     <ul className="ve-review">{rows?.map((r, i) => <li key={i}>
       <div><strong>{r.merchant || r.note || r.name || titles[payload.action]}</strong>
         <small>{r.occurred_at || r.day} {r.id} {r.account_id} {r.to_account_id}</small>
+        {r.work_source && <small>工作来源 · {r.work_source}</small>}
         {r.day && r.kind !== 'transfer' && !r.account_id && ['record', 'edit', 'import'].includes(payload.action) &&
           <small className="ve-alert">未指定账户，这笔流水不计入账户余额。</small>}
         {r.allocations?.map(p => <small key={p.part}>{p.part} · {labels[p.kind]} {decimal(p.cents)} {p.member_id}
@@ -124,12 +150,14 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode, load
   const { data, row } = edit;
   const [action, setAction] = useState(edit.action);
   const [trial, setTrial] = useState(null);
+  const [workRow, setWorkRow] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const dialog = useRef(null);
   const title = titles[action];
   const saved = trial?.receipt.saved === true;
   const pending = trial?.commit && !saved;
+  const locked = busy || workRow != null;
   useLayoutEffect(() => {
     const el = dialog.current;
     el.showModal();
@@ -144,11 +172,14 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode, load
       payload = await build();
       request = confirm ? trial.commit : previewRequest(data, payload, trial?.opId);
       const receipt = await write(request);
-      setTrial({ payload, receipt, commit: confirm ? null : confirmation(request, receipt) });
+      setTrial({ payload, receipt, opId: request.op_id, commit: confirm ? null : confirmation(request, receipt) });
+      setWorkRow(null);
       if (confirm) onChanged({ ...receipt, action });
     } catch (err) {
-      if (payload && err.receipt) setTrial({ payload, receipt: err.receipt, opId: request.op_id });
-      else if (!payload && action === 'import' && err.receipt) {
+      if (payload && err.receipt) {
+        setTrial({ payload, receipt: err.receipt, opId: request.op_id });
+        setWorkRow(null);
+      } else if (!payload && action === 'import' && err.receipt) {
         const row = err.receipt.conflicts[0]?.row;
         const hint = err.code === 'invalid_reference' ? '银行或卡流水号须明确发卡方标识。' : '';
         setError((row != null ? '第 ' + row + ' 行 · ' : '') + hint + err.message + ' ' + err.code);
@@ -195,11 +226,14 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode, load
           <strong>{saved ? trial.receipt.replayed ? '已重放原回执，请核对后续状态' : '已保存' : '尚未保存'}</strong>
           <small>操作编号 {trial.receipt.op_id || trial.commit?.op_id} · 版本 {trial.receipt.revision ?? data.revision}</small>
         </div>
-        <Receipt {...trial} accounts={data.accounts} busy={busy} onDecision={(conflict, decision) =>
+        {action === 'import' && !saved && <WorkReceipts {...trial} data={data} busy={busy} row={workRow}
+          select={row => { setWorkRow(row); setError(''); }}
+          apply={work => submit(() => setWorkReceipt(trial.payload, workRow, work, data.accounts))} />}
+        <Receipt {...trial} accounts={data.accounts} busy={locked} onDecision={(conflict, decision) =>
           submit(() => decide(trial.payload, conflict, decision, data.accounts))} />
         <div className="ve-actions">
-          {!saved && <button type="button" disabled={busy} onClick={() => choose(action)}>返回修改</button>}
-          {pending && <button type="button" disabled={busy} className={action === 'delete' ? 've-danger' : 've-primary'}
+          {!saved && <button type="button" disabled={locked} onClick={() => choose(action)}>返回修改</button>}
+          {pending && <button type="button" disabled={locked} className={action === 'delete' ? 've-danger' : 've-primary'}
             onClick={() => submit(() => trial.payload, true)}>
             {error ? '用原请求重试' : action === 'delete' ? '确认删除' : '确认保存'}</button>}
           {saved && <button type="button" className="ve-primary" onClick={onClose}

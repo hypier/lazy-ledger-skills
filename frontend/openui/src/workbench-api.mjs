@@ -90,10 +90,39 @@ export function duplicateOptions(action) {
   return { link, distinct: link || action === 'edit' };
 }
 
+// Parsing checks the source text. Recheck the route because an earlier decision
+// in this same preview may already have supplied the other transfer account.
+export function workReceiptAccounts(item, accounts) {
+  if (item?.work_receipt_eligible !== true || item.skip || item.source_cancelled || item.link_to ||
+      item.source_type !== 'income' || item.allocations || item.work_source ||
+      !(item.kind === 'income' && !item.to_account_id || item.kind === 'transfer' && !item.account_id)) return [];
+  const fixed = item.account_id || item.to_account_id;
+  return accounts.filter(a => a.role === 'household' && !a.archived && !['credit', 'credit_card'].includes(a.type)
+    && (!fixed || fixed === a.id));
+}
+
+export function setWorkReceipt(payload, row, value, accounts) {
+  const copy = structuredClone(payload);
+  const item = copy.action === 'import' && copy.items.find(i => i.row === row);
+  if (!item) throw error('invalid_request');
+  if (value == null) {
+    if (!item.work_receipt) throw error('invalid_request');
+    // A candidate for a work receipt may not match the original transfer.
+    delete item.work_receipt;
+    delete item.link_to;
+    delete item.distinct_from;
+  } else {
+    if (!workReceiptAccounts(item, accounts).some(a => a.id === value.account_id)) throw error('invalid_reference');
+    item.work_receipt = value;
+  }
+  return copy;
+}
+
 export function missingTransfer(payload, conflict, accounts = []) {
   if (payload.action !== 'import' || conflict.code !== 'route_mismatch' || !Number.isInteger(conflict.row)) return null;
   const item = payload.items.find(i => i.row === conflict.row);
-  if (item?.kind !== 'transfer' || item.skip || item.source_cancelled || !!item.account_id === !!item.to_account_id) return null;
+  if (item?.kind !== 'transfer' || item.skip || item.source_cancelled || item.work_receipt ||
+      !!item.account_id === !!item.to_account_id) return null;
   const active = accounts.filter(a => !a.archived);
   const known = active.find(a => a.id === (item.account_id || item.to_account_id));
   if (!known) return null;
@@ -120,8 +149,10 @@ export function decide(payload, conflict, decision, accounts) {
   delete item.link_to;
   delete item.distinct_from;
   delete item.skip;
-  if (decision === 'skip' && copy.action === 'import') item.skip = true;
-  else if (distinct && decision === 'distinct' && conflict.candidates?.length) {
+  if (decision === 'skip' && copy.action === 'import') {
+    delete item.work_receipt;
+    item.skip = true;
+  } else if (distinct && decision === 'distinct' && conflict.candidates?.length) {
     item.distinct_from = [...new Set([...previous, ...conflict.candidates])];
   } else if (link && conflict.candidates?.includes(decision)) item.link_to = decision;
   else throw error('invalid_reference');
