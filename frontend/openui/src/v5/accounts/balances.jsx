@@ -1,9 +1,22 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './icons.jsx';
+import { FundsOverview, workAccountIds } from './funds.jsx';
 
 function dateLabel(value) {
   const time = value?.slice(11, 19);
   return value ? value.slice(0, 10) + (time && !['00:00:00', '23:59:59'].includes(time) ? ' ' + time : '') : '—';
+}
+
+function balanceGroups(data, workIds) {
+  // Older balance groups can mix separately configured accounts and work
+  // accounts. Never reuse a mixed subtotal or calculate a replacement here.
+  const groups = data.account_balance_groups;
+  if (!workIds.size || groups.some(group => group.id === 'work')) return groups;
+  const household = groups.map(group => {
+    const ids = group.account_ids.filter(id => !workIds.has(id));
+    return ids.length === group.account_ids.length ? group : { id: group.id, label: group.label, account_ids: ids };
+  });
+  return [...household, { id: 'work', label: '工作账户', account_ids: [...workIds] }];
 }
 
 function Evidence({ evidence: e, amount, targeted }) {
@@ -76,7 +89,7 @@ function BalanceRow({ account, open, amount, privateMode, entries, targetRef }) 
   </tr>;
 }
 
-export function AccountBalances({ data, accountId, assets, assetError, retry, amount, privateMode, privacy, editor, navigate }) {
+export function AccountBalances({ data, accountId, assets, assetError, retry, amount, privateMode, privacy, editor, navigate, editRole }) {
   const accounts = new Map(data.accounts.map(account => [account.id, account]));
   const target = accountId && accounts.get(accountId);
   const targetRef = useRef(null);
@@ -89,27 +102,32 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
     button.focus({ preventScroll: true });
     button.scrollIntoView({ block: 'center', inline: 'nearest' });
   }, []);
+  const workIds = workAccountIds(data);
+  const groups = balanceGroups(data, workIds);
   const unknown = new Set(assets?.unknown_openings ?? data.accounts.filter(a => !a.opening_confirmed).map(a => a.id));
-  const credit = data.accounts.filter(a => a.type === 'credit' && !a.archived);
+  const credit = data.accounts.filter(a => a.type === 'credit' && !a.archived && !workIds.has(a.id));
   const hasCash = data.accounts.some(account => account.cash_balance != null);
   const entries = account => navigate('entries', { month: 'all', filters: { account: account.id } });
   const totals = assets?.totals;
-  const main = data.account_balance_groups.find(group => group.id === 'other');
+  const main = groups.find(group => group.id === 'other');
   return <>
     <section aria-label="当前资产负债">
       <div className="fa-hero">
         <dl className="fa-totals">
           <div><dt>总资产</dt><dd>{amount(totals?.assets)}</dd></div>
           <div><dt>总负债</dt><dd>{amount(totals?.liabilities)}</dd></div>
-          <div className="fa-net"><dt>家庭净资产 {privacy}</dt><dd>{amount(totals?.net_assets)}</dd></div>
+          <div className="fa-net"><dt>{data.work_funds ? '家庭账面净资产' : '家庭净资产'} {privacy}</dt><dd>{amount(totals?.net_assets)}</dd></div>
         </dl>
       </div>
       {!totals && (assetError ? <p className="fa-error" role="alert">
-        {main && <>主账户合计 {amount(main.display_total ?? main.book_total)}。 </>}
+        {main?.book_total != null && <>主账户合计 {amount(main.display_total ?? main.book_total)}。 </>}
         {privateMode ? '暂时无法读取资产负债。' : assetError.message}
         <button type="button" onClick={retry}>重试</button>
       </p> : <p role="status">正在读取资产负债…</p>)}
-      <p className="fa-note">按在用账户当前账面余额汇总，与所选月份无关。
+      {assets?.work_funds && <FundsOverview view={{ ...assets, currency: data.currency }} privateMode={privateMode}
+        open={page => navigate(page, { month: data.month })} />}
+      <p className="fa-note">按在用{data.work_funds ? '家庭' : ''}账户当前账面余额汇总，与所选月份无关。
+        {!!workIds.size && '工作账户单列，不计入家庭资产、负债和净资产。'}
         {unknown.size > 0 && '有 ' + unknown.size + ' 个账户期初未确认，账面值可能不完整。'}</p>
       {credit.length > 0 && <details className="fa-credit" open={target?.type === 'credit'}>
         <summary>信用卡 · {credit.length} 个账户</summary>
@@ -124,8 +142,11 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
     <section aria-label="账户余额">
       <div className="fa-line">
         <h2>账户余额</h2>
-        {!!accounts.size && <button type="button" className="fa-action" aria-controls="fa-balances"
-          aria-expanded={open} onClick={() => setOpen(!open)}><Icon name="check" />核对详情</button>}
+        {!!accounts.size && <div className="fa-inline">
+          {editRole && <button type="button" onClick={() => editRole()}><Icon name="edit" />设置账户用途</button>}
+          <button type="button" className="fa-action" aria-controls="fa-balances"
+            aria-expanded={open} onClick={() => setOpen(!open)}><Icon name="check" />核对详情</button>
+        </div>}
       </div>
       {accountId && !target && <p role="status" className="fa-note">未找到对应账户，已显示全部账户。</p>}
       {open && <p className="fa-note">差额为确认当日同口径的余额减去确认值。没有同口径数据时显示「—」。</p>}
@@ -134,7 +155,7 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
           <th scope="col">账户</th><th scope="col">{hasCash ? '余额' : '账面余额'}</th>
           <th scope="col">最近确认</th>{open && <th scope="col">差额</th>}
         </tr></thead>
-        {data.account_balance_groups.filter(group => group.account_ids.length).map(group =>
+        {groups.filter(group => group.account_ids.length).map(group =>
           <tbody key={group.id} aria-label={group.label}>
             <tr className="fa-group">
               <th scope="rowgroup" colSpan={group.book_total == null ? (open ? 4 : 3) : 1}>{group.label}</th>
