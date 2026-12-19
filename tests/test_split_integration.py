@@ -9,6 +9,7 @@ from test_round3_api import Fixture
 from test_work_funds_writes import incoming, link, outgoing
 import ledger_server
 from ledger_core.services import business, generative_ui, reports
+from ledger_core.storage import repository
 
 
 class SplitIntegration(Fixture):
@@ -99,6 +100,70 @@ class SplitIntegration(Fixture):
         self.assertEqual(len(self.execute("transactions")["rows"]), 3)
         self.assertEqual(json.loads(self.cli("work-funds", "--as-of", date)), view)
         self.assertEqual(self.http("GET", "accounts")["totals"], dict(assets=30000, liabilities=0, net_assets=30000))
+
+    def test_unassigned_split_request_cli_and_http(self):
+        parts = [dict(id="a", kind="income", amount=10000), dict(id="b", kind="income", amount=20000),
+                 incoming()["splits"][1]]
+        item = incoming(splits=[dict(parts[0], member_id=" 未分配　"), *parts[1:]])
+        self.assertEqual(self.preview("record", items=[item])["rows"][0]["splits"], parts)
+        request = json.dumps(dict(action="record", items=[item], **self.guard("one")))
+        saved, = json.loads(self.cli("request", stdin=request))["added"]
+        self.assertEqual(saved["splits"], parts)
+        self.assertTrue(json.loads(self.cli("request", stdin=request))["replayed"])
+        identity = saved["id"]
+        named = [dict(parts[0], member_id="未分配子女"), *parts[1:]]
+        self.http("PATCH", "transactions/" + identity, dict(splits=named, **self.guard("name")))
+        self.assertEqual(self.execute("summary", member="未分配子女", basis="income")["amount"], 10000)
+        edit = [dict(parts[0], member_id="未分配"), *parts[1:]]
+        self.assertEqual(self.preview("update", id=identity, splits=edit)["rows"][0]["splits"], parts)
+        guard = self.guard("omit")
+        receipt = json.loads(self.cli("update", "--id", identity, "--splits", json.dumps(edit),
+                                      "--operation-id", "omit", "--expected-revision", str(guard["expected_revision"]),
+                                      "--context-token", guard["context_token"]))
+        self.assertEqual(receipt["splits"], parts)
+        self.assertEqual(json.loads(self.cli("work-funds"))["by_income_member"], [dict(member_id=None, amount=30000)])
+        self.assertEqual(repository.load(self.book)["transactions"][0]["splits"], parts)
+        before = self.snapshot()
+        for index, member in [(0, None), (0, False), (0, " "), (0, " 本人 "), (2, "未分配")]:
+            bad = list(parts)
+            bad[index] = dict(bad[index], member_id=member)
+            with self.subTest(index=index, member=member):
+                for action in ["preview", "update"]:
+                    params = self.guard("bad")
+                    if action == "preview":
+                        params.pop("operation_id")
+                        params["target"] = "update"
+                    with self.assertRaises(business.RequestError):
+                        self.execute(action, id=identity, splits=bad, **params)
+        self.assertEqual(before, self.snapshot())
+
+    def test_unassigned_split_legacy_read_and_undo_preserve_storage(self):
+        original = self.record("before", incoming())["added"][0]
+        parts = [dict(id="a", kind="income", amount=10000), dict(id="b", kind="income", amount=20000),
+                 original["splits"][1]]
+        # Simulate a book written by V5 before the placeholder was reserved.
+        legacy = [dict(parts[0], member_id="未分配"), *parts[1:]]
+        ledger = repository.load(self.book)
+        ledger["transactions"][0]["splits"] = legacy
+        repository.save(self.book, ledger)
+        before = self.snapshot()
+        view = self.http("GET", "view?month=2026-01")
+        funds = view["work_funds"]
+        self.assertEqual(funds["by_income_member"], [dict(member_id=None, amount=30000)])
+        self.assertEqual((funds["household_balance"], funds["pending"], funds["available"]), (50000, 20000, 30000))
+        self.assertEqual(view["by_income_member"], {"未分配": 30000})
+        self.assertEqual(view["transactions"]["rows"][0]["splits"], parts)
+        for basis in ["income", "work"]:
+            summary = self.execute("summary", month="2026-01", member="未分配", basis=basis)
+            row, = summary["transactions"]["rows"]
+            self.assertEqual((summary["count"], row["id"], row["income_effect"]), (1, original["id"], 30000))
+        self.assertEqual(before, self.snapshot())
+        self.execute("update", id=original["id"], note="只改备注", **self.guard("note"))
+        self.assertEqual(repository.load(self.book)["transactions"][0]["splits"], legacy)
+        result = self.http("PATCH", "transactions/" + original["id"], dict(splits=legacy, **self.guard("edit")))
+        self.assertEqual(result["updated"]["splits"], parts)
+        self.execute("undo", target_operation_id="edit", apply=True, **self.guard("undo"))
+        self.assertEqual(repository.load(self.book)["transactions"][0]["splits"], legacy)
 
     def test_import_edit_one_source_legacy_reimport_and_member_drill(self):
         csv = ("occurred_at,type,amount,account,to_account,source_transaction_id\n"

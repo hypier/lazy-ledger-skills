@@ -42,7 +42,10 @@ retains household treatment. A work-to-household transfer may have
 `splits` with unique stable `id`, `kind` of `income` or `custody`, and positive
 cent-exact `amount`. Their sum must equal the transfer. Only income may have
 an explicit string `member_id`. Missing values are omitted and shown as
-`未分配`, independent of the original `x_member`. Only the outgoing row
+`未分配`, independent of the original `x_member`. For income splits only,
+the exact label `未分配` after trimming also means no assignment. Omit
+`member_id` in that case. Explicit null remains invalid. Read historical
+labels as unassigned without rewriting the stored splits. Only the outgoing row
 stores `custody_settlements` with `incoming_id`, `split_id` and `amount`.
 Read all links, append just new links. Never backfill these optional fields.
 

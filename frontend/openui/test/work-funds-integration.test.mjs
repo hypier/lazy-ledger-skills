@@ -196,8 +196,7 @@ test('real existing payment appends only 0.23, desktop and phone paging stay acc
   }
 });
 
-for (const width of [1280, 390]) test('bank source survives a long split and targeted undo at ' + width, async t => {
-  const { page, book, write, api, capture, dialog } = await open(t, width, 'work');
+async function importTransfer(write, api) {
   const statement = { provider: 'bank', expected_count: 1, expected_total: 50000,
     content: 'occurred_at,type,amount,account,to_account,source_transaction_id\n' +
       '2026-11-01T09:30:15,transfer,50000,work,family,DEMO-ICBC-1101\n' };
@@ -205,6 +204,61 @@ for (const width of [1280, 390]) test('bank source survives a long split and tar
   assert.ok(plan.ready);
   await write('import', { ...statement, preview_token: plan.preview_token, apply: true });
   const [original] = (await api('view')).transactions.rows;
+  return original;
+}
+
+for (const width of [390, 1366]) test('unassigned split placeholder and blank share one drill at ' + width, async t => {
+  const { page, book, write, api, capture, dialog, requests } = await open(t, width, 'work');
+  const original = await importTransfer(write, api);
+  await page.goto(book.origin + '/app#transactions');
+  await button(table(page), '编辑').click();
+  await button(dialog, '添加所得').click();
+  await field(dialog, '第 1 项金额').fill('10000');
+  await field(dialog, '第 1 项成员').fill(width === 390 ? '未分配' : ' 未分配　');
+  await button(dialog, '添加所得').click();
+  await field(dialog, '第 2 项金额').fill('20000');
+  await button(dialog, '添加代管').click();
+  await field(dialog, '第 3 项金额').fill('20000');
+  await button(dialog, '预览拆分').click();
+  await expect(dialog.getByText('工作所得 · 未分配', { exact: true })).toHaveCount(2);
+  await button(dialog, '确认拆分').click();
+  await expect(dialog).toContainText('流水已更新');
+  await button(dialog, '完成').click();
+  await page.goto(book.origin + '/app#work_funds');
+  const group = page.getByRole('region', { name: '工作所得' }).locator('.wf-row');
+  await expect(group).toHaveText(['未分配¥30,000.00']);
+  await capture('unassigned', true);
+  const [preview, edit] = requests;
+  assert.deepEqual(requests.map(r => r.path), ['/api/record/preview', '/api/transactions/' + original.id]);
+  assert.deepEqual(preview.body.splits, edit.body.splits);
+  assert.ok(edit.body.splits.every(part => !('member_id' in part)));
+  const view = await api('view?month=2026-11');
+  assert.equal(view.transactions.total, 1);
+  const [row] = view.transactions.rows;
+  assert.deepEqual(row.splits.map(s => s.id), edit.body.splits.map(s => s.id));
+  assert.deepEqual(row.sources, original.sources);
+  assert.equal(row.id, original.id);
+  await button(page, '隐藏金额').click();
+  await expect(page.locator('main')).not.toContainText(/¥|30,000/);
+  await button(page, '显示金额').click();
+  await group.click();
+  await table(page).locator('summary').click();
+  await expect(table(page)).toContainText('计入收入 ¥30,000.00');
+  await expect(table(page)).toContainText('DEMO-ICBC-1101');
+  await capture('unassigned-drill', true);
+  await nav(page, '统计').click();
+  await page.getByRole('tab', { name: '按成员' }).click();
+  const member = button(page, '查看未分配的收入流水');
+  await expect(member).toContainText('30,000');
+  await capture('unassigned-member', true);
+  await member.click();
+  await table(page).locator('summary').click();
+  await expect(table(page)).toContainText('计入收入 ¥30,000.00');
+});
+
+for (const width of [1280, 390]) test('bank source survives a long split and targeted undo at ' + width, async t => {
+  const { page, book, write, api, capture, dialog } = await open(t, width, 'work');
+  const original = await importTransfer(write, api);
   await page.goto(book.origin + '/app#transactions');
   await button(table(page), '编辑').click();
   for (let i = 1; i <= 10; i++) {

@@ -24,7 +24,15 @@ def _amount(value):
     return amount
 
 
-def _parts(field, items):
+def canonical_split(part):
+    """Treat the unassigned label as an omitted income member, without editing stored rows."""
+    member = part.get("member_id")
+    if part.get("kind") == "income" and isinstance(member, str) and member.strip() == "未分配":
+        return {key: value for key, value in part.items() if key != "member_id"}
+    return part
+
+
+def _parts(field, items, *, explicit_splits=False):
     if not isinstance(items, list) or not items:
         raise ValueError(f"{field} must be a nonempty list")
     seen = set()
@@ -32,6 +40,8 @@ def _parts(field, items):
         if not isinstance(part, dict):
             raise ValueError(f"Invalid {field} item")
         if field == "splits":
+            if explicit_splits:
+                part = canonical_split(part)
             key = part.get("id")
             if (not _identity(key) or part.get("kind") not in ("income", "custody")
                     or part.keys() - {"id", "kind", "amount", "member_id"}):
@@ -48,11 +58,12 @@ def _parts(field, items):
         yield part, _amount(part.get("amount"))
 
 
-def normalize(row, aliases):
+def normalize(row, aliases, *, explicit_splits=True):
     """Normalize only explicit new fields, without deriving attribution from the parent."""
     for field in FIELDS & row.keys():
         _amount(row.get("amount"))
-        parts = [{**part, "amount": float(amount)} for part, amount in _parts(field, row[field])]
+        checked = _parts(field, row[field], explicit_splits=explicit_splits)
+        parts = [{**part, "amount": float(amount)} for part, amount in checked]
         if field == "custody_settlements":
             for part in parts:
                 part["incoming_id"] = aliases.get(part["incoming_id"], part["incoming_id"])

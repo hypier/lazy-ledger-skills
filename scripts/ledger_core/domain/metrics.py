@@ -7,6 +7,7 @@ from .model import ensure_accounts
 from .money import decimal_amount
 from .semantics import counts_as
 from .sources import category_confirmed
+from .work_funds import canonical_split
 
 WEEKDAY_LABELS = ("一", "二", "三", "四", "五", "六", "日")
 
@@ -17,7 +18,10 @@ def safe_amount(value):
 def income_splits(tx, member=None):
     """Explicit attribution has no fallback to the transfer's own member."""
     for part in tx.get("splits") or ():
-        if part["kind"] == "income" and (not member or (part.get("member_id") or "未分配") == member):
+        if part["kind"] != "income":
+            continue
+        part = canonical_split(part)
+        if not member or (part.get("member_id") or "未分配") == member:
             yield part
 
 

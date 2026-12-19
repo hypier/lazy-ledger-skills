@@ -17,11 +17,11 @@ def context_token(ledger):
             "profile": ledger.profile_token, "runtime": ledger.runtime_token}
 
 
-def normalize_row(ledger, row):
+def normalize_row(ledger, row, *, explicit_splits=True):
     value = copy.deepcopy(row)
     value.setdefault("id", "tx_" + uuid.uuid4().hex)
     value.setdefault("type", "expense")
-    work_funds.normalize(value, ledger.get("identity_aliases", {}))
+    work_funds.normalize(value, ledger.get("identity_aliases", {}), explicit_splits=explicit_splits)
     value["amount"] = float(decimal_amount(value.get("amount")))
     value.setdefault("currency", ledger["currency"])
     value.setdefault("category", "收入" if value["type"] == "income" else "其他")
@@ -95,7 +95,8 @@ def _apply(result, operations, *, undo_of=None):
             if after.get("id") != row_id:
                 raise ValueError("An operation cannot change row identity")
             if collection == "transactions":
-                after = normalize_row(result, after)
+                # Applying a staged snapshot or a reversal must preserve its original member values.
+                after = normalize_row(result, after, explicit_splits=False)
             rows.append(after)
         if collection == "transactions" and before and work_funds.FIELDS & (before.keys() | (after or {}).keys()):
             changes.append({"before": before, "after": after})
@@ -134,7 +135,7 @@ def stage(ledger, request):
         collection = op.setdefault("collection", "transactions")
         if op.get("action") == "add":
             if collection == "transactions":
-                op["after"] = normalize_row(ledger, op.get("after", {}))
+                op["after"] = normalize_row(ledger, op.get("after", {}), explicit_splits=not request.get("undo_of"))
             else:
                 op.setdefault("after", {}).setdefault("id", "row_" + uuid.uuid4().hex)
             op["id"] = op["after"]["id"]
@@ -158,7 +159,8 @@ def stage(ledger, request):
                         raise ValueError("Cannot remove a required financial field")
                     op["after"].pop(field, None)
                 if collection == "transactions":
-                    op["after"] = normalize_row(ledger, op["after"])
+                    changed = not request.get("undo_of") and op["after"].get("splits") != row.get("splits")
+                    op["after"] = normalize_row(ledger, op["after"], explicit_splits=changed)
                     if not request.get("undo_of"):
                         mark_corrections(row, op["after"], {"reason":request["reason"], **request.get("evidence", {})})
         operations.append(op)

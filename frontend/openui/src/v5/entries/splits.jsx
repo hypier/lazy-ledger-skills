@@ -12,10 +12,11 @@ function decimal(value) {
 }
 
 export function splitFields(items) {
-  return (items || []).map(({ id, kind, amount, member_id }) => ({
-    id, kind, amount: String(amount ?? ''),
-    ...(kind === 'income' && member_id?.trim() ? { member_id: member_id.trim() } : {}),
-  }));
+  return (items || []).map(({ id, kind, amount, member_id }) => {
+    const member = member_id?.trim();
+    return { id, kind, amount: String(amount ?? ''),
+      ...(kind === 'income' && member && member !== '未分配' ? { member_id: member } : {}) };
+  });
 }
 
 export function checkSplits(items, amount) {

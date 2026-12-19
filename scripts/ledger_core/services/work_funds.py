@@ -5,7 +5,7 @@ from decimal import Decimal
 from ..domain.metrics import (account_balances, check_currencies, expense_amount, json_numbers,
                               remaining_payment, tx_day)
 from ..domain.money import decimal_amount, money_sum
-from ..domain.work_funds import independent_ids, independent_outflow
+from ..domain.work_funds import canonical_split, independent_ids, independent_outflow
 from . import reporting_basis
 from .common import local_today
 from .evidence import latest_observations
@@ -23,7 +23,7 @@ def row_fields(tx, *, outgoing=False):
         result["splits"] = [
             {"id": part["id"], "kind": part["kind"], "amount": float(decimal_amount(part["amount"])),
              **({"member_id": part["member_id"]} if part.get("member_id") else {})}
-            for part in tx["splits"]
+            for part in map(canonical_split, tx["splits"])
         ]
     if outgoing or tx.get("custody_settlements"):
         result["custody_settlements"] = [
