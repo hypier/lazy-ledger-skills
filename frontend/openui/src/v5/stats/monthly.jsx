@@ -145,7 +145,7 @@ function CheckDetails({ result, busy, run, excluded }) {
     {[[result.rows.filter(row => within(row, period)), '本期', totals],
       [result.previous_rows, '上期', before], [after, '本月比较区间外']].map(([rows, title, values]) =>
       rows.length > 0 && <details key={title}>
-        <summary>{title}全部流水 {rows.length} 笔{values && ' · 支出 ' + money(values.expense)}</summary>
+        <summary>{title}全部流水 {rows.length} 笔{values && <> · 支出 <span className="ls-money">{money(values.expense)}</span></>}</summary>
         <Records rows={rows} {...{ busy, adjust }} />
       </details>)}
     {excluded.length > 0 && <details open>
@@ -185,17 +185,17 @@ export function History() {
   const { data, open, money } = useReport();
   return <Section title="月度收支比较">
     {!data.monthly.length ? <p className="ls-note">还没有已记录的月份。</p> :
-      <div className="ls-scroll" tabIndex="0" role="region" aria-label="各月记录">
+      <div className="ls-history" role="region" aria-label="各月记录">
         <table aria-label="月度收支比较">
           <thead><tr>{['月份', ...Object.values(metrics), '结余', '笔数'].map(label => <th key={label}>{label}</th>)}</tr></thead>
           <tbody>{data.monthly.map(({ month, totals, count }) => <tr key={month}>
             <th scope="row"><button type="button" className="ls-link" aria-label={'查看' + month + '流水'}
               onClick={() => open({}, month)}>{month}</button></th>
-            {Object.entries(metrics).map(([basis, label]) => <td key={basis}>
+            {Object.entries(metrics).map(([basis, label]) => <td key={basis} data-label={label}>
               <button type="button" className="ls-link" aria-label={'查看' + month + label + '流水'}
                 aria-description={money(totals[basis])} onClick={() => open({ basis }, month)}>{money(totals[basis])}</button>
             </td>)}
-            <td>{money(totals.net)}</td><td>{count}</td>
+            <td data-label="结余">{money(totals.net)}</td><td data-label="笔数">{count}</td>
           </tr>)}</tbody>
         </table>
       </div>}

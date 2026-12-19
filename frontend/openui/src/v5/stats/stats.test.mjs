@@ -35,6 +35,13 @@ before(async () => {
     ...(type === 'expense' && { category: '餐饮' }), ...extra });
   const excluded = { excluded_from_totals: true, category: '代管' };
   await post('record', 'stats', { items: [
+    ...[987654.32, 1234567.89, 12345678.98].flatMap((expense, i) => {
+      const month = '2021-' + String(9 + i).padStart(2, '0');
+      return [
+        row(month + '-11', 142560.92, 'income'), row(month + '-12', expense, 'expense', { merchant: '长商户名称购物中心' }),
+        row(month + '-13', 1234.56, 'refund'), row(month + '-14', 35000.12, 'transfer', { to_account: 'acc_cash' }),
+      ];
+    }),
     row('2023-02-28', 50), row('2023-03-29', 65), row('2024-01-31', 15), row('2024-02-29', 100),
     row('2024-03-01', 1988.65, 'income', { category: '工作收入' }), row('2024-03-29', 130, 'expense', { merchant: '三月午餐' }),
     row('2024-03-30', 600, 'expense', { category: '交通', merchant: '三月出行' }),
@@ -334,21 +341,69 @@ async function measureAmounts(scope) {
     const results = [];
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      for (const match of node.data.matchAll(/[+-]?¥[\d,]+\.\d{2}/g)) {
+      for (const match of node.data.matchAll(/[+−-]?¥[\d,]+\.\d{2}/g)) {
         const range = document.createRange();
         range.setStart(node, match.index);
-        range.setEnd(node, match.index + match[0].length);
+        const end = match.index + match[0].length;
+        range.setEnd(node, end);
         const rects = [...range.getClientRects()].filter(r => r.width);
         if (!rects.length) continue;
+        range.setEnd(node, match.index + 1);
+        const first = range.getBoundingClientRect();
+        range.setEnd(node, end);
+        range.setStart(node, end - 1);
+        const last = range.getBoundingClientRect();
         const parent = node.parentElement;
-        const box = (parent.closest('button, td, summary') || parent).getBoundingClientRect();
-        const fits = rects.every(r => r.left >= box.left - 1 && r.right <= box.right + 1);
+        const boxes = [parent, parent.closest('button, td, summary'), root].filter(Boolean).map(e => e.getBoundingClientRect());
+        const fits = Math.abs(last.top - first.top) < 1 && boxes.every(box =>
+          rects.every(r => r.left >= box.left - 1 && r.right <= box.right + 1));
         results.push({ text: match[0], lines: new Set(rects.map(r => r.top)).size, fits });
       }
     }
     return results;
   });
 }
+
+test('large signed balances and drillable amounts fit their columns across layout changes', async t => {
+  const page = await makePage(t, 320);
+  await visit(page);
+  const bad = [];
+  async function inspect(name, widths, expected) {
+    const scope = region(page, name);
+    await expect(scope).toContainText(expected);
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 900 });
+      const amounts = await measureAmounts(scope);
+      assert.ok(amounts.some(item => item.text === expected), name);
+      bad.push(...amounts.filter(item => item.lines !== 1 || !item.fits).map(item => ({ name, width, ...item })));
+      await fits(page);
+    }
+  }
+  // Account for the test shell's gutters on both sides of the 540px and 850px container queries.
+  const widths = [320, 360, 390, 412, 581, 582, 583, 768, 912, 915, 916, 917, 960, 961, 980, 981, 1024, 1040, 1041, 1536];
+  for (const [month, amount] of [['2021-09', '¥987,654.32'], ['2021-10', '¥1,234,567.89'], ['2021-11', '¥12,345,678.98']]) {
+    await page.evaluate(month => window.render({ month }), month);
+    await inspect('本月收支摘要', [320, 390], amount);
+    await inspect('支出分类', widths, amount);
+    await page.getByLabel('查看日期').selectOption(month + '-12');
+    await inspect('每日收支', [320], amount);
+  }
+  await tab(page, '按分类').click();
+  await inspect('支出占比', [320, 583], '¥12,345,678.98');
+  await tab(page, '按账户').click();
+  await inspect('账户收支', [320, 390], '¥12,344,444.42');
+  await tab(page, '按类型').click();
+  await page.getByLabel('方向参考账户').selectOption('acc_bank');
+  await inspect('转账分类', [320, 412, 980], '-¥35,000.12');
+  await page.evaluate(() => window.render({ page: 'monthly' }));
+  await inspect('成员支出', widths, '¥12,345,678.98');
+  await inspect('收支同环比', [320, 390], '¥1,234,567.89');
+  await inspect('月度收支比较', [320, 390, 743, 744, 768], '-¥12,201,883.50');
+  await button(page, '查看支出变化').click();
+  await region(page, '月度支出体检').locator('summary').filter({ hasText: '本期全部流水' }).click();
+  await inspect('月度支出体检', [320, 390], '¥12,345,678.98');
+  assert.deepEqual(bad, []);
+});
 
 for (const width of [320, 390, 1280]) test('intact amounts in stats and monthly at ' + width, async t => {
   const page = await makePage(t, width);
