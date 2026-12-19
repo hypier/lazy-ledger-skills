@@ -163,7 +163,7 @@ def find_stale_advances(transactions, today, currency="CNY"):
     return findings
 
 
-def find_outliers(transactions, today, currency="CNY"):
+def find_outliers(transactions, today, currency="CNY", *, limit=3):
     """Single rows far larger than the user's typical purchase.
 
     A small ledger is exactly when a surprising amount matters most, so the bar
@@ -199,7 +199,7 @@ def find_outliers(transactions, today, currency="CNY"):
                 "action": "确认不是误记或重复；如果是一次性大件，可以在备注里写清楚。",
             }
         )
-    return findings[:3]
+    return findings[:limit]
 
 
 def find_habit_merchants(transactions, today, currency="CNY"):
@@ -491,8 +491,8 @@ def find_missing_details(transactions, today, currency="CNY"):
     ]
 
 
-def build_findings(ledger, today=None, currency=None, limit=None, balances=None):
-    """Run every detector and return findings ordered by importance.
+def build_findings(ledger, today=None, currency=None, limit=None, balances=None, *, scan="legacy"):
+    """Rank findings, skipping historical trends for a basic on-demand scan.
 
     The result is stable for a given ledger so repeated calls do not churn.
     """
@@ -505,12 +505,15 @@ def build_findings(ledger, today=None, currency=None, limit=None, balances=None)
     # totals that every other finding is measured against.
     findings.extend(find_duplicate_suspected(transactions, today, currency))
     findings.extend(find_stale_advances(transactions, today, currency))
-    findings.extend(find_missing_recurring(transactions, today, currency))
-    findings.extend(find_category_surges(transactions, today, currency))
-    findings.extend(find_outliers(transactions, today, currency))
-    findings.extend(find_habit_merchants(transactions, today, currency))
-    findings.extend(find_category_drift(transactions, today, currency))
-    findings.extend(find_missing_details(transactions, today, currency))
+    if scan != "basic":
+        findings.extend(find_missing_recurring(transactions, today, currency))
+        findings.extend(find_category_surges(transactions, today, currency))
+    # Scoped readers rank evidence after filtering by date, account and source.
+    findings.extend(find_outliers(transactions, today, currency, limit=3 if scan == "legacy" else None))
+    if scan != "basic":
+        findings.extend(find_habit_merchants(transactions, today, currency))
+        findings.extend(find_category_drift(transactions, today, currency))
+        findings.extend(find_missing_details(transactions, today, currency))
     findings.sort(key=lambda item: SEVERITY.get(item.get("severity"), 9))
     if limit:
         findings = findings[:limit]

@@ -189,7 +189,8 @@ def _issue(item, index, details):
     return result
 
 
-def checkup(ledger, *, month=None, start=None, end=None, account=None, source=None, code=None, limit=3, details=False):
+def checkup(ledger, *, month=None, start=None, end=None, account=None, source=None, code=None, limit=3,
+            details=False, scan="legacy"):
     """Scope findings after matching, so evidence across accounts and periods is preserved."""
     if limit < 1:
         raise ValueError("--limit must be positive")
@@ -206,7 +207,7 @@ def checkup(ledger, *, month=None, start=None, end=None, account=None, source=No
         rows = [tx for tx in rows if source == tx.get("source") or any(s["id"] == source for s in sources_for(tx))]
     selected = {tx["id"] for tx in rows}
     by_code = defaultdict(list)
-    for item in build_review_queue(ledger):
+    for item in build_review_queue(ledger, scan=scan):
         if code and item["code"] != code:
             continue
         if item["code"] in {"statement_mismatch", "balance_difference"}:
@@ -234,7 +235,8 @@ def checkup(ledger, *, month=None, start=None, end=None, account=None, source=No
     return json_numbers({**_header(ledger, period), "coverage": _coverage(ledger, rows, period, source),
                          "issue_count": sum(len(items) for items in by_code.values()), "group_count": len(groups),
                          "groups": groups[:limit],
-                         "current_accounts": _balances(ledger, rows, account, observations_period=None if source else period),
+                         "current_accounts": [] if scan != "legacy" and not details else _balances(
+                             ledger, rows, account, observations_period=None if source else period),
                          "open_advances": _outstanding(rows)})
 
 
@@ -563,7 +565,7 @@ def _explain_expenses(ledger, period, previous, compared, before, delta, categor
             "flagged_delta": _difference(_amount(current_flags), _amount(previous_flags))}
 
 
-def month_check(ledger, *, month=None, exclude=(), details=False):
+def month_check(ledger, *, month=None, exclude=(), details=False, scan="legacy"):
     """Reconcile category deltas to gross spending. Refunds remain on their actual dates."""
     index = _lookup(ledger)
     excluded = _ids(ledger, index, exclude)
@@ -613,7 +615,7 @@ def month_check(ledger, *, month=None, exclude=(), details=False):
         concerns.append(f"上月天数较少，比较仅截至 {matched['end']}，本月合计仍含此后已记录的流水")
     month_ids = {tx["id"] for tx in compared + before}
     review = []
-    for item in build_review_queue(ledger):
+    for item in build_review_queue(ledger, scan=scan):
         ids = _evidence_ids(item)
         if item["code"] in {"statement_mismatch", "balance_difference"}:
             if ids and excluded.issuperset(ids):

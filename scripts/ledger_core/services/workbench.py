@@ -300,8 +300,7 @@ def monthly_report(month, rows, metrics, evidence, work, transfers, parents, acc
     })
 
 
-def transaction_page(rows, query, source_index, evidence, work_ids, parents, account_index):
-    requested_page = page_number(query.get("page"))
+def matching_transactions(rows, query, source_index, evidence, work_ids, parents, account_index):
     needle = (query.get("query") or "").strip().casefold()
     target_day = day_filter(query.get("day"))
     basis = query.get("basis")
@@ -364,7 +363,8 @@ def transaction_page(rows, query, source_index, evidence, work_ids, parents, acc
             return False
         if target_day and tx_day(tx) != target_day:
             return False
-        sources = source_index[tx["id"]]
+        if source or needle:
+            sources = source_index[tx["id"]] if source_index is not None else sources_for(tx)
         if source and not any(item["id"] == source for item in sources):
             return False
         if needle:
@@ -377,8 +377,13 @@ def transaction_page(rows, query, source_index, evidence, work_ids, parents, acc
                 return False
         return True
 
+    return [tx for tx in rows if matches(tx)]
+
+
+def transaction_page(rows, query, source_index, evidence, work_ids, parents, account_index):
+    requested_page = page_number(query.get("page"))
     filtered = sorted(
-        (tx for tx in rows if matches(tx)),
+        matching_transactions(rows, query, source_index, evidence, work_ids, parents, account_index),
         key=lambda tx: (tx["occurred_at"], tx["id"]),
         reverse=True,
     )
@@ -437,6 +442,34 @@ def review_issues(ledger, rows, month):
     return issues
 
 
+def account_view(ledger):
+    observations = latest_observations(ledger)
+    accounts = []
+    for item in account_balances(ledger):
+        observed = observations.get(item["id"])
+        cash_balance = None
+        if item["type"] == "alipay" and observed and observed["scope_confirmed"]:
+            cash_balance = observed["confirmed_cash_balance"]
+        accounts.append({**item, "observed": observed, "cash_balance": cash_balance})
+    other_accounts = [item for item in accounts if item["id"] not in SEPARATE_BALANCE_ACCOUNTS]
+    account_balance_groups = [
+        {
+            "id": "other", "label": "主账户",
+            "account_ids": [item["id"] for item in other_accounts],
+            "book_total": money_sum(item["balance"] for item in other_accounts),
+            "display_total": money_sum(
+                item["cash_balance"] if item["cash_balance"] is not None else item["balance"]
+                for item in other_accounts
+            ),
+        },
+        {
+            "id": "separate", "label": "单列账户",
+            "account_ids": [item["id"] for item in accounts if item["id"] in SEPARATE_BALANCE_ACCOUNTS],
+        },
+    ]
+    return accounts, account_balance_groups
+
+
 def payload(ledger, query, *, rows_only=False):
     rows = ledger["transactions"]
     parents = category_parent_map(ledger)
@@ -462,30 +495,7 @@ def payload(ledger, query, *, rows_only=False):
         active_metrics = metrics_for(active, profile, parents)
     evidence = income_evidence(active_metrics, active)
     work, work_ids = work_summary(active, evidence, profile)
-    observations = latest_observations(ledger)
-    accounts = []
-    for item in account_balances(ledger):
-        observed = observations.get(item["id"])
-        cash_balance = None
-        if item["type"] == "alipay" and observed and observed["scope_confirmed"]:
-            cash_balance = observed["confirmed_cash_balance"]
-        accounts.append({**item, "observed": observed, "cash_balance": cash_balance})
-    other_accounts = [item for item in accounts if item["id"] not in SEPARATE_BALANCE_ACCOUNTS]
-    account_balance_groups = [
-        {
-            "id": "other", "label": "主账户",
-            "account_ids": [item["id"] for item in other_accounts],
-            "book_total": money_sum(item["balance"] for item in other_accounts),
-            "display_total": money_sum(
-                item["cash_balance"] if item["cash_balance"] is not None else item["balance"]
-                for item in other_accounts
-            ),
-        },
-        {
-            "id": "separate", "label": "单列账户",
-            "account_ids": [item["id"] for item in accounts if item["id"] in SEPARATE_BALANCE_ACCOUNTS],
-        },
-    ]
+    accounts, account_balance_groups = account_view(ledger)
     source_index = {tx["id"]: sources_for(tx) for tx in rows}
     source_options = {item["id"]: item["label"] for sources in source_index.values() for item in sources}
     categories = sorted({r["name"] for r in category_entries(ledger)}

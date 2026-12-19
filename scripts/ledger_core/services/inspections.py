@@ -371,7 +371,7 @@ def _balance_findings(ledger, add):
             facts={**pair, "account_ids": [account["id"]], "opening_confirmed": bool(account.get("opening_confirmed"))})
 
 
-def build_review_queue(ledger, *, include_handled=False):
+def build_review_queue(ledger, *, include_handled=False, scan="legacy"):
     """Derive the review queue from current ledger state.
 
     Items are keyed by finding type + transaction id so repeated runs are
@@ -448,7 +448,7 @@ def build_review_queue(ledger, *, include_handled=False):
     from ledger_core.services.findings import reconcile, insight_candidate
     from ledger_core.domain.metrics import account_balances
     from ledger_insight import build_findings
-    for finding in build_findings(ledger, balances=account_balances(ledger)):
+    for finding in build_findings(ledger, balances=account_balances(ledger), scan=scan):
         if finding.get('severity') in {'alert', 'warn'} or finding.get('kind') == 'outlier':
             items.append(insight_candidate(finding))
     queue = reconcile(ledger, items)
