@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import * as api from '../../workbench-api.mjs';
 import { types } from '../../workbench-panels.jsx';
-import { Action, Dialog, Feedback, useTools, useView } from './shared.jsx';
+import { Action, Dialog, Feedback, QueryInput, useTools, useView } from './shared.jsx';
 
 const states = { new: '新增', linked: '关联', existing: '已有', source_only: '仅留凭据', excluded: '排除',
   group_match: '成组核对', review: '待核对' };
@@ -95,6 +95,7 @@ function CategoryConfirmation({ row, issue, busy, setBusy }) {
 export function EvidencePanel({ id, source, issue, busy, setBusy }) {
   const { data, navigate, amount, text, privateMode, refresh } = useTools();
   const [page, setPage] = useState(1);
+  const [draft, setDraft] = useState('');
   const [query, setQuery] = useState('');
   const view = useView('all', data.revision, { page, ...(id ? { id } : {}), ...(source ? { source } : {}), query }, data.write_token);
   const rows = view.data?.transactions;
@@ -105,10 +106,10 @@ export function EvidencePanel({ id, source, issue, busy, setBusy }) {
     {!id && <form className="mt-inline" onSubmit={event => {
       event.preventDefault();
       setPage(1);
-      setQuery(event.currentTarget.elements.query.value.trim());
+      setQuery(draft.trim());
     }}>
-      <input key={String(privateMode)} name="query" type="search" aria-label="查找证据"
-        placeholder="来源单号、流水编号或商户" defaultValue={privateMode ? '' : query} />
+      <QueryInput name="query" type="search" aria-label="查找证据" placeholder="来源单号、流水编号或商户"
+        value={draft} onChange={setDraft} />
       <Action type="submit" primary>查找</Action>
     </form>}
     <Feedback {...view} />
@@ -123,7 +124,7 @@ export function EvidencePanel({ id, source, issue, busy, setBusy }) {
         <p>{[dateLabel(row.occurred_at), types[row.type], text(row.category),
           text(row.account), row.to_account && '→ ' + text(row.to_account)].filter(Boolean).join(' · ')}</p>
         {row.note && !privateMode && <p>{row.note}</p>}
-        <small>流水编号 {text(row.id)}</small>
+        <small>流水编号 {text(row.id) === row.id ? row.id : '••••'}</small>
         <Sources row={row} />
         {row.excluded_from_totals && <small>排除在收支之外</small>}
         <Action link disabled={busy} onClick={() => navigate('entries', {

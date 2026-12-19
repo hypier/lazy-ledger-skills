@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import * as api from '../../workbench-api.mjs';
 import { types } from '../../workbench-panels.jsx';
-import { Action, Feedback, useInspection, useTools } from './shared.jsx';
+import { Action, Feedback, QueryInput, useInspection, useTools } from './shared.jsx';
 import { Evidence, Sources } from './evidence.jsx';
 
 const dimensions = { query: '关键词', tag: '标签或项目', merchant: '商户', member: '成员' };
@@ -41,7 +41,7 @@ function Group({ result, run, controls }) {
   const { suggestions, filter } = result || {};
   function choose(item) {
     setBy(item.by);
-    setKeyword(text(item.value) === item.value ? item.value : '');
+    setKeyword(item.value);
     run({ [item.by]: item.value, ...(item.start ? { start: item.start, end: item.end } : {}) });
   }
   return <>
@@ -53,8 +53,7 @@ function Group({ result, run, controls }) {
       <select aria-label="归集方式" value={by} onChange={event => setBy(event.target.value)} disabled={busy}>
         {Object.entries(dimensions).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select>
-      <input aria-label="归集内容" placeholder="例如，出差" value={keyword} disabled={busy}
-        onChange={event => setKeyword(event.target.value)} />
+      <QueryInput aria-label="归集内容" placeholder="例如，出差" value={keyword} disabled={busy} onChange={setKeyword} />
       <Action primary type="submit" disabled={busy || !keyword.trim()}>归集</Action>
     </form>
     {(!result || !suggestions) && <Action link disabled={busy} onClick={() => { setKeyword(''); run(); }}>
@@ -69,7 +68,7 @@ function Group({ result, run, controls }) {
       {!all && suggestions.length > 8 && <Action link onClick={() => setAll(true)}>更多建议</Action>}
     </div> : <p className="mt-empty">暂时没有归集建议，可以输入关键词查找。</p>)}
     {result && !suggestions && <>
-      <h3>{text(filter[Object.keys(dimensions).find(key => filter[key])])}
+      <h3>{privateMode ? '归集结果' : filter[Object.keys(dimensions).find(key => filter[key])]}
         {filter.start && ' · ' + filter.start + ' 至 ' + filter.end}</h3>
       <p role="status">已归入 {result.confirmed.length} 笔，待确认 {result.candidates.length} 笔。</p>
       <div className="mt-totals">
@@ -108,7 +107,6 @@ function MonthComparison({ result, controls }) {
 }
 
 export function Analysis({ group = false, month }) {
-  const { privateMode } = useTools();
   const task = useInspection();
   const { result } = task;
   const busy = !!task.busy;
@@ -132,7 +130,7 @@ export function Analysis({ group = false, month }) {
   return <section aria-busy={busy} aria-label={group ? '临时归集' : '月度支出体检'}>
     <p>{month === 'all' ? '全部月份' : month} · 只读分析</p>
     <Feedback {...task} />
-    {group ? <Group key={String(privateMode)} {...{ result, controls, run }} /> : result ? <MonthComparison {...{ result, controls }} /> :
+    {group ? <Group {...{ result, controls, run }} /> : result ? <MonthComparison {...{ result, controls }} /> :
       <Action primary disabled={busy} onClick={() => run()}>查看支出变化</Action>}
     {result?.excluded.length > 0 && <Records {...controls} rows={result.excluded}
       title={'已临时排除 ' + result.excluded.length + ' 笔'} excluded open />}

@@ -35,6 +35,37 @@ export function Action({ children, primary, link, ...props }) {
   return <button type="button" className={primary ? 'mt-primary' : link ? 'mt-link' : 'mt-button'} {...props}>{children}</button>;
 }
 
+// Keep the real query in the calling form. As in the shell search, a password field
+// protects the IME preedit, and committed edits leave only bullets in the DOM.
+export function QueryInput({ value, onChange, type = 'text', ...props }) {
+  const { privateMode } = useTools();
+  const input = useRef(null);
+  useLayoutEffect(() => {
+    const display = privateMode ? '•'.repeat(value.length) : value;
+    if (input.current.value !== display) input.current.value = display;
+  }, [privateMode, value]);
+
+  function edit(event) {
+    if (event.nativeEvent.isComposing) return;
+    const field = event.currentTarget;
+    if (!privateMode) return onChange(field.value);
+    // Preserve both unchanged ends when replacing a selection or inserting mid-query.
+    const caret = field.selectionStart;
+    const prefix = field.value.slice(0, caret);
+    const { data } = event.nativeEvent;
+    const added = data && prefix.endsWith(data) ? data : prefix.replace(/^•+/, '');
+    const suffixLength = field.value.length - caret;
+    const next = value.slice(0, caret - added.length) + added + value.slice(value.length - suffixLength);
+    field.value = '•'.repeat(next.length);
+    field.setSelectionRange(caret, caret);
+    onChange(next);
+  }
+  return <input {...props} ref={input} type={privateMode ? 'password' : type} autoComplete="off"
+    aria-description={privateMode ? '已隐藏输入内容，提交时使用原词。' : undefined}
+    spellCheck={false} autoCorrect="off" autoCapitalize="none" enterKeyHint="search"
+    onInput={edit} onCompositionEnd={edit} />;
+}
+
 export function Dialog({ title, close, busy = false, children }) {
   const ref = useRef(null);
   useLayoutEffect(() => {
@@ -110,11 +141,22 @@ export function useInspection() {
   return { ...state, run };
 }
 
+// Match amounts inside recorded text, keeping dates and surrounding context as in entries.
+// Chinese numerals need a currency marker so labels like 十一月交通 stay readable.
+const dateOrTime = /\d{4}[-/](?:0?[1-9]|1[0-2])(?:[-/]\d{1,2})?(?![\d.．元])|(?:\d{4}年)?\d{1,2}月(?:\d{1,2}日)?|\d{1,2}:\d{2}(?::\d{2})?/;
+const numeral = /[\p{N}零〇一二两兩三四五六七八九十百千万萬亿億壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]/u.source;
+const number = numeral + '+(?:[点點,.，．]' + numeral + '+)*';
+const currency = /(?:\p{Sc}|人民币|人民幣|CNY|RMB)\s*/u;
+const unit = /(?=\s*(?:[元圆圓块塊角毛]|分(?!钟|鐘|之|店|类|類)))/;
+const digits = /[\p{Sc}\p{N}]+(?:[,.，．]\p{N}+)*/u;
+const dateOrAmount = new RegExp('(' + dateOrTime.source + ')|' + currency.source + number + '|' +
+  number + unit.source + '|' + digits.source, 'gu');
+
 export function formatters(data, privateMode) {
   return {
     amount: value => privateMode ? '••••' : money(value, data.currency),
-    // Free text from the ledger can contain amounts, including in issue and error descriptions.
-    text: value => privateMode && /[0-9¥￥$€£]/.test(value) ? '••••' : value,
+    text: value => privateMode && value != null
+      ? String(value).replace(dateOrAmount, (_, date) => date || '••••') : value,
     account: id => data.options.accounts.find(item => item.id === id)?.name || id || '未指定账户',
   };
 }
