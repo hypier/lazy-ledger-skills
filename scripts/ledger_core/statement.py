@@ -5,7 +5,7 @@ import io
 import re
 from pathlib import Path
 
-from .domain.sources import REFERENCE_FIELDS, reference_value, transfer_hint
+from .domain.sources import REFERENCE_FIELDS, REPAYMENT_FEES, reference_value, repayment_exception, transfer_hint
 
 ALIASES = {
     "date": ("occurred_at", "交易时间", "交易创建时间", "付款时间", "交易日期", "消费日期"),
@@ -32,14 +32,24 @@ def classify(row, direction, status):
     excluded = any(word in status for word in ("交易关闭", "已关闭", "交易失败", "已撤销", "交易取消", "已取消"))
     successes = {"支付成功", "交易成功", "退款成功", "对方已收钱", "已存入零钱", "转账成功", "收款成功",
                  "已转账", "已收款", "还款成功", "提现已到账", "成功", "success", "completed"}
-    pending = not excluded and (kind is None or refund_original or bool(status and status not in successes))
     # A debit/credit is a statement direction. It need not represent
     # household consumption/earnings. Reconcile control totals against
     # the original direction even when the event is a transfer.
-    source_type = kind
-    if kind in {"income", "expense"} and transfer_hint(
-        " ".join((cell(row, "note"), cell(row, "merchant"), row.get("交易类型") or ""))
-    ):
+    split_amount = "支出金额" in row or "收入金额" in row
+    source_type = direction if split_amount else kind
+    nature = row.get("交易性质")
+    description = " ".join((cell(row, "note"), cell(row, "merchant"), row.get("交易类型") or "",
+                            nature or "", direction or ""))
+    exception = repayment_exception(description)
+    pending = not excluded and (kind is None or refund_original or bool(status and status not in successes))
+    if nature in ("退款", "refund"):
+        pending |= not excluded and kind == "expense"
+        kind = "refund"
+    elif exception:
+        # A repayment heading can also cover separately charged fees. An
+        # ambiguous reversal or failed payment needs review, never principal.
+        pending |= not excluded and (exception not in REPAYMENT_FEES or source_type != "expense")
+    elif kind in {"income", "expense"} and (nature in ("还款", "transfer") or transfer_hint(description)):
         kind = "transfer"
     destination = kind == "transfer" and (source_type == "income" or direction == "还款")
     return kind, source_type, destination, excluded, pending

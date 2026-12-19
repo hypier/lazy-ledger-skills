@@ -10,6 +10,11 @@
 `sql --stdin`，由内核独占只读连接执行受限单条 SELECT。报表用
 `query --view summary --report demo.json`，只传文件名，内核在专用 reports 目录独占发布。
 
+流水默认按收付日查询。统计下钻使用 `query --view transactions` 加 `--basis`，
+可选 income、expense、refund、net 或 net_expense，分别对应收入、支出、退款、结余、
+净支出。按图中单个分类查看用 `--exact-category`，按预算分类含子类用 `--category`。
+两者互斥。网页同源查询使用 basis、exact_category。详见[账本结构](ledger-schema.md)。
+
 首次导出由 CLI 在库旁创建用户独占的 reports 或 backups 目录。已有目录须属于当前用户，
 组和其他用户无访问权限。目录链接、已有同名报表和非私有目录都会被拒绝。
 

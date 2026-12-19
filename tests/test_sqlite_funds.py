@@ -315,6 +315,56 @@ class Queries(unittest.TestCase):
         self.assertFalse(self.ro.in_transaction)
         return output["data"]
 
+    def test_category_breakdown_partitions_flows_without_changing_budget_rollups(self):
+        data = book()
+        add(data, "L", "expense", "11-01", part("expense", 110, "M1", label="1"),
+            part("expense", 90, "M1", label="2"), work=None, x=0, category="meal")
+        add(data, "P", "expense", "11-02", part("expense", 51), work=None, x=0, category="food")
+        add(data, "U", "expense", "11-03", part("expense", 23), work=None, x=0)
+        add(data, "I", "transfer", "11-03", part("earned", 200, "M1"), part("custody", 400),
+            account="W", to_account_id="H", category="salary")
+        add(data, "D", "expense", "11-04", part("deduct", 60, "M1"), category="salary")
+        self.load(data)
+        s = self.view("summary")
+        self.assertEqual(s["categories"]["expense"], {"meal": 200, "food": 51, "未分类": 23})
+        self.assertEqual(s["categories"]["income"], {"salary": 140})
+        self.assertEqual(s["category_counts"]["expense"]["meal"], 1)
+        self.assertEqual(s["category_counts"]["income"]["salary"], 2)
+        self.assertEqual(s["budgets"]["2032-11"]["food"], 251)
+        for kind in ("income", "expense"):
+            for category, cents in s["categories"][kind].items():
+                rows = self.view("transactions", basis=kind, exact_category=category)["rows"]
+                self.assertEqual(sum(r["report_cents"] for r in rows), cents)
+                self.assertEqual(len(rows), s["category_counts"][kind][category])
+        self.assertEqual(self.view("transactions", basis="expense", category="food")["total"], 2)
+
+    def test_report_drilldown_matches_recognition_and_member_on_the_same_part(self):
+        data = book()
+        add(data, "A", "expense", "11-01", part("expense", 70, "M1", label="one"),
+            part("expense", 20, "M2", label="two", recognized_on="2032-12-02"),
+            part("expense", 10, "M2", label="three", recognized_on="2032-12-03"), work=None, x=0)
+        add(data, "B", "expense", "12-04", part("expense", 250, "M1"), work=None, x=0)
+        self.load(data)
+        dates = dict(start="2032-12-01", end="2033-01-01")
+        self.assertEqual(self.view("transactions", **dates)["total"], 1)
+        page = self.view("transactions", basis="expense", limit=1, offset=1, **dates)
+        self.assertEqual(page["total"], 2)
+        row, = page["rows"]
+        self.assertEqual((row["id"], row["cents"], row["report_cents"]), ("A", 100, 30))
+        self.assertEqual(row["report_days"], ["2032-12-02", "2032-12-03"])
+        self.assertEqual(len(row["allocations"]), 3)
+        self.assertEqual(self.view("transactions", basis="net", member_id="M1", **dates)["total"], 1)
+        daily = self.view("transactions", basis="net", start="2032-12-02", end="2032-12-03")
+        self.assertEqual(daily["rows"][0]["report_cents"], -20)
+        self.assertEqual(self.view("transactions", basis="expense", end="2032-12-01",
+                                   member_id="M2")["total"], 0)
+        for bad in ({"basis": "bad"}, {"exact_category": "meal"}, {"basis": "expense",
+                    "exact_category": "meal", "category": "food"}):
+            with self.assertRaisesRegex(ValueError, "invalid_request"):
+                self.view("transactions", **bad)
+        with self.assertRaisesRegex(ValueError, "invalid_request"):
+            self.view("accounts", basis="expense")
+
     def test_split_cash_members_refs_and_budget_golden(self):
         data = book()
         data["accounts"][0]["owner_id"] = "M2"

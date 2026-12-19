@@ -5,15 +5,24 @@
 `occurred_at="2032-11-01"`、`date_only=true`，禁止补正午。多金额、用途或
 账户含糊时先核对。内部转账和还款本金必须有真实两端，手续费另列。
 
+明确标注 `source="manual"` 的普通收支省略 account_id 时，优先使用已确认的商户规则，
+其次才用在用的家庭默认户。缺少来源标记的旧请求沿用原规则，不自动指定默认户。
+显式传 null 表示未指定，须说明该笔未计入账户余额。导入、工作款、退款、转账均不套用
+家庭默认户。普通内部转账只有一份 neutral 时可用 edit 同步更正原单与分项金额。
+
 `edit/link/split/settle` 用条目内的 `tx_id` 定位。已有出款补核销只改分配。
 普通编辑只提交更改过的流水字段，保留已有分配和凭证。补充凭证单独用 `link`，
 不要在 `edit` 中重发 `allocations` 或 `refs`。
 更正旧关联要提供完整 `previous_allocations`、新 `allocations` 和 `evidence`，
 分项去掉 tx_id，先预览再确认。不可清空引用绕过依赖。
+同一 expense 分项保留 part 编号时，省略 recognized_on 继承原确认日，显式 null 改回
+付款日。调整日期前逐月核对 stats_delta.budgets。清空可选字段传 null，未修改的字段省略。
 
 单删使用 `action="delete"` 和顶层 `tx_id`。恢复以新操作编号发起 `action="undo"`，
 顶层 `target_op_id` 填删除回执编号。检查 `blocking_op_ids`，按依赖逆序处理。
 不得重导已删除原单、覆盖凭证、重复撤销或撤销迁移基点。
+后续有效操作即使把同一字段改回旧值，也须先处理。撤销涉及金额、账户或凭证变化时，
+还需核对可能重复的流水。
 
 ## Work allocations
 

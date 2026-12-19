@@ -13,6 +13,7 @@ _ISO = re.compile(
     r"(Z|[+-][0-9]{2}:?[0-9]{2})?)?"
 )
 _PLATFORM = {"wechat", "alipay"}
+_ORDERS = {"wechat_order", "alipay_order"}
 _CARD = {"bank", "credit"}
 _RELATIVE = {"今天": 0, "今早": 0, "今晚": 0, "昨天": 1, "昨晚": 1, "昨夜": 1,
              "昨早": 1, "前天": 2, "前晚": 2}
@@ -117,6 +118,12 @@ def _refs(refs):
         pair = {"namespace": namespace, "ref": value}
         if pair not in result:
             result.append(pair)
+    # Merchant order numbers can recur at unrelated stores. Without the
+    # platform transaction ID retain the order as a non-unique locator.
+    for pair in result:
+        namespace = pair["namespace"]
+        if namespace in _ORDERS and namespace.removesuffix("_order") not in seen:
+            pair["namespace"] = "derived"
     return result
 
 
@@ -192,6 +199,13 @@ def _proxy(row):
     return None
 
 
+def identity_changed(before, after):
+    """Compare transaction fields that affect candidate matching. Refs are checked separately."""
+    fields = ("kind", "cents", "account_id", "to_account_id", "day", "at_us", "precision",
+              "source", "channel", "work_source", "original_id")
+    return any(before.get(k) != after.get(k) for k in fields) or _proxy(before) != _proxy(after)
+
+
 def _end(row):
     precision = row["precision"]
     return row["at_us"] + (60000000 if precision == -1 else 10 ** (6 - precision))
@@ -223,7 +237,29 @@ def _identities(row):
 
 
 def _authorities(identities):
-    return {ns: value for ns, value in identities if not ns.startswith("row/")}
+    result = {}
+    for ns, value in identities:
+        if not ns.startswith("row/"):
+            result.setdefault(ns, set()).add(value)
+    return result
+
+
+def _separate(row, other, authorities, existing, shared):
+    for ns in authorities.keys() & existing.keys():
+        if authorities[ns] & existing[ns]:
+            continue
+        # A single transfer can have a debit serial and a credit serial at
+        # the same bank. Only a human can pair them. Never accept a third
+        # serial or use this exception to replace evidence on a shared row.
+        side = row.get("source_type")
+        if (not shared and row["kind"] == other["kind"] == "transfer" and ns.startswith("bank/")
+                and side in ("income", "expense") and len(existing[ns]) == 1):
+            token = ns, next(iter(existing[ns]))
+            previous = other.get("transfer_sides", {}).get(token, {other.get("source_type")})
+            if side not in previous:
+                continue
+        return True
+    return False
 
 
 def link_patch(row, target):
@@ -275,12 +311,14 @@ def match(row, candidates):
     weak = []
     for other in candidates:
         prior = _identities(other)
-        shared = identities & prior
+        # Merchant numbers can corroborate a platform ID but cannot establish
+        # shared ownership across stores, including legacy standalone orders.
+        shared = {token for token in identities & prior if token[0] not in _ORDERS}
         requested = link == other["id"]
         if not shared and not requested and not _compatible_cash(row, other):
             continue
         existing = _authorities(prior)
-        separate = any(existing[ns] != authorities[ns] for ns in authorities.keys() & existing.keys())
+        separate = _separate(row, other, authorities, existing, shared)
         if shared or requested:
             # Even an explicit user decision may not split an occupied
             # reference or conflate independent authoritative numbers.

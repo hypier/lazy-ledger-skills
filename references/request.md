@@ -20,6 +20,9 @@ CLI 用 `scripts/ledger write --db "$db" --stdin`。同源网页把同一个 JSO
 
 以回执的 `saved`、`replayed`、`op_id`、`revision` 为准。检查 `rows`、`balance_delta`、
 `allocation_delta`、`stats_delta`、`dispositions`、`conflicts` 和 `result_hash`。
+配置撤销须逐项核对 `config_changes` 中的 table、key 以及撤销前后的 before、after。
+其中 null 表示该项不存在。同批导入逐行处理冲突时沿用原操作编号，重新预览整个批次，
+以免同批候选编号发生变化。缺失历史凭证的警告见[导入核对](reconcile-imports.md)。
 `result_hash_required`、`result_mismatch`、`stale_revision` 要求重读后重新预览。
 `op_id_conflict` 需查原操作。超时只重发同一确认包。重放命中旧回执时核对当前状态，
 避免把已经删除或撤销的流水描述为新增。错误回执保留机器码与相关行号、候选及依赖编号。

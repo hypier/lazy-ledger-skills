@@ -108,7 +108,8 @@ def make_handler(ledger_path):
                             SELECT book_id, currency, tz, settings, default_account_id,
                                    COALESCE((SELECT MAX(revision) FROM operations),0) AS revision,
                                    (SELECT MIN(day) FROM transactions) AS first_day,
-                                   (SELECT MAX(day) FROM transactions) AS last_day
+                                   (SELECT MAX(day) FROM (SELECT MAX(day) AS day FROM transactions
+                                          UNION ALL SELECT MAX(recognized_on) FROM allocations)) AS last_day
                             FROM meta
                         """)
                         return _send(self, 200, meta)

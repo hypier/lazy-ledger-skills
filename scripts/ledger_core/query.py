@@ -5,6 +5,7 @@ before offset/limit. Dates are book days in [start, end). With no limit the
 whole result is returned.
 
 * transactions: original rows with allocations and refs, dated by cash movement.
+  With basis, select by contributing parts and return report_cents and report_days.
 * summary: totals (income, expense, refund, net), counts by contribution,
   count of contributing transactions, members, member_counts and gross budgets
   by month/category. members: the same totals and counts plus member rows.
@@ -35,7 +36,12 @@ from .errors import sqlite_failure
 
 
 _VIEWS = {"transactions", "summary", "accounts", "members", "work_funds", "budget", "reconcile"}
-_KEYS = {"view", "start", "end", "account_id", "member_id", "category", "limit", "offset"}
+_KEYS = {"view", "start", "end", "account_id", "member_id", "category", "exact_category", "basis", "limit", "offset"}
+_BASIS = {
+    "income": {"income": 1}, "expense": {"expense": 1}, "refund": {"refund": 1},
+    "net": {"income": 1, "expense": -1, "refund": 1},
+    "net_expense": {"expense": 1, "refund": -1},
+}
 
 
 def _filters(filters):
@@ -49,9 +55,13 @@ def _filters(filters):
             funds.check_day(f[key])
     if "start" in f and "end" in f and f["start"] >= f["end"]:
         raise ValueError("invalid_time", {})
-    for key in ("account_id", "member_id", "category"):
+    for key in ("account_id", "member_id", "category", "exact_category", "basis"):
         if key in f and (not isinstance(f[key], str) or not f[key].strip()):
             raise ValueError("invalid_request", {})
+    if "basis" in f and (f["view"] != "transactions" or f["basis"] not in _BASIS):
+        raise ValueError("invalid_request", {})
+    if "exact_category" in f and ("basis" not in f or "category" in f):
+        raise ValueError("invalid_request", {})
     if f["view"] in ("accounts", "reconcile") and "category" in f:
         raise ValueError("invalid_request", {})
     for key in ("limit", "offset"):
@@ -104,12 +114,24 @@ def _where(f, parents, *, allocations=False):
 
 
 def _transactions(conn, f, parents):
-    where, values = _where(f, parents)
-    total = conn.execute("SELECT count(*) FROM transactions t WHERE " + where, values).fetchone()[0]
-    cursor = conn.execute(f"""SELECT t.* FROM transactions t WHERE {where}
-                             ORDER BY day DESC, at_us DESC, day_order DESC, id LIMIT ? OFFSET ?""",
-                          [*values, f.get("limit", -1), f.get("offset", 0)])
-    rows = {r["id"]: dict(r, allocations=[], refs=[]) for r in cursor}
+    if "basis" in f:
+        # Page matched originals only after collecting all their contributions.
+        # Return the complete cash row and its parts so opening the editor is safe.
+        matches = _report_matches(conn, f, parents)
+        ordered = sorted(matches, key=lambda k: (matches[k]["report_days"][-1], k), reverse=True)
+        page = _page(ordered, f)
+        total = page["total"]
+        cursor = conn.execute("SELECT * FROM transactions WHERE id IN (SELECT value FROM json_each(?))",
+                              (json.dumps(page["rows"]),))
+        originals = {r["id"]: r for r in cursor}
+        rows = {key: dict(originals[key], **matches[key], allocations=[], refs=[]) for key in page["rows"]}
+    else:
+        where, values = _where(f, parents)
+        total = conn.execute("SELECT count(*) FROM transactions t WHERE " + where, values).fetchone()[0]
+        cursor = conn.execute(f"""SELECT t.* FROM transactions t WHERE {where}
+                                 ORDER BY day DESC, at_us DESC, day_order DESC, id LIMIT ? OFFSET ?""",
+                              [*values, f.get("limit", -1), f.get("offset", 0)])
+        rows = {r["id"]: dict(r, allocations=[], refs=[]) for r in cursor}
     ids = (json.dumps(list(rows)),)
     for part in conn.execute("""SELECT * FROM allocations WHERE tx_id IN (SELECT value FROM json_each(?))
                                 ORDER BY tx_id,part""", ids):
@@ -120,7 +142,7 @@ def _transactions(conn, f, parents):
     return {"total": total, "rows": list(rows.values())}
 
 
-def _summary(conn, f, parents):
+def _contributions(conn, f, parents):
     where, values = _where(f, parents, allocations=True)
     if f["view"] == "work_funds":
         where += " AND t.work_source IS NOT NULL AND a.kind IN ('income','earned','deduct')"
@@ -141,8 +163,29 @@ def _summary(conn, f, parents):
                         WHERE a.recognized_on>=? AND t.day<? AND {where}"""
             base.extend([f["start"], f["start"], *values])
         values = base
-    cursor = conn.execute(sql, values)
-    summary = funds.summarize(map(dict, cursor), parents, member_id=f.get("member_id"))
+    return map(dict, conn.execute(sql, values))
+
+
+def _report_matches(conn, f, parents):
+    weights = _BASIS[f["basis"]]
+    matches = {}
+    for part in _contributions(conn, f, parents):
+        kind, value = funds.contribution(part)
+        if kind not in weights or ("member_id" in f and funds.member_bucket(part) != f["member_id"]):
+            continue
+        if "exact_category" in f and (part["category"] or "未分类") != f["exact_category"]:
+            continue
+        row = matches.setdefault(part["tx_id"], dict(report_days=set(), report_cents=0))
+        row["report_days"].add(part["recognized_on"] or part["day"])
+        row["report_cents"] += weights[kind] * value
+    for row in matches.values():
+        row["report_days"] = sorted(row["report_days"])
+    return matches
+
+
+def _summary(conn, f, parents):
+    summary = funds.summarize(_contributions(conn, f, parents), parents, member_id=f.get("member_id"),
+                              breakdown=f["view"] == "summary")
     summary["count"] = sum(summary["counts"].values())
     return summary
 

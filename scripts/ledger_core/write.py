@@ -97,6 +97,69 @@ def _deletions(conn):
         yield op, json.loads(op["receipt"])["rows"][0]
 
 
+def _deletion_index(entries, count):
+    """Build the reserved keys once per plan. Old receipts may only have a count."""
+    require(isinstance(entries, list) and (count is None or type(count) is int and count >= len(entries)),
+            "invalid_reference")
+    known, unscoped = {}, {}
+    missing = (count or len(entries)) - len(entries)
+
+    def reserve(namespace, ref, owner):
+        require(known.setdefault((namespace, ref), owner) == owner, "invalid_reference")
+
+    for entry in entries:
+        require(isinstance(entry, dict) and _text(entry.get("deleted_id")) and _text(entry.get("provider")),
+                "invalid_reference")
+        digest, line = entry.get("file_hash"), entry.get("row")
+        provider, ref, issuer = entry["provider"], entry.get("transaction_id"), entry.get("issuer")
+        require((digest is None or _text(digest) and re.fullmatch("[a-f0-9]{64}", digest))
+                and (line is None or type(line) is int and line > 0)
+                and (ref is None or _text(ref))
+                and (issuer is None or provider in ("bank", "credit") and _text(issuer)
+                     and re.fullmatch(r"[^/\s]+", issuer)), "invalid_reference")
+        positioned = digest and line
+        if positioned:
+            reserve("row/" + digest, str(line), entry["deleted_id"])
+        if ref and provider in ("wechat", "alipay"):
+            reserve(provider, ref, entry["deleted_id"])
+        elif ref and provider in ("bank", "credit"):
+            if issuer:
+                reserve(provider + "/" + issuer, ref, entry["deleted_id"])
+            else:
+                unscoped.setdefault((provider, ref), set()).add((entry["deleted_id"], provider, ref))
+        elif not positioned:
+            missing += 1
+    return known, unscoped, missing
+
+
+def _check_initial_evidence(receipt, refs):
+    coverage = receipt.get("coverage", {})
+    require(isinstance(coverage, dict), "invalid_reference")
+    known, _, _ = _deletion_index(receipt.get("historical_deletions", []), coverage.get("historical_deletions"))
+    require(all((r["namespace"], r["ref"]) not in known for r in refs), "invalid_reference")
+
+
+def _historical_deletions(conn):
+    initial = conn.execute("""SELECT json_extract(receipt,'$.historical_deletions'),
+                                     json_extract(receipt,'$.coverage.historical_deletions')
+                              FROM operations WHERE revision=1 AND action='init'""").fetchone()
+    if not initial:
+        return {}, {}, 0
+    return _deletion_index(json.loads(initial[0]) if initial[0] is not None else [], initial[1])
+
+
+def _transfer_sides(conn):
+    sides = {}
+    for record, in conn.execute("""SELECT json_extract(receipt,'$.transfer_sides') FROM operations o
+                                   WHERE action='import' AND NOT EXISTS
+                                   (SELECT 1 FROM operations u WHERE u.undo_of=o.op_id)
+                                   ORDER BY revision"""):
+        if record:
+            for ns, ref, side in json.loads(record):
+                sides.setdefault((ns, ref), set()).add(side)
+    return sides
+
+
 def _successors(conn, revision):
     for op in conn.execute("""SELECT op_id,changes FROM operations o
                     WHERE revision>? AND action NOT IN ('undo','init')
@@ -175,10 +238,20 @@ def _where(table):
     return " AND ".join(k + "=?" for k in db.KEYS[table])
 
 
-def _apply(conn, changes):
+def _apply(conn, changes, allocations):
+    # A valid swap of two settlement links cannot be applied one UPDATE at a
+    # time under allocation_link. The planner has already checked the final
+    # graph and ruled out dependent children. Free the moving links together
+    # inside the write transaction, keeping field-level changes in the log.
+    relink = {tuple(c["key"]) for c in changes if c["table"] == "allocations"
+              and c["before"] and c["after"] and {"parent_tx", "parent_part"} & c["after"].keys()}
+    if relink:
+        conn.executemany("DELETE FROM allocations WHERE tx_id=? AND part=?", sorted(relink))
     for change in changes:
         table, key, before, after = (change[k] for k in ("table", "key", "before", "after"))
-        if before is None:
+        if table == "allocations" and tuple(key) in relink:
+            db._insert(conn, table, allocations[tuple(key)])
+        elif before is None:
             db._insert(conn, table, after)
         elif after is None:
             conn.execute(f"DELETE FROM {table} WHERE {_where(table)}", key)
@@ -314,6 +387,12 @@ class Plan:
         for key, name in (("balances", "balance"), ("allocations", "allocation"), ("stats", "stats")):
             self.result[name + "_delta"] = _delta(new[key], old[key])
         changes = _diff(self.before, self.after)
+        if self.action == "undo":
+            self.result["config_changes"] = [
+                dict(c, before=self.before[c["table"]].get(tuple(c["key"])),
+                     after=self.after[c["table"]].get(tuple(c["key"])))
+                for c in changes if c["table"] in CONFIG or c["table"] == "balance_observations"
+            ]
         business = {k: v for k, v in self.req.items() if k not in {"mode", "dry_run", "confirm", "result_hash"}}
         self.result["result_hash"] = db.digest([business, self.used_rules, before, changes, self.result])
         return changes
@@ -440,6 +519,11 @@ class Plan:
                 if source["tx_id"] in grouped:
                     grouped[source["tx_id"]]["refs"].append(dict(namespace=ns, ref=ref))
         candidates = list(grouped.values())
+        if row["kind"] == "transfer" and row.get("source_type") in ("income", "expense"):
+            if not hasattr(self, "transfer_sides"):
+                self.transfer_sides = _transfer_sides(self.conn)
+            for candidate in candidates:
+                candidate["transfer_sides"] = self.transfer_sides
         if self.deleted is None:
             self.deleted = {tx["id"]: (op["op_id"], tx) for op, tx in _deletions(self.conn)
                             if op["op_id"] != self.req.get("target_op_id")}
@@ -451,6 +535,8 @@ class Plan:
         return candidates
 
     def match(self, row, exclude=None, restoring=False):
+        if row["refs"] and self.action in ("import", "record", "link"):
+            self.check_historical_deletions(row)
         candidates = self.candidates(row, exclude)
         result = match.match(row, candidates)
         status, target = result["status"], result.get("target_id")
@@ -466,6 +552,15 @@ class Plan:
             require(target and self.fetch(target), "tx_not_found")
         if row.get("link_to"):
             require(target == row["link_to"] and status != "new", "source_conflict")
+        # The legacy ref table is unique per namespace. If another transaction
+        # owns this merchant-local number, preserve it in the receipt instead.
+        if self.action in ("record", "import", "link"):
+            for ref in row["refs"][:]:
+                if ref["namespace"] in ("wechat_order", "alipay_order"):
+                    owner = self.after["source_refs"].get(db.key("source_refs", ref))
+                    if owner and owner["tx_id"] != target:
+                        row["refs"].remove(ref)
+                        self.result.setdefault("locators", []).append(dict(row=row.get("row"), refs=[ref["ref"]]))
         return status, target
 
     def references(self, identity, refs):
@@ -487,12 +582,18 @@ class Plan:
             parts = [dict(kind=kind, cents=tx["cents"], part="1", member_id=member)]
         else:
             require(isinstance(parts, list) and parts and member is None, "invalid_allocation")
+        recognized = {}
         if existing:
             for a in self.parts(identity):
+                if a["kind"] == "expense":
+                    recognized[a["part"]] = a["recognized_on"]
                 del self.after["allocations"][(identity, a["part"])]
         for part in parts:
             require(isinstance(part, dict) and "tx_id" not in part, "invalid_allocation")
-            a = dict(member_id=None, parent_tx=None, parent_part=None, recognized_on=None)
+            # Older clients omit recognition when changing a member. Only the
+            # same expense part inherits its date. An explicit null clears it.
+            day = recognized.get(part["part"]) if part.get("kind") == "expense" else None
+            a = dict(member_id=None, parent_tx=None, parent_part=None, recognized_on=day)
             a.update(part, tx_id=identity)
             db.check_fields(self.spec["allocations"], a)
             key = db.key("allocations", a)
@@ -569,6 +670,27 @@ class Plan:
             row["refs"] = [r for r in row["refs"] if r["namespace"] != "derived"]
         return row
 
+    def check_historical_deletions(self, row):
+        if not hasattr(self, "historical"):
+            self.historical = _historical_deletions(self.conn)
+            self.uncertain_deletions = set()
+        known, unscoped, missing = self.historical
+        uncertain = set()
+        for r in row["refs"]:
+            ns, ref = r["namespace"], r["ref"]
+            deleted = known.get((ns, ref))
+            if deleted:
+                raise ValueError("deleted_match", dict(tx_id=deleted, blocking_op_ids=["init"]))
+            uncertain.update(unscoped.get((ns.split("/", 1)[0], ref), ()))
+        self.uncertain_deletions.update(uncertain)
+        if self.action != "import":
+            missing = 0
+        elif uncertain:
+            self.result.setdefault("historical_deletion_rows", []).append(row["row"])
+        if missing or self.uncertain_deletions:
+            self.result["historical_deletions_unverified"] = missing + len(self.uncertain_deletions)
+            require(self.req["mode"] != "direct", "confirmation_required")
+
     def record(self, item, index):
         importing = self.action == "import"
         if importing:
@@ -585,6 +707,14 @@ class Plan:
         else:
             require(item.keys() <= TX_FIELDS)
             self.rule(item)
+            # Only explicitly manual input opts into household routing. A
+            # missing source on legacy requests carries no routing evidence.
+            if ("account_id" not in item and item.get("source") == "manual"
+                    and item.get("kind") in ("expense", "income") and not item.get("work_source")
+                    and not item.get("link_to") and not item.get("excluded_from_totals")):
+                default = self.after["accounts"].get((self.meta["default_account_id"],))
+                if default and default["role"] == "household" and not default["archived"]:
+                    item["account_id"] = default["id"]
             skip = False
         item.setdefault("source", "import" if importing else "manual")
         row = self.normalize(item)
@@ -598,6 +728,12 @@ class Plan:
             if skip:
                 return "skipped", None
         status, target = self.match(row)
+        if importing and row["kind"] == "transfer" and source_kind in ("income", "expense"):
+            for r in row["refs"]:
+                ns, ref = r["namespace"], r["ref"]
+                if ns.startswith("bank/") and source_kind not in self.transfer_sides.get((ns, ref), ()):
+                    self.transfer_sides.setdefault((ns, ref), set()).add(source_kind)
+                    self.result.setdefault("transfer_sides", []).append([ns, ref, source_kind])
         if status != "new":
             return self.merge(target, row, status)
         identity = "tx_" + db.digest([self.req["op_id"], index])[:32]
@@ -697,12 +833,17 @@ class Plan:
                 tx[k] = row[k]
         if "amount" in item or "member_id" in item or "kind" in item:
             parts = self.parts(identity)
-            require(len(parts) == 1 and parts[0]["kind"] in ("income", "expense", "refund"),
-                    "invalid_allocation")
-            tx["cents"] = parts[0]["cents"] = row["cents"]
-            parts[0]["kind"] = tx["kind"]
+            require(len(parts) == 1, "invalid_allocation")
+            part, = parts
+            if tx["kind"] == "transfer":
+                require(self.before["transactions"][(identity,)]["kind"] == "transfer"
+                        and part["kind"] == "neutral", "invalid_allocation")
+            else:
+                require(part["kind"] in ("income", "expense", "refund"), "invalid_allocation")
+                part["kind"] = tx["kind"]
+            tx["cents"] = part["cents"] = row["cents"]
             if "member_id" in item:
-                parts[0]["member_id"] = item["member_id"]
+                part["member_id"] = item["member_id"]
         self.active_accounts(tx)
         return "edit", self.full(tx)
 
@@ -754,7 +895,7 @@ class Plan:
         require(op, "undo_conflict")
         changes = json.loads(op["changes"])
         restoring = op["action"] == "delete"
-        affected = set()
+        affected, refs_changed = set(), set()
         for c in changes:
             table, key = c["table"], tuple(c["key"])
             if table in ("transactions", "allocations", "source_refs"):
@@ -763,6 +904,7 @@ class Plan:
                 affected.add(identity)
                 if table == "source_refs":
                     self.load(table, _where(table), key)
+                    refs_changed.add(identity)
             elif table == "balance_observations":
                 self.load(table, _where(table), key)
         self.closure()
@@ -785,11 +927,7 @@ class Plan:
                 require(not current, "undo_conflict")
                 self.after[table][key] = old
             else:
-                if not current or any(current[k] != v for k, v in new.items()):
-                    blockers = [i for i, later in _successors(self.conn, op["revision"])
-                                if any(d["table"] == table and d["key"] == c["key"] and
-                                       (d["after"] is None or d["after"].keys() & new.keys()) for d in later)]
-                    raise ValueError("undo_conflict", dict(blocking_op_ids=blockers))
+                require(current and all(current[k] == v for k, v in new.items()), "undo_conflict")
                 if old is None:
                     if table == "accounts":
                         self.account_unused(key[0], True)
@@ -807,7 +945,10 @@ class Plan:
             tx = self.fetch(identity)
             if tx:
                 row = self.full(tx)
-                if restoring:
+                # Match the complete post-undo image, including all remaining
+                # evidence, only when undo can change an identity decision.
+                if (restoring or identity in refs_changed or match.identity_changed(
+                        dict(self.before["transactions"][(identity,)], refs=row["refs"]), row)):
                     self.active_accounts(tx)
                     self.match(row, exclude=identity, restoring=True)
                 self.result["rows"].append(row)
@@ -818,6 +959,8 @@ class Plan:
         self.result["target_op_id"] = target
 
     def undo_dependencies(self, changes, revision):
+        if not changes:
+            return
         # A refund can be followed by a sibling payment, with no FK between the two.
         parents = set()
         for c in changes:
@@ -839,12 +982,17 @@ class Plan:
                     break
                 parents.add(parent)
                 a = self.after["allocations"].get(parent)
-        if not parents:
-            return
+        # A later writer may have changed a value and then changed it back.
+        # Compare live operation fields, not just the current row image.
+        fields = {(c["table"], tuple(c["key"])): (c["after"] or c["before"]).keys() for c in changes}
         blocking = []
         for op, later in _successors(self.conn, revision):
             for change in later:
-                if change["table"] != "allocations":
+                changed = fields.get((change["table"], tuple(change["key"])))
+                if changed and not changed.isdisjoint(change["after"] or change["before"]):
+                    blocking.append(op)
+                    break
+                if not parents or change["table"] != "allocations":
                     continue
                 a = self.after["allocations"].get(tuple(change["key"]))
                 if a and (a["parent_tx"], a["parent_part"]) in parents:
@@ -914,7 +1062,7 @@ def write(req, dry_run, *, conn, allow_direct=False):
             if dry_run:
                 return result
             require(req.get("result_hash", result["result_hash"]) == result["result_hash"], "result_mismatch")
-            _apply(conn, changes)
+            _apply(conn, changes, plan.after["allocations"])
             saved = dict(result, revision=rev + 1, saved=True)
             _log(conn, request_hash, changes, saved, req["action"], req.get("target_op_id"))
         return saved
@@ -965,6 +1113,7 @@ def load_initial(path, tables, *, receipt):
                 for row in rows:
                     db._insert(conn, t, row)
             _validate(tables)
+            _check_initial_evidence(receipt, tables["source_refs"])
             result = dict(receipt, op_id="init", revision=1, saved=True, replayed=False)
             _log(conn, db.digest([tables, receipt]), [], result, "init")
     except (sqlite3.Error, KeyError, TypeError, AttributeError, OverflowError) as exc:

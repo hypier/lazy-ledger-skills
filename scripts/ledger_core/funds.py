@@ -344,35 +344,60 @@ def _totals():
     return dict(income=0, expense=0, refund=0, net=0)
 
 
-def summarize(parts, parents, *, member_id=None):
+def contribution(part):
+    """Household direction and signed cents, independent of the original cash leg."""
+    value = -part["cents"] if part["kind"] == "deduct" else part["cents"]
+    return _CONTRIBUTION[part["kind"]], value
+
+
+def summarize(parts, parents, *, member_id=None, breakdown=False):
     """Summarize allocation rows joined to day, category and work_source."""
     totals, members, budgets = _totals(), {}, {}
     identities = {kind: set() for kind in ("income", "expense", "refund")}
+    categories = {kind: Counter() for kind in identities}
+    category_ids = {kind: defaultdict(set) for kind in identities}
+    daily = defaultdict(_totals)
+    daily_ids = defaultdict(lambda: {k: set() for k in identities})
     by_member = {}
     for part in parts:
         member = member_bucket(part)
         if not member or (member_id and member != member_id):
             continue
-        kind = _CONTRIBUTION[part["kind"]]
-        value = -part["cents"] if part["kind"] == "deduct" else part["cents"]
+        kind, value = contribution(part)
         identities[kind].add(part["tx_id"])
+        day = part.get("recognized_on") or part["day"]
+        buckets = [totals]
+        if breakdown:
+            # A chart partitions spending. Only budget limits roll up to ancestors.
+            label = part.get("category") or "未分类"
+            categories[kind][label] += value
+            category_ids[kind][label].add(part["tx_id"])
+            daily_ids[day][kind].add(part["tx_id"])
+            buckets.append(daily[day])
         if member not in members:
             members[member] = _totals()
             by_member[member] = {k: set() for k in identities}
         by_member[member][kind].add(part["tx_id"])
-        for target in (totals, members[member]):
+        for target in (*buckets, members[member]):
             target[kind] += value
             target["net"] += -value if kind == "expense" else value
         if kind == "expense":
-            month = (part.get("recognized_on") or part["day"])[:7]
+            month = day[:7]
             spent = budgets.setdefault(month, {})
             for key in ["", *category_path(part.get("category"), parents)]:
                 spent[key] = spent.get(key, 0) + value
-    return {
+    result = {
         "totals": totals, "members": members, "budgets": budgets,
         "counts": {k: len(ids) for k, ids in identities.items()},
         "member_counts": {m: {k: len(ids) for k, ids in groups.items()} for m, groups in by_member.items()},
     }
+    if breakdown:
+        result["daily"] = {day: {"totals": values, "counts": {k: len(ids) for k, ids in daily_ids[day].items()}}
+                           for day, values in daily.items()}
+        result["categories"] = {k: dict(v) for k, v in categories.items()}
+        result["category_counts"] = {k: {label: len(ids) for label, ids in groups.items()}
+                                     for k, groups in category_ids.items()}
+    return result
 
 
 def movements(tx):

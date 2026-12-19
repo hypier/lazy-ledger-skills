@@ -165,6 +165,14 @@ def _check_history(tables, spec):
             undone.add(target)
         if action == "delete":
             _check_delete(op)
+        if "transfer_sides" in receipt:
+            require(action == "import" and isinstance(receipt["transfer_sides"], list))
+            refs = {(r["namespace"], r["ref"]) for tx in receipt["rows"] if tx["kind"] == "transfer"
+                    for r in tx["refs"]}
+            for triple in receipt["transfer_sides"]:
+                require(isinstance(triple, list) and len(triple) == 3)
+                namespace, ref, side = triple
+                require(namespace.startswith("bank/") and (namespace, ref) in refs and side in ("income", "expense"))
         by_id[op["op_id"]] = op
     state = {t: {db.key(t, r): dict(r) for r in tables[t]} for t in db.BUSINESS}
     for op in reversed(tables["operations"]):
@@ -184,6 +192,7 @@ def _check_history(tables, spec):
         require(state["meta"][(1,)]["default_account_id"] is None and not state["meta"][(1,)]["settings"])
     else:
         write._validate(write._snapshot(state))
+        write._check_initial_evidence(tables["operations"][0]["receipt"], state["source_refs"].values())
 
 
 def restore(json_path, new_db_path):
