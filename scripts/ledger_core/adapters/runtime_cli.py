@@ -35,7 +35,8 @@ def context(path, task):
         result["profile"] = {**ledger.profile, "habits": [h for h in ledger.profile["habits"] if profile.active_rule(h)]}
         result["capabilities"] = {k: ledger.runtime[k] for k in
                                   ("version", "schema_version", "semantics_version", "profile_version")}
-        result["accounts"] = [{"id": a["id"], "name": a["name"], "type": a["type"]}
+        result["accounts"] = [{"id": a["id"], "name": a["name"], "type": a["type"],
+                               **({"role": a["role"]} if "role" in a else {})}
                               for a in ledger["accounts"] if not a.get("archived")]
         result["observations"] = {"authoritative": False, "data": {"revision": ledger["revision"]}}
         return result

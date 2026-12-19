@@ -372,7 +372,10 @@ def serve_command(args):
 
 def parse_command(args):
     ledger = load_optional_ledger(args.ledger, args.currency)
-    result = business.parse_proposals(ledger, args.text, currency=args.currency, source=args.source)
+    try:
+        result = business.parse_proposals(ledger, args.text, currency=args.currency, source=args.source)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

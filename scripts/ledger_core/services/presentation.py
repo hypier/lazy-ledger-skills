@@ -6,8 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from ledger_core.storage.documents import write_text_secure
 from ledger_core.domain.model import ledger_preferences
-from ledger_core.domain.metrics import tx_day, month_key, category_parent_map
-from ledger_core.domain.semantics import counts_as
+from ledger_core.domain.metrics import tx_day, month_key, category_parent_map, expense_amount
 
 from ledger_core.domain.vocabulary import METHOD_LABELS
 from ledger_core.services.analysis import build_summary, format_pct
@@ -62,7 +61,8 @@ def build_bill_pack(ledger, month=None):
     weekly_expense = defaultdict(float)
     weekly_counts = defaultdict(int)
     for transaction in ledger.get("transactions") or []:
-        if not counts_as(transaction, "expense"):
+        expense = expense_amount(transaction)
+        if expense is None:
             continue
         if month_key(transaction.get("occurred_at")) != month or transaction.get("type") != "expense":
             continue
@@ -77,7 +77,7 @@ def build_bill_pack(ledger, month=None):
             day_number = int(day[-2:])
         except (TypeError, ValueError):
             continue
-        amount = safe_amount(transaction.get("amount"))
+        amount = float(expense)
         daily_expense[day_number] += amount
         week_index = (day_number - 1) // 7
         weekly_expense[week_index] += amount

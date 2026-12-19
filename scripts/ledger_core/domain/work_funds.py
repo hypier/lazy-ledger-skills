@@ -1,4 +1,5 @@
 """Work allocations belong to cash rows. Only outgoing rows own settlement links."""
+from collections import Counter
 from datetime import datetime
 from decimal import Decimal
 
@@ -63,6 +64,43 @@ def validate_role(role):
         raise ValueError("Invalid account role")
 
 
+def independent_outflow(row, accounts):
+    """Base eligibility only. Matching a specific receipt remains a domain check."""
+    source = accounts.get(row.get("account_id"))
+    if (not source or source.get("archived") or source.get("role", "household") != "household"
+            or row.get("splits") or row.get("advance") or row.get("relation")
+            or row.get("related_transaction_id") or row.get("balance_effect") is False):
+        return False
+    target = accounts.get(row.get("to_account_id"))
+    if not ((row.get("type") == "expense" and not row.get("to_account_id"))
+            or (row.get("type") == "transfer" and target and not target.get("archived")
+                and target.get("role") == "work")):
+        return False
+    try:
+        datetime.fromisoformat(row["occurred_at"])
+        _amount(row["amount"])
+        return True
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def independent_ids(rows, candidates):
+    """Check references and source ownership against the entire book, even for a page."""
+    refs = {row["id"]: source_ids(row) for row in candidates}
+    if not refs:
+        return set()
+    referenced = {r["related_transaction_id"] for r in rows if r.get("related_transaction_id")}
+    owners = Counter(key for r in rows for key in source_ids(r)) if any(refs.values()) else {}
+    return {key for key, sources in refs.items() if key not in referenced and all(owners[s] == 1 for s in sources)}
+
+
+def checked_splits(row):
+    parts = list(_parts("splits", row["splits"]))
+    if sum(amount for _, amount in parts) != _amount(row["amount"]):
+        raise ValueError("Split amounts must equal the cash movement")
+    return parts
+
+
 def validate_allocations(accounts, rows):
     """Validate both caps across the whole book, independent of row order or month."""
     for account in accounts.values():
@@ -70,36 +108,27 @@ def validate_allocations(accounts, rows):
     annotated = [r for r in rows if not FIELDS.isdisjoint(r)]
     if not annotated:
         return
-    # An imported reference may also occur on an older row under bank_statement_ref
-    # or another provider-specific key. Never allocate a second copy of that movement.
-    owners = {key: row["id"] for row in annotated for key in source_ids(row)}
-    if owners and any(owners[key] != row["id"] for row in rows for key in source_ids(row) if key in owners):
-        raise ValueError("Work fund source identifies multiple transactions")
-    referenced = {r.get("related_transaction_id") for r in rows if r.get("related_transaction_id")}
+    if len(independent_ids(rows, annotated)) != len(annotated):
+        raise ValueError("Work allocations need independent transactions with unique sources")
     remaining = {}
     outgoing = []
     for row in annotated:
         if (row.get("related_transaction_id") or row.get("relation") or row.get("advance")
-                or row["id"] in referenced or row.get("balance_effect") is False):
+                or row.get("balance_effect") is False):
             raise ValueError("Work allocations need an independent cash movement")
         source = accounts.get(row.get("account_id"))
         target = accounts.get(row.get("to_account_id"))
         if not source or source.get("archived") or (target and target.get("archived")):
             raise ValueError("Work allocations require active accounts")
         if "splits" in row:
-            total = _amount(row["amount"])
             if (row["type"] != "transfer" or source.get("role") != "work" or not target
                     or target.get("role") == "work" or "custody_settlements" in row):
                 raise ValueError("Splits require a work to household transfer")
-            for part, amount in _parts("splits", row["splits"]):
-                total -= amount
+            for part, amount in checked_splits(row):
                 if part["kind"] == "custody":
                     remaining[row["id"], part["id"]] = (row, amount)
-            if total:
-                raise ValueError("Split amounts must equal the cash movement")
         else:
-            if not ((row["type"] == "expense" and not target)
-                    or (row["type"] == "transfer" and target and target.get("role") == "work")):
+            if not independent_outflow(row, accounts):
                 raise ValueError("Custody must leave the household")
             outgoing.append(row)
     for row in outgoing:

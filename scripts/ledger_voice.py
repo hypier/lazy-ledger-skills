@@ -16,6 +16,7 @@ against plain dicts and reused by ``digest``.
 
 from __future__ import annotations
 from ledger_core.domain import money
+from ledger_core.domain.metrics import custody_paid, expense_amount
 from ledger_core.domain.vocabulary import MISSING_AMOUNT_RE
 
 
@@ -47,7 +48,15 @@ def describe_row(tx, currency):
     nature = tx.get("nature") or "spending"
     phrase = NATURE_PHRASE.get(nature, "支出")
     amount = _money(tx.get("amount"), currency)
+    if tx.get("custody_settlements"):
+        phrase = "出账"
     parts = [f"{phrase} {amount}"]
+    for split in tx.get("splits", []):
+        label = "代管待转" if split["kind"] == "custody" else "工作所得（" + (split.get("member_id") or "未分配") + "）"
+        parts.append(f"{label} {_money(split['amount'], currency)}")
+    if tx.get("custody_settlements"):
+        parts.append("核销代管 " + _money(custody_paid(tx), currency))
+        parts.append("计入支出 " + _money(expense_amount(tx), currency))
 
     note = tx.get("note")
     category = tx.get("category")
@@ -80,6 +89,8 @@ def why_line(tx, event=None):
     The event's reasons come from the classifier, so the explanation reflects
     the rule that actually fired rather than a guess made afterwards.
     """
+    if tx.get("splits") or tx.get("custody_settlements"):
+        return None
     nature = tx.get("nature") or "spending"
     event = event or {}
     reasons = event.get("reasons") or []
@@ -216,7 +227,7 @@ def compose_record(payload, currency, findings=None, limit=2):
             lines.append(f"{reason}。")
 
     impact = impact_line(payload.get("before"), payload.get("after"), currency)
-    if impact:
+    if impact and not any(row.get("splits") or row.get("custody_settlements") for row in rows):
         lines.append(impact)
 
     lines.extend(extra_lines(payload, currency))

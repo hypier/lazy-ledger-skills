@@ -31,7 +31,8 @@ def resolve(ledger, item, index):
         raise ValueError("transfer_confirmation_required")
     if row["type"] == "transfer" and not (item.get("account") and item.get("to_account")):
         raise ValueError("transfer_accounts_required")
-    if row["type"] == "expense" and decision["flags"].get("advance"):
+    # A note such as 代付 must not invent an advance on an explicit custody payment.
+    if row["type"] == "expense" and decision["flags"].get("advance") and not row.get("custody_settlements"):
         row.setdefault("advance", "open")
     if "method" in row:
         row["method"] = {v: k for k, v in METHOD_LABELS.items()}.get(row["method"], row["method"])

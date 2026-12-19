@@ -30,6 +30,17 @@ python3 -IB frontend/openui/test/preview-workbench.py
 - 全局搜索可用 `/` 或 Ctrl/⌘+K。前进、后退恢复本次浏览中的月份和筛选，重载会清空筛选。眼睛按钮控制本页和切页后的金额显示。隐私模式仅影响显示，旧版报告与独立归档仍含原始金额。
 - 本地版本用 `git rev-parse HEAD` 核对，资源摘要见 `assets/openui/build.json`。改动源码后按下文重新构建，再运行 `npm test`。命令覆盖打包版、各组嵌套测试和独立 OpenUI 渲染。
 
+### 工作资金与代管演示
+
+从同一工作区运行 `python3 -IB frontend/openui/test/preview-workbench.py --work-funds`。
+打开输出的 `http://127.0.0.1:<随机端口>/app#work_funds`。每次运行都新建独立合成账本，Git 关闭。
+在启动终端按 Ctrl+C 停止。重新运行即可复位，其他实例不受影响。
+
+1. 「总览」或「账户」可进入「工作资金」。在「账户 → 设置账户用途」明确指定工作账户。工作卡保留实账，单列在家庭资产负债之外。
+2. 演示已导入一笔 50,000 元转账，银行单号为 `DEMO-ICBC-1101`。点「入账原单」可查来源，点「编辑」可改分项。30,000 元所得默认未分配。只有明确指定成员才填写归属。另有 20,000 元代管待转，家庭自有净额为 30,000 元。
+3. 「核销」优先查找已有真实出账。演示可选择新增出账，家庭卡于 2026-11-10 转出 8,000 元，核销同额。再于 2026-12-04 转出余款 12,000 元并核销。按月查看，家庭账面净资产依次为 42,000 和 30,000 元，自有净额不变。选择已有出账只追加关联。
+4. 新转账从「记一笔」选择工作卡转入家庭卡，填写总额，添加所得和代管，预览后确认。已有原单直接编辑。对话和 JSON 示例见[工作转账](references/record.md#work-transfers)。命令行可用 `account add/update --role work`、`record --items`、`update --splits`、`update --custody-settlements` 和 `work-funds --as-of YYYY-MM-DD`。交互式更新使用 [request](references/request.md)，或在 `update` 中同时提供 `--operation-id`、`--expected-revision` 和 `--context-token`。
+
 ## 已实现
 
 - 共享账务内核：十进制金额、统一收支/余额/预算口径，明确转账、退款、垫付、部分结算与当期核销。

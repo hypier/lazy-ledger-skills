@@ -1,26 +1,27 @@
 """Local JSON business boundary. The caller selects the book, never the payload."""
 import uuid
+from copy import deepcopy
 from types import SimpleNamespace
 
-from ..domain import vocabulary
+from ..domain import vocabulary, work_funds
 from ..domain.model import SCHEMA_VERSION
 from ..domain.money import decimal_amount
 from ..storage import change_history, repository
 from ..storage.documents import ledger_lock
 from . import analysis, common, habits, history, imports, mutations, proposals
 from .analysis import affected_balances
-from .interpretation import likely_duplicate_candidates
+from .interpretation import likely_duplicate_candidates, work_split_draft
 
 READS = {"accounts", "transactions", "summary", "checkup", "month_check", "group", "overview", "todos", "rules",
-         "preview", "workbench", "bill", "full_summary", "habits", "parse"}
+         "preview", "work_funds", "workbench", "bill", "full_summary", "habits", "parse"}
 WRITES = {"record", "resume", "update", "delete", "undo", "import", "set_rule", "set_budget",
           "add_account", "update_account", "delete_budget", "delete_rule", "set_category", "save_bill"}
 GUARDS = {"operation_id", "expected_revision", "context_token", "background_history"}
 TX_FIELDS = {"amount", "type", "category", "merchant", "note", "date", "occurred_at",
-             "method", "account", "to_account", "excluded_from_totals"}
+             "method", "account", "to_account", "excluded_from_totals"} | work_funds.FIELDS
 ROW_FIELDS = ("id", "type", "source", "amount", "currency", "occurred_at", "category", "merchant", "note", "method",
               "account", "account_id", "to_account", "to_account_id", "advance", "excluded_from_totals",
-              "relation", "related_transaction_id", "line")
+              "relation", "related_transaction_id", "line", "splits", "custody_settlements")
 
 
 class RequestError(ValueError):
@@ -50,12 +51,19 @@ def _identity(value):
 
 
 def _row(row):
-    return {key: row[key] for key in ROW_FIELDS if key in row}
+    result = {key: row[key] for key in ROW_FIELDS if key in row}
+    if work_funds.FIELDS & row.keys():
+        from .evidence import sources_for
+        result["sources"] = sources_for(row)
+    return result
 
 
 def parse_proposals(ledger, text, *, currency=None, source="text"):
     """Parser compatibility output, also available before a book exists."""
     from .interpretation import parse_text_transactions
+    draft = work_split_draft(text)
+    if draft:
+        return draft
     rows = parse_text_transactions(text, ledger=ledger, currency=currency or ledger["currency"], source=source)
     for row in rows:
         duplicates = likely_duplicate_candidates(ledger["transactions"], row)
@@ -64,7 +72,43 @@ def parse_proposals(ledger, text, *, currency=None, source="text"):
     return rows[0] if len(rows) == 1 else {"count": len(rows), "proposals": rows}
 
 
+def _require_guards(revision, token):
+    if type(revision) is not int or revision < 0:
+        raise ValueError("expected_revision_required")
+    if not isinstance(token, str) or not token:
+        raise ValueError("context_token_required")
+
+
+def _preview_change(ledger, params):
+    """Run the normal validators on a disposable read-only snapshot. Never reserve a write ID."""
+    revision, token = params.get("expected_revision"), params.get("context_token")
+    _require_guards(revision, token)
+    if revision != ledger["revision"] or token != repository.write_token(ledger):
+        raise RequestError("stale_revision", 409, revision=ledger["revision"])
+    target = params.get("target", "record")
+    fields = {k: v for k, v in params.items() if k not in {"target", "expected_revision", "context_token"}}
+    draft = deepcopy(ledger)
+    draft.strict_accounts = draft.preview_only = True
+    draft.background_history = False
+    if target == "record":
+        _only(fields, {"items", "original", "allow_duplicate"})
+        result = _record(ledger.location, draft, target, fields, uuid.uuid4().hex, "preview")
+        # The transaction ID is assigned on commit. Only part IDs are stable before then.
+        for row in result["added"]:
+            row.pop("id", None)
+        return {"saved": False, "rows": result["added"], "batch_totals": result["batch_totals"]}
+    if target == "update":
+        result = _edit(draft, target, fields)
+        return {"saved": False, "rows": [result["updated"]]}
+    if target == "update_account" and "role" in fields:
+        _only(fields, {"id", "role"})
+        return {"saved": False, **_configure(draft, target, fields)}
+    raise ValueError("unsupported_preview")
+
+
 def _preview(ledger, params):
+    if "target" in params or "items" in params:
+        return _preview_change(ledger, params)
     from .continuations import can_save_clear
     from .interpretation import parse_text_transactions
     _only(params, {"text"})
@@ -72,6 +116,9 @@ def _preview(ledger, params):
     text = params.get("text", "")
     if not text.strip():
         raise ValueError("请填写记账内容")
+    draft = work_split_draft(text)
+    if draft:
+        return {"saved": False, "needs_confirmation": True, "can_save_clear": False, "rows": [draft]}
     ledger.strict_accounts = True
     ledger.preview_only = True
     rows = parse_text_transactions(text, ledger=ledger, currency=ledger["currency"], require_amount=False)
@@ -202,7 +249,9 @@ def _edit(ledger, action, params, cli_args=None):
     if not fields or (not cli_args and fields - TX_FIELDS) or {"date", "occurred_at"} <= fields:
         raise ValueError("unsupported_transaction_fields")
     if not cli_args:
-        _strings(params, fields - {"excluded_from_totals", "amount"})
+        _strings(params, fields - {"excluded_from_totals", "amount"} - work_funds.FIELDS)
+    if any(not isinstance(params[key], list) for key in work_funds.FIELDS & fields):
+        raise ValueError("invalid_allocation_list")
     _flags(params, {"excluded_from_totals"})
     if "amount" in params:
         decimal_amount(params["amount"])
@@ -282,14 +331,14 @@ def _configure(ledger, action, params, cli_args=None):
         args = SimpleNamespace(**{**dict.fromkeys(fields), **params})
         args.amount = float(decimal_amount(args.amount))
         return {"budget": mutations.set_budget(ledger, args)}
-    fields = {"id", "name", "type", "opening", "default"}
+    fields = {"id", "name", "type", "opening", "default", "role"}
     if action == "update_account":
         fields.update({"archive", "unarchive"})
         if not _identity(params.get("id")):
             raise ValueError("account_id_required")
     _only(params, fields)
     _flags(params, {"archive", "unarchive", "default"})
-    _strings(params, {"id", "name", "type"})
+    _strings(params, {"id", "name", "type", "role"})
     if "opening" in params:
         params = {**params, "opening": float(decimal_amount(params["opening"]))}
     args = SimpleNamespace(**{**dict.fromkeys(fields), **params})
@@ -368,10 +417,7 @@ def _write(path, ledger, action, body, require_context, cli_args=None):
     revision, token = body.get("expected_revision"), body.get("context_token")
     if (require_context or action != "record" or params.get("allow_duplicate")
             or body.keys() & {"expected_revision", "context_token"}):
-        if type(revision) is not int or revision < 0:
-            raise ValueError("expected_revision_required")
-        if not isinstance(token, str) or not token:
-            raise ValueError("context_token_required")
+        _require_guards(revision, token)
     flag_record = cli_args and action in {"record", "resume"}
     request_hash = repository.fingerprint(mutations.record_input(cli_args) if flag_record
                                           else [action, params, revision, token])

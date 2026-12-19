@@ -1,47 +1,19 @@
 """Read-only work income for a period and custody still held at its close."""
-from collections import Counter, defaultdict
-from datetime import datetime
+from collections import defaultdict
 from decimal import Decimal
 
 from ..domain.metrics import (account_balances, check_currencies, expense_amount, json_numbers,
                               remaining_payment, tx_day)
 from ..domain.money import decimal_amount, money_sum
-from ..domain.sources import source_ids
+from ..domain.work_funds import independent_ids, independent_outflow
 from . import reporting_basis
 from .common import local_today
 from .evidence import latest_observations
 
 
-def _independent_outflow(row, accounts):
-    """Base eligibility only. Matching a specific receipt remains a domain check."""
-    source = accounts.get(row.get("account_id"))
-    if (not source or source.get("archived") or source.get("role", "household") != "household"
-            or row.get("splits") or row.get("advance") or row.get("relation")
-            or row.get("related_transaction_id") or row.get("balance_effect") is False):
-        return False
-    target = accounts.get(row.get("to_account_id"))
-    if not ((row.get("type") == "expense" and not row.get("to_account_id"))
-            or (row.get("type") == "transfer" and target and not target.get("archived")
-                and target.get("role") == "work")):
-        return False
-    try:
-        datetime.fromisoformat(row["occurred_at"])
-        amount = decimal_amount(row["amount"])
-        return amount > 0 and amount == Decimal(str(row["amount"])) == decimal_amount(float(amount))
-    except (KeyError, ValueError, TypeError):
-        return False
-
-
 def outgoing_ids(ledger, visible):
-    """A reference or duplicate outside this page still disqualifies the movement."""
     accounts = {item["id"]: item for item in ledger["accounts"]}
-    candidates = {row["id"]: source_ids(row) for row in visible if _independent_outflow(row, accounts)}
-    if not candidates:
-        return set()
-    rows = ledger["transactions"]
-    referenced = {r["related_transaction_id"] for r in rows if r.get("related_transaction_id")}
-    owners = Counter(key for r in rows for key in source_ids(r)) if any(candidates.values()) else {}
-    return {key for key, refs in candidates.items() if key not in referenced and all(owners[s] == 1 for s in refs)}
+    return independent_ids(ledger["transactions"], (r for r in visible if independent_outflow(r, accounts)))
 
 
 def row_fields(tx, *, outgoing=False):

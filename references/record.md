@@ -20,6 +20,67 @@ Read [bookkeeping-rules.md](bookkeeping-rules.md) for field inference and [habit
 | Official statement or cross-source import | Follow [reconcile-imports.md](reconcile-imports.md) |
 | Correction or deletion | Find the existing row, then update/delete by ID |
 
+## Work transfers
+
+For “5 万里面 3 万是收入，2 万是走账”, an amount-only preview is safe.
+It returns one draft with `needs_confirmation`. It cannot authorize a write.
+
+```json
+{"action":"preview","text":"5 万里面 3 万是收入，2 万是走账"}
+```
+
+Explain “这笔共 50,000 元，其中工作所得 30,000 元，暂未分配，另有 20,000 元代管待转。”
+Check for the original by source ID, amount, time and both accounts. If the
+match is unclear, ask which movement the user means. For a new movement,
+confirm the date and both accounts. Require explicit `role="work"` on the
+source account. Never infer roles or income shares from names or old rows.
+
+With a confirmed new transfer, use the current record context and send one
+item. These examples use synthetic account IDs, versions and tokens.
+
+```json
+{"action":"preview","target":"record","expected_revision":7,"context_token":"v7","original":"5 万里面 3 万是收入，2 万是走账","items":[{"type":"transfer","occurred_at":"2026-12-01T09:30:15+08:00","account":"work","to_account":"family","amount":"50000","splits":[{"id":"earn","kind":"income","amount":"30000"},{"id":"held","kind":"custody","amount":"20000"}]}]}
+```
+
+Check one row, both ends, date, total, parts, revision and token. For an
+authorized save replace `action` with `record`, remove `target` and add a
+unique `operation_id`. Preserve the rest exactly. Check `count=1` and
+`added[0]` for the actual ID. Never use partial saving for a split.
+
+For a matched bank row, preview with `target="update"`, `id`, guards and
+`splits` only. Commit with `action="update"`, the same fields and a new
+operation ID. Check `updated.id`, original time, source reference, both
+accounts and parts. Do not create a second transfer. Only if the user
+explicitly says “本人两万，宝宝一万” would the update look like this.
+
+```json
+{"action":"update","id":"tx-in","operation_id":"allocate-1","expected_revision":8,"context_token":"v8","splits":[{"id":"earn","kind":"income","amount":"20000","member_id":"本人"},{"id":"earn2","kind":"income","amount":"10000","member_id":"宝宝"},{"id":"held","kind":"custody","amount":"20000"}]}
+```
+
+Read `work_funds` and look for a matching actual payment across months.
+Confirm the receiving account paid it, the full timestamp is no earlier than
+the receipt, the pair is absent from `custody_settlements`, and both
+`pending` and `custody_remaining` cover the amount. Use complete, current
+`/api/view` rows. Refresh on missing or stale fields. Preview and commit
+**only the additional link** on the existing payment.
+
+```json
+{"action":"preview","target":"update","id":"tx-out","expected_revision":9,"context_token":"v9","custody_settlements":[{"incoming_id":"tx-in","split_id":"held","amount":"8000"}]}
+```
+
+If the payment really occurred and is missing, preview one `record` item
+with the link instead. Use the actual date and amount, an `expense` for
+a payment to another person or a `transfer` back to a work account.
+
+```json
+{"action":"preview","target":"record","expected_revision":10,"context_token":"v10","items":[{"type":"transfer","account":"family","to_account":"work","occurred_at":"2027-01-04T15:20:00+08:00","amount":"12000","custody_settlements":[{"incoming_id":"tx-in","split_id":"held","amount":"12000"}]}]}
+```
+
+Retry identical writes with their original operation IDs. After each save
+check the returned row and the fresh outstanding amount as of the payment
+date. Undo linked settlements first if an authorized correction requires
+changing an allocation. Never manufacture a payment from a future plan.
+
 ## Record and preview
 
 Pass one JSON object on stdin to `scripts/ledger request`. The examples below

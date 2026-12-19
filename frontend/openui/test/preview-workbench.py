@@ -1,4 +1,4 @@
-"""Run the packaged /app with a fresh synthetic household. No arguments, no existing book."""
+"""Run the packaged /app with a fresh synthetic household. No existing book."""
 import json
 import os
 from pathlib import Path
@@ -78,8 +78,37 @@ def seed(book):
     })
 
 
+def seed_work_funds(book):
+    from ledger_core.services.business import execute
+
+    def submit(action, operation, **fields):
+        view = execute(book, "workbench", {})
+        return execute(book, action, dict(operation_id=operation, expected_revision=view["revision"],
+                                          context_token=view["write_token"], **fields), require_context=True)
+
+    submit("add_account", "work", id="work", name="工行工作卡", type="bank", role="work", opening=50000)
+    submit("add_account", "family", id="family", name="家庭卡", type="bank", opening=0)
+    statement = dict(provider="bank", expected_count=1, expected_total=50000, content=(
+        "occurred_at,type,amount,account,to_account,source_transaction_id\n"
+        "2026-11-01T09:30:15,transfer,50000,work,family,DEMO-ICBC-1101\n"))
+    plan = submit("import", "check", **statement)
+    submit("import", "statement", **statement, apply=True, preview_token=plan["preview_token"])
+    view = execute(book, "workbench", {})
+    row, = view["transactions"]["rows"]
+    parts = [dict(id="earn", kind="income", amount=30000), dict(id="held", kind="custody", amount=20000)]
+    draft = execute(book, "preview", dict(target="update", id=row["id"], splits=parts,
+                                          expected_revision=view["revision"], context_token=view["write_token"]))
+    if draft["saved"] or draft["rows"][0]["sources"][0]["ref"] != "DEMO-ICBC-1101":
+        raise SystemExit("Cannot verify imported transaction")
+    submit("update", "split", id=row["id"], splits=parts)
+    funds = execute(book, "work_funds", {})
+    if (funds["household_balance"], funds["pending"], funds["available"]) != (50000, 20000, 30000):
+        raise SystemExit("Cannot verify demo balances")
+
+
 def main():
-    if len(sys.argv) != 1:
+    work_funds = sys.argv[1:] == ["--work-funds"]
+    if len(sys.argv) != 1 and not work_funds:
         raise SystemExit("This preview only creates a new temporary book")
     with tempfile.TemporaryDirectory(prefix="lazy-ledger-v5-", dir="/tmp") as directory:
         folder = Path(directory).resolve()
@@ -100,11 +129,25 @@ def main():
             return state
 
         verify()
-        seed(book)
+        if work_funds:
+            seed_work_funds(book)
+        else:
+            seed(book)
         state = verify()
         print(json.dumps({"pid": os.getpid(), "profile": state["profile_path"], "git": state["git"]["mode"],
                           "transactions": state["coverage"]["transactions"], "revision": state["revision"]}), flush=True)
-        run_server(book, host="127.0.0.1", port=0)
+        if not work_funds:
+            return run_server(book, host="127.0.0.1", port=0)
+        from threading import Event
+        server = run_server(book, host="127.0.0.1", port=0, block=False)
+        print(f"合成演示 http://127.0.0.1:{server.server_port}/app#work_funds", flush=True)
+        try:
+            Event().wait()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

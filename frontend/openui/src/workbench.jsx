@@ -1,16 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { workbench } from './workbench-api.mjs';
+import { workbench, previewSplits, onFundsPreview, onFundsCommit } from './workbench-api.mjs';
 import { Shell, Overview, useShellRoute } from './v5/shell/index.jsx';
 import { Entries, RecordDialog } from './v5/entries/index.jsx';
-import { Accounts, Budget } from './v5/accounts/index.jsx';
+import { Accounts, Budget, WorkFunds } from './v5/accounts/index.jsx';
 import { Stats, Monthly } from './v5/stats/index.jsx';
 import { More, Checkup, Review } from './v5/more/index.jsx';
 import { AllMonths } from './workbench-panels.jsx';
 import './workbench.css';
 
 const screens = {
-  overview: Overview, entries: Entries, accounts: Accounts, budget: Budget,
+  overview: Overview, entries: Entries, accounts: Accounts, budget: Budget, work_funds: WorkFunds,
   stats: Stats, monthly: Monthly, more: More, checkup: Checkup, review: Review,
 };
 
@@ -30,7 +30,7 @@ function Workbench({ book, error, refresh, refreshKey }) {
   const Page = screens[page];
   const common = {
     ...route, privateMode, onPrivacyChange, refreshKey, onChanged: refresh,
-    onRecord: () => setRecording(true),
+    onRecord: () => setRecording(true), previewSplits, onFundsPreview, onFundsCommit,
   };
   return <Shell {...common} months={book.months} onRefresh={refresh}
     data={firstVisit && !refreshKey ? book : undefined}>

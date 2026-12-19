@@ -72,7 +72,7 @@ body and pass a path ID only in the URL. Results and errors are top-level object
 | Action | HTTP | Fields and result |
 |---|---|---|
 | `workbench` | GET /api/view | Paginated page data, pending entries and the guards. Reuse rows only with matching `X-Ledger-Version` and `rows_month`. |
-| `preview` | POST /api/record/preview | Read-only `text` preview. Check `rows`, `needs_account` per row and `can_save_clear`. |
+| `preview` | POST /api/record/preview | Use `text` for a draft. For a [structured preview](record.md#work-transfers) send `target` (`record`, `update` or `update_account` for role), version guards and proposed fields including any target ID. Omit `operation_id`. Check `saved=false`, version and returned `rows` or `account`. |
 | `record` | POST /api/record | `items` and optional `original`, or `text`. Returns `added`, `count`, `batch_totals` and affected `balances`. |
 | `resume` | POST /api/record/resume | `resume_operation` is the prior receipt ID. Use one-based `answers` and/or `corrections`. Check `pending`, `corrected`, `skipped_lines` and `saved_lines`. |
 | `update` | PATCH /api/transactions/{id} | Supply the guards and just the changed fields. Send `id` locally. The protected response has `updated` and `balances`. |
@@ -84,9 +84,10 @@ body and pass a path ID only in the URL. Results and errors are top-level object
 | `delete_budget`, `delete_rule` | DELETE /api/budgets/{id} or /api/rules/{id} | Requires `confirm=true` and the current guards. |
 | `set_category` | POST /api/categories or PATCH /api/categories/{old_name} | Use `name`, optional `parent` and `icon`. Supply the old name as `id` in a local rename. |
 | `bill`, `save_bill` | GET /api/bill or POST /api/bills | `month` selects a report. Send `body` and optional `title` to save an authorized letter. |
-| `add_account`, `update_account` | POST /api/accounts or PATCH /api/accounts/{id} | Use existing account fields. Only set `default` on explicit instruction. |
+| `add_account`, `update_account` | POST /api/accounts or PATCH /api/accounts/{id} | Use existing account fields and optional explicit `role` (`work` or `household`). Only set `default` on explicit instruction. |
 | `transactions` | GET /api/transactions | Filter by `period`, `category`, `keyword` or `id`. The result includes `rows`, `total`, `page`, `pages` and `page_size`. |
 | `accounts` | GET /api/accounts | `accounts`, positive liabilities and assets in `totals`, `totals.net_assets` and `unknown_openings`. |
+| `work_funds` | GET /api/work-funds | Optional `month` and inclusive `as_of` select income and closing balances. Read `work_accounts`, `by_income_member`, `custody`, `pending`, `household_balance` and `available`. |
 | `summary` | GET /api/summary | `month=YYYY-MM&compare=1&yoy=1` returns `totals`, `comparison` and `yoy`. Percent changes use 10 for 10%. Null means no valid comparison. Use the returned period boundaries. Legacy-only HTTP parameters keep the original response with insights. |
 | `group` | POST /api/group | Read-only grouping with `query`, `include`, `exclude` and period filters. |
 | `checkup`, `month_check` | GET /api/checkup or /api/month-check | Basic check by default. Use `deep=1` for deeper checks or `details=1` for expanded evidence. |

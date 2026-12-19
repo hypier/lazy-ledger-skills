@@ -1,12 +1,14 @@
 import React, { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { workbench, projection } from '../../workbench-api.mjs';
 import { displayMoney, currencySymbol } from '../../money-display.mjs';
+import { FundsOverview } from '../accounts/index.jsx';
 import './shell.css';
 
 const pages = {
   overview: ['总览', '家庭财务总览', 'overview'],
   entries: ['流水', '流水明细', 'transactions'],
   accounts: ['账户', '资金账户', 'accounts'],
+  work_funds: ['工作资金', '工作资金', 'work_funds'],
   budget: ['预算', '家庭预算', 'budget'],
   stats: ['统计', '统计分析', 'reports'],
   more: ['更多', '更多', 'more'],
@@ -246,7 +248,7 @@ export function Shell({ page, title, month, singleMonth, filters, navigate, onMo
   const [knownMonths, setKnownMonths] = useState([]);
   const main = useRef(null);
   const previous = useRef(page);
-  const active = page === 'monthly' ? 'stats' : usesScope(page) ? 'more' : page;
+  const active = page === 'work_funds' ? 'accounts' : page === 'monthly' ? 'stats' : usesScope(page) ? 'more' : page;
   const all = month === 'all' || (usesScope(page) && filters?.scope === 'all');
   function chooseMonth(value) {
     if (page === 'overview' && value === 'all') {
@@ -702,6 +704,7 @@ export function Overview({ data, month, refreshKey, navigate, privateMode, onPri
       <button type="button" onClick={retry}>重新载入</button>
     </p>}
     <Summary {...props} />
+    <FundsOverview {...props} />
     <div className="v5-split v5-analysis"><Trend {...props} /><Categories {...props} /></div>
     <div className="v5-split v5-bottom"><Budget {...props} /><Pending {...props} /></div>
   </div>;

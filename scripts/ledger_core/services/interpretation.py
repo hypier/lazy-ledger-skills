@@ -1,6 +1,8 @@
 """Natural-language event interpretation; no persistence."""
 import re
 from datetime import datetime
+from decimal import Decimal
+from ledger_core.domain import work_funds
 from ledger_core.domain.model import default_currency
 from ledger_core.domain.money import decimal_amount
 from ledger_core.domain.metrics import tx_day, compact_candidate
@@ -496,11 +498,36 @@ def parse_text_transaction(text, ledger=None, currency="CNY", source="text", con
         return proposal
 
 
+def work_split_draft(text):
+    """An amount-only explanation is one incomplete transfer, never three cash events."""
+    if not re.search(r"走账|代管(?!费)|待转款", text):
+        return None
+    phrase = re.sub(r"\s+", "", text)
+    amount = r"(\d+(?:\.\d+)?)(万?)元?"
+    match = re.fullmatch(amount + r"(?:里面|其中)" + amount + r"(?:是)?(?:工作所得|收入)[，,、]?"
+                         + amount + r"(?:是)?(?:走账|代管|待转款)[。.]?", phrase)
+    if not match:
+        if re.search(r"里面|其中|拆分|收入|工作所得", phrase) and len(re.findall(r"\d+", phrase)) > 1:
+            raise ValueError("请用一笔转账填写账户、时间和拆分明细，或在已有原单上拆分。")
+        return None
+    values = match.groups()
+    total, income, custody = (Decimal(x) * (10000 if unit else 1) for x, unit in zip(values[::2], values[1::2]))
+    draft = {"type": "transfer", "amount": total, "splits": [
+        {"id": "income", "kind": "income", "amount": income},
+        {"id": "custody", "kind": "custody", "amount": custody},
+    ]}
+    work_funds.checked_splits(draft)
+    work_funds.normalize(draft, {})
+    return {**draft, "amount": float(total), "needs_account": True, "needs_confirmation": True}
+
+
 def parse_text_transactions(text, ledger=None, currency="CNY", source="text", *, require_amount=True):
     raw_text = (text or "").strip()
     if not raw_text:
         raise SystemExit("Text is required")
     aliased = apply_aliases_to_text(ledger, raw_text)
+    if work_split_draft(aliased):
+        raise ValueError("请先确认原单或转账两端和时间，再使用拆分明细。")
     stacked = try_parse_stacked_rows(aliased)
     if stacked:
         items = stacked

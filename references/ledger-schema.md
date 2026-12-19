@@ -37,7 +37,17 @@ state. It is excluded from consumption to avoid double counting. Legacy
 written-off rows without the new link retain their original-date behavior;
 migration does not fabricate a historical writeoff date.
 
-`counts_as` is the common membership rule for summaries, budgets and insights.
+An account can explicitly carry `role` of `work` or `household`. Omission
+retains household treatment. A work-to-household transfer may have
+`splits` with unique stable `id`, `kind` of `income` or `custody`, and positive
+cent-exact `amount`. Their sum must equal the transfer. Only income may have
+an explicit string `member_id`. Missing values are omitted and shown as
+`未分配`, independent of the original `x_member`. Only the outgoing row
+stores `custody_settlements` with `incoming_id`, `split_id` and `amount`.
+Read all links, append just new links. Never backfill these optional fields.
+
+`counts_as` provides the ordinary membership rule. Work allocations use
+`expense_amount` and income evidence for the actual contributions.
 Decimal arithmetic is rounded at the numeric JSON boundary. Account totals are
 lifetime flows; period totals describe only the requested period. Do not equate
 a partial ledger's net flow with actual available cash.

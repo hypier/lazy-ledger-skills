@@ -19,7 +19,7 @@ Store a positive `amount`; reports apply direction from `type`.
 - `expense`: spending.
 - `income`: salary, interest, side income, reimbursement received.
 - `refund`: money returned from an earlier expense.
-- `transfer`: movement between the user's own accounts; excluded from income and expense.
+- `transfer`: movement between accounts. Ordinary household transfers have no income or expense effect.
 
 Keep a fully refunded purchase as one `expense` plus one `refund`.
 
@@ -130,9 +130,9 @@ For imported data, do not rely on this heuristic alone. Authoritative source IDs
 
 ## Summary Math
 
-- Expense total: rows for which the core `counts_as(row, "expense")` is true; advances and exclusions are not ordinary consumption.
-- Income total: rows for which `counts_as(row, "income")` is true; advance repayments are not earnings.
+- Use `expense_amount` for consumption and budgets. Only the portion outside custody settlement can count as spending.
+- Use the service income evidence, including confirmed reporting adjustments and explicit work income parts. Advance repayments do not earn income.
 - Refund total: `refund` only.
 - Net: income + refund - expense.
-- Transfers are listed but excluded from income/expense.
+- A [split work transfer](record.md#work-transfers) moves the total once. Only its income parts contribute to earnings. Outstanding custody held in household accounts reduces the household-owned net figure once.
 - Always name the date range and compare against an equal previous period.

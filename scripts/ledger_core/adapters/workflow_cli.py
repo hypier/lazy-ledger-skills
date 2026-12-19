@@ -89,7 +89,7 @@ def dispatch(args):
         if args.command == "report" and args.action in {"ui-spec", "data", "compose", "validate", "watch"}:
             generation_dispatch(args)
             return
-        if args.command in {"checkup", "group", "month-check"}:
+        if args.command in {"checkup", "group", "month-check", "work-funds"}:
             from ..services import business
             params = {k: v for k, v in vars(args).items()
                       if k not in {"command", "ledger", "func", "json"} and v is not None}
@@ -155,6 +155,11 @@ def add_commands(sub):
         parser.add_argument("--ledger", required=True)
         parser.set_defaults(func=dispatch)
         return parser
+
+    p = leaf(sub, "work-funds", "Show work income, outstanding custody and household funds")
+    p.add_argument("--as-of", help="Inclusive YYYY-MM-DD")
+    p.add_argument("--month", help="Income month YYYY-MM")
+    p.add_argument("--json", action="store_true", help="JSON is the default output")
 
     for name, help_text in (
         ("checkup", "Rank unresolved findings with evidence (read only)"),

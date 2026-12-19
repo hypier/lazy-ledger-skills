@@ -54,6 +54,13 @@ def add_filter_flags(parser, *, limit=None, json_flag=False, compare=False):
     if limit is not None:
         parser.add_argument("--limit", type=int, default=limit)
 
+def allocation_list(value):
+    rows = json.loads(value)
+    if not isinstance(rows, list):
+        raise argparse.ArgumentTypeError("Expected a JSON list")
+    return rows
+
+
 def request_command(args):
     from ledger_core.services.business import execute, RequestError
     try:
@@ -133,6 +140,11 @@ def build_parser():
     p_update.add_argument("--ledger", required=True)
     p_update.add_argument("--id", required=True)
     add_common_tx_flags(p_update)
+    p_update.add_argument("--operation-id")
+    p_update.add_argument("--expected-revision", type=int)
+    p_update.add_argument("--context-token")
+    p_update.add_argument("--splits", type=allocation_list, help="Replace the work transfer allocation list")
+    p_update.add_argument("--custody-settlements", type=allocation_list, help="Append new custody links only")
     p_update.set_defaults(func=commands.update_command)
 
     p_delete = sub.add_parser("delete", help="Delete one transaction by id")
@@ -297,6 +309,7 @@ def build_parser():
     p_acc_add.add_argument("--ledger", required=True)
     p_acc_add.add_argument("--name", required=True)
     p_acc_add.add_argument("--type", required=True, choices=sorted(vocabulary.VALID_ACCOUNT_TYPES))
+    p_acc_add.add_argument("--role", choices=("household", "work"))
     p_acc_add.add_argument("--opening", default=None)
     p_acc_add.add_argument("--id", default=None)
     p_acc_add.add_argument("--default", action="store_true")
@@ -306,6 +319,7 @@ def build_parser():
     p_acc_update.add_argument("--id", required=True)
     p_acc_update.add_argument("--name", default=None)
     p_acc_update.add_argument("--type", default=None, choices=sorted(vocabulary.VALID_ACCOUNT_TYPES))
+    p_acc_update.add_argument("--role", choices=("household", "work"))
     p_acc_update.add_argument("--opening", default=None)
     p_acc_update.add_argument("--archive", action="store_true")
     p_acc_update.add_argument("--unarchive", action="store_true")

@@ -2,6 +2,13 @@
 
 Use this workflow for official WeChat/Alipay exports, bank statements, credit-card statements, or any request to check duplicates across sources. For long screenshots, use [image-batch-import.md](image-batch-import.md) to produce the reviewed rows, then apply the matching model below.
 
+For an imported work transfer retain one source transaction ID and one
+cash row with its original accounts and timestamp. After reconciling, use
+the [work transfer update](record.md#work-transfers) on that ID. Preserve
+the same source reference on reimport and verify the disposition is
+`existing`. Never expand the statement into separate income or custody
+rows, infer historical shares, or re-record existing outgoing payments.
+
 ## Built-in plan and commit
 
 Start with `context --task import`. For supported WeChat/Alipay CSV exports or

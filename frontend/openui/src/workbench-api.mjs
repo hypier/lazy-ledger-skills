@@ -45,6 +45,39 @@ export function analysis(name, params) {
 export const bill = (month, signal) => request('bill?' + new URLSearchParams({ month }), { signal });
 export const preview = text => request('record/preview', { method: 'POST', body: { text } });
 
+export function previewSplits({ kind, row }, body) {
+  return request('record/preview', { method: 'POST', body: kind === 'edit'
+    ? { ...body, target: 'update', id: row.id } : { ...body, target: 'record' } });
+}
+
+export function onFundsPreview({ action, operation_id, ...fields }) {
+  return request('record/preview', { method: 'POST', body: { ...fields, target: action } });
+}
+
+export async function onFundsCommit({ action, id, ...body }, previewResult) {
+  if (previewResult?.saved !== false || previewResult.revision !== body.expected_revision ||
+      previewResult.write_token !== body.context_token) {
+    throw Object.assign(new Error(messages.stale_revision), { code: 'stale_revision' });
+  }
+  if (action === 'update_account' && id && previewResult.account?.id === id &&
+      previewResult.account.role === body.role) {
+    return request('accounts/' + encodeURIComponent(id), { method: 'PATCH', body });
+  }
+  if (action === 'record' || (action === 'update' && id)) {
+    const receipt = await write(action === 'record' ? { kind: 'new' } : { kind: 'edit', row: { id } }, body);
+    const actual = action === 'record' ? receipt.added[0] : receipt.updated;
+    const expected = previewResult.rows?.[0];
+    const links = expected?.custody_settlements;
+    if (links?.length && actual?.occurred_at === expected.occurred_at &&
+        actual.custody_settlements?.length === links.length &&
+        links.every(({ incoming_id, split_id, amount }, index) => {
+          const link = actual.custody_settlements[index];
+          return link?.incoming_id === incoming_id && link.split_id === split_id && link.amount === amount;
+        })) return receipt;
+  }
+  throw new Error('未能核实操作回执，请刷新账本后核对。');
+}
+
 export async function projection(name, data, signal) {
   const path = name === 'accounts' ? 'accounts' :
     'summary?' + new URLSearchParams({ month: data.month, compare: '1', yoy: '1' });

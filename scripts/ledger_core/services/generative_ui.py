@@ -7,8 +7,7 @@ import json
 from pathlib import Path
 
 from ..domain.money import decimal_amount
-from ..domain.metrics import summarize
-from ..domain.semantics import counts_as
+from ..domain.metrics import expense_amount, summarize
 
 ASSETS = Path(__file__).resolve().parents[3] / "assets" / "openui"
 LABELS = {"totals.income": "已记录收入", "totals.expense": "已记录支出",
@@ -154,10 +153,17 @@ def project(report, layout=None, *, refs=None):
             datasets[ref] = [{**{k: r.get(k) for k in ("id", "month", "category", "pct", "over")},
                               **{k: money(r[k]) for k in ("limit", "spent", "remaining")}}
                              for r in report["metrics"][ref]]
-        elif ref in {"transactions", "income_transactions", "expense_transactions"}:
-            kind_filter = ref.split("_")[0]
-            datasets[ref] = [transaction(r) for r in report["transactions"]
-                             if ref == "transactions" or counts_as(r, kind_filter)]
+        elif ref == "transactions":
+            datasets[ref] = [transaction(r) for r in report["transactions"]]
+        elif ref == "expense_transactions":
+            datasets[ref] = [transaction({**r, "amount": amount}) for r in report["transactions"]
+                             if (amount := expense_amount(r)) is not None]
+        elif ref == "income_transactions":
+            from .workbench import income_evidence
+            rows = report["transactions"]
+            evidence = income_evidence(report["metrics"], rows)
+            datasets[ref] = [transaction({**r, "amount": evidence[r["id"]]["contribution"]})
+                             for r in rows if r["id"] in evidence]
     if kind == "import":
         coverage = {"ready_at_prepare": report["import"]["import_summary"]["ready"],
                     "notice": "导入计划快照，尚未执行；可提交状态仅代表准备时，提交前仍需检查版本与待复核项。"}

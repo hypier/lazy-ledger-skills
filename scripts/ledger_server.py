@@ -34,7 +34,7 @@ WORKBENCH_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self' 'un
                     "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
                     "form-action 'none'; frame-ancestors 'none'")
 BUSINESS_GET = {"/api/" + action.replace("_", "-"): action for action in
-                ("accounts", "transactions", "checkup", "month_check", "overview", "todos", "rules", "bill", "habits")}
+                ("accounts", "transactions", "work_funds", "checkup", "month_check", "overview", "todos", "rules", "bill", "habits")}
 BUSINESS_GET.update({"/api/view": "workbench", "/api/workbench": "workbench"})
 BUSINESS_POST = {"/api/record": "record", "/api/record/resume": "resume", "/api/undo": "undo",
                  "/api/record/preview": "preview", "/api/group": "group", "/api/import": "import",

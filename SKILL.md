@@ -41,8 +41,8 @@ may complete an already-authorized correction; keep its original scope.
 ## Use one local request for ordinary tasks
 
 When the selected ledger is already known, send the authorized events as one
-JSON object to `scripts/ledger request` on stdin. Use `action="preview"` for a non-writing text preview. The same service handles
-`transactions`, `accounts`, `summary`, `set_budget`, `group`, `month_check` and `checkup`.
+JSON object to `scripts/ledger request` on stdin. Use `action="preview"` for a read-only text or structured preview. The same service handles
+`transactions`, `accounts`, `work_funds`, `summary`, `set_budget`, `group`, `month_check` and `checkup`.
 Use `checkup` for all routine diagnostics. Start with the basic scan, add
 `details=true` for evidence and `deep=true` for structure and historical trends.
 Inspect `integrity` and `analysis_skipped` before relying on totals. It loads the selected
@@ -137,7 +137,11 @@ All roles share [ledger-schema.md](references/ledger-schema.md),
 - Amounts use decimal arithmetic rounded to two places. This release supports
   one currency per ledger and no exchange-rate conversion; do not aggregate
   mixed currencies or invent conversion rates.
-- Transfers and credit-card repayments are account movements. Open advances
+- For “5 万里面 3 万是收入，2 万是走账” follow [work transfers](references/record.md).
+  Preview one transfer or edit the matched original. Use only confirmed work
+  accounts and explicit member shares. Leave unknown income shares unassigned.
+  Link custody to actual payments. Never save totals and parts as separate rows.
+- Ordinary transfers and credit-card repayments are account movements. Open advances
   are receivables, not consumption; returning an advance is not new earnings.
   Automatic settlement needs explicit repayment language plus a unique match.
   Use `advance settle --id ... --by ...` for an explicit partial/full allocation.
