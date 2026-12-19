@@ -3,7 +3,6 @@
 Never use repository.load here. Even a legacy read-only load can lock or
 recover the source. No path in a JSON document is interpreted as a filename.
 """
-import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -13,6 +12,38 @@ from tools.v2_evidence import raw_evidence, statements
 from tools.v2_source import (DIGEST, OBSERVED, TIMESTAMP, Rejected, Source, canonical, cents, checked_input, day,
                              decode, evidence_time, flag, read_package, read_verified, refs, require, text, timestamp,
                              validate_book)
+
+
+def absent(path):
+    # Do not treat a missing permission, unreadable file or dangling link as absence.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def companions(folder, snapshot, profile, runtime):
+    require(absent(folder) or folder.is_dir() and folder.resolve() == folder, "runtime_directory", "unsafe_path")
+    require(absent(folder / "pending.json"), "pending")
+    document = folder / "user-profile.md"
+    if snapshot["profile_sha256"] is None:
+        require(absent(document), "profile_present", "control_mismatch")
+        settings = profile.empty_profile()
+    else:
+        raw = read_verified(document, snapshot["profile_sha256"], "profile")
+        markdown = raw.decode("utf-8").replace("\r\n", "\n")
+        blocks = profile.BLOCK.findall(markdown)
+        require(len(blocks) == markdown.count(profile.START) == markdown.count(profile.END) == 1, "profile_block")
+        settings = profile.validate(decode(blocks[0]))
+    config = folder / "runtime.json"
+    if snapshot["runtime_sha256"] is None:
+        require(absent(config), "runtime_present", "control_mismatch")
+        capabilities = runtime.initial(2)
+    else:
+        raw = read_verified(config, snapshot["runtime_sha256"], "runtime")
+        capabilities = runtime.validate(decode(raw.decode("utf-8")), 2)
+    return settings, capabilities
 
 
 def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
@@ -33,15 +64,7 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
 
     profile, runtime = old[3:]
     folder = profile.runtime_dir(Path(path))
-    require(folder.is_dir() and folder.resolve() == folder, "runtime_directory", "unsafe_path")
-    require(not os.path.lexists(folder / "pending.json"), "pending")
-    raw = read_verified(folder / "user-profile.md", snapshot["profile_sha256"], "profile")
-    document = raw.decode("utf-8").replace("\r\n", "\n")
-    blocks = profile.BLOCK.findall(document)
-    require(len(blocks) == document.count(profile.START) == document.count(profile.END) == 1, "profile_block")
-    settings = profile.validate(decode(blocks[0]))
-    raw = read_verified(folder / "runtime.json", snapshot["runtime_sha256"], "runtime")
-    capabilities = runtime.validate(decode(raw.decode("utf-8")), 2)
+    settings, capabilities = companions(folder, snapshot, profile, runtime)
     history = {}
     changes = book.get("changes")
     if isinstance(changes, dict):
@@ -325,7 +348,7 @@ def validate_statements(source):
                 continue
             digest, line = evidence["file_hash"], evidence["row"]
             if digest not in entries:
-                require(evidence.get("raw"), "unbound_statement", "invalid_reference", row=index)
+                # An isolated v2 file locator proves identity, not a complete import batch.
                 source.receipt["coverage"]["unbatched_rows"] += 1
                 continue
             item = by_line.get((digest, line))

@@ -1,8 +1,53 @@
-# V2 离线合成验收
+# V2 离线迁移与验收
 
-只在当前开发树和专用临时根运行。需要本地 Git 对象 `24e434b23d48e7820399e3696805aece0744e465`。旧版计算从该对象提取 Python 代码到临时目录，禁用缺对象时的远端获取。工具不随日常程序发行。没有真实材料入口、切换或覆盖命令。
+只在当前开发树和专用临时根运行。需要本地 Git 对象 `24e434b23d48e7820399e3696805aece0744e465`。旧版计算从该对象提取 Python 代码到临时目录，禁用缺对象时的远端获取。工具不随日常程序发行。原生入口只读显式指定的隔离快照，没有默认发现、同步、切换或覆盖命令。
 
-## 复跑
+## 原生旧账入口
+
+用隔离的只读源目录和独立私有临时根。使用物理绝对路径，禁用网络和同步。所有输入文件须为普通单链接文件，不能经符号链接。下面的 `L` 为原生旧账 JSON 路径，`M` 为独立确认清单 JSON 路径，`H`、`MH` 分别为两者预先核准的原始字节 SHA-256 小写十六进制。`T` 为私有可写临时目录，`D` 为其中尚不存在的候选库。示例使用 Bash 或 zsh。
+
+```sh
+src=(--ledger "$L" --sha256 "$H" --manifest "$M" --manifest-sha256 "$MH")
+python3 -IB tools/migrate_v2.py "${src[@]}" --preflight --scratch "$T"
+python3 -IB tools/migrate_v2.py "${src[@]}" --database "$D"
+python3 -IB tools/check_v2.py   "${src[@]}" --database "$D" --scratch "$T"
+```
+
+逐步执行，任一步非零即停止。预检只在内存转换并与旧侧逐项比较，未调用写内核。正式迁移使用内核验证和私有暂存，成功才发布无覆盖的新库。最后单独验收七视图、九表和恢复。验收失败须隔离原候选，工具不会删除或覆盖已存在的文件。程序调用为 `migrate_v2.migrate(L, H, D, manifest=M, manifest_sha256=MH)`、`check_v2.oracle(L, H, T, manifest=M, manifest_sha256=MH)` 和 `check_v2.verify(L, H, D, T, manifest=M, manifest_sha256=MH)`。单独调用 oracle 不读取候选库。
+
+### 快照和确认清单
+
+直接传旧版 `lazy-ledger-docs`、`store_version=1`、`schema_version=2` 的原始主文件。禁止改标签或包装成测试包。主文件名为 `book.json` 时，配套目录是同级 `book-runtime/`，只检查 `pending.json` 是否存在、读取 `user-profile.md` 的唯一标记区块、`runtime.json` 和主文件声明的 `change-history/<SHA256>.json`。发现待恢复事务即拒绝。内嵌历史直接按主账摘要绑定，不启用旧版加载器、扩展、锁、恢复或历史同步。
+
+确认清单是单独的 UTF-8 JSON，结构示例如下。摘要占位符需替换为核准值。完整合成输入的生成逻辑见 `tests/test_sqlite_migration_native.py` 的 `example`。
+
+```json
+{
+  "version": 1,
+  "snapshot": {
+    "source_commit": "24e434b23d48e7820399e3696805aece0744e465",
+    "ledger_id": "old-book", "revision": 1,
+    "ledger_sha256": "<H>", "profile_sha256": "<profile digest>", "runtime_sha256": "<runtime digest>"
+  },
+  "book_id": "candidate", "tz": "Asia/Shanghai",
+  "confirmed": {
+    "accounts": {"H": {"role": "household", "owner_id": null}},
+    "members": {}, "member_ids": {}, "rows": {}, "work_sources": {}
+  }
+}
+```
+
+- 清单摘要绑定来源版本、同一快照的旧账 ID、修订、各材料摘要、新账 ID、账本时区和逐项确认。新旧 ID 须不同。摘要证明字节一致，来源真实性依赖独立核准的清单。工具不替操作者作确认。主文件和清单不接受重复键。
+- 若经核准的旧快照原本就没有档案或运行清单，分别将 profile_sha256 或 runtime_sha256 显式写为 null。工具会验证对应文件确实不存在并使用固定旧版对该情形的内存默认值，不生成文件。已登记摘要的文件缺失、文件存在却标为 null、缺已引用的历史分片均拒绝。没有旧导入批次的独立文件行可只保留凭证，单列为 unbatched_rows，不宣称整份账单完整。
+- `confirmed` 沿用下文各项语义。全量账户须列出角色和持有人，空值表示没有已确认的持有人。历史改名只认经核实的同一账户 ID 的前后像或 `account_aliases[旧名称] = 账户ID`。仅在缺失时用 `original_ids[退款ID] = 原支出ID` 补确证的原单。与原值或来源行明确关系冲突即拒绝。普通合并只处理经确认的卡支出和平台主单，未提供合并时保留原交易。
+- 只有日期的原始凭证保持日期精度。来源行须匹配金额与标识，平台消费和卡入账并存时不用卡入账时刻替代消费时刻。缺少明确来源的中午、午夜、整分钟等用 `rows[旧单ID].time` 给出有据的原始 ISO 值。无时差的时间按清单的账本时区解释，不支持冲突的来源时区、歧义本地时刻或推算日期。
+- 余额范围从已确认的 `account`、`scopes` 或 `observations["i:j"]` 获取，i 是 imports 从 1 起的序号，j 为该批 observations 从 1 起的序号。示例 `{"3:1":{"confirmed_cash_balance":["H"]}}`。若两种金额并存，须分别列明 `reported_balance`、`confirmed_cash_balance` 的实际账户集合。同范围同日多次记录必须能由原始 recorded_at 唯一排序。
+- `issuer_domains` 给银行和信用卡凭证逐单绑定发行方，不能拿付款户推定。normalized 与 csv 的通用号不建强号，仅文件摘要与正行号识别重放。每个原始文件行只能有一个主单。已登记的批次须有文件摘要、来源、笔数、金额、覆盖期和可复核的逐行去向。逐行证据可来自旧 reconciliation 或 dispositions。若缺逐行去向，须有独立核实的 `confirmed.statements[文件摘要]` 列表，每项含 line、state 和可选的旧单 id。不能从笔数相等推出全部为 new。
+- 需要原件补核时，`snapshot.statement_sha256` 列出已登记批次的原文件摘要，原始字节放在确认清单同级 `statements/<SHA256>`。仅用固定旧版解析器读取已验摘要的字节。候选方向、金额等须有原始证据，不能从新分类反推。取消行按旧控制数计入，不生成新交易。工具不推测缺失的原件行、未知处置或发行方。
+- 旧侧从固定 Git 对象和原档案直接复算，`oracle(...)["receipt"]["original_v2"]` 保留原始笔数、旧账户余额、逐月旧口径与预算、工作款链及旧可用余额。basis、corrections 和 statements 分列确认影响与目标口径。回执及 Python 返回值包含私有业务信息，禁止直接打印。命令行只输出计数和固定错误码。
+- 预检可返回 `checks` 分项计数和 `coverage` 已识别批次、材料齐全批次、可定位行及已过基础核验的流水数。身份、摘要或结构失败会先停止。常见检查包括 `snapshot`、`source_identity`、`profile_digest`、`history_binding`、`statement_dispositions`、`statement_evidence`、`row_owner`、`time_evidence`、`source_time_conflict`、`issuer`、`refund_original`、`work_source`、`scope_accounts`。覆盖计数不能代替完整验收。
+
+## 合成复跑
 
 在仓库根目录使用独立子 shell，先设置临时根。macOS 用物理路径避开 `/tmp` 的符号链接。
 

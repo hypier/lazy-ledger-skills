@@ -216,6 +216,37 @@ class NativeMigration(unittest.TestCase):
         want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
         self.assertEqual(want["observations"], [('["group",["H","W"]]', "2032-01-31", n) for n in (12000, 11000)])
 
+    def test_absence_must_be_sealed_and_cannot_hide_present_files(self):
+        # The pinned loader uses its empty defaults only if these records
+        # genuinely never existed in the sealed snapshot.
+        seal = self.seal["snapshot"]
+        seal.update(runtime_sha256=None, profile_sha256=None)
+        self.reject("profile_present")
+        (self.folder / "user-profile.md").unlink()
+        self.reject("runtime_present")
+        (self.folder / "runtime.json").unlink()
+        self.book["changes"] = []
+        self.update()
+        self.assertTrue(self.cli(False, "--preflight")["ok"])
+        self.assertTrue(self.cli()["ok"])
+        self.assertTrue(self.cli(True)["ok"])
+        self.assertFalse((self.folder / "user-profile.md").exists())
+        self.assertFalse((self.folder / "runtime.json").exists())
+
+    def test_unbatched_provenance_does_not_require_optional_raw_cells(self):
+        sale = self.book["transactions"][0]
+        sale["sources"][0].pop("raw")
+        self.book["imports"].pop(0)
+        self.facts["observations"] = {"2:1": {"confirmed_cash_balance": ["H"]}}
+        self.update()
+        ready = self.cli(False, "--preflight")
+        self.assertTrue(ready["ok"], ready)
+        self.assertEqual(ready["coverage"]["unbatched_rows"], 1)
+        want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        self.assertEqual(want["refs"]["wechat", "0001"], "sale")
+        self.assertEqual(want["cash"]["sale"]["precision"], 3)
+        self.assertEqual(len(want["receipt"]["imports"]), 1)
+
     def test_materials_identity_digest_and_redaction(self):
         snapshot = self.seal["snapshot"]
         for field, other, check in (("source_commit", "0" * 40, "snapshot"),
