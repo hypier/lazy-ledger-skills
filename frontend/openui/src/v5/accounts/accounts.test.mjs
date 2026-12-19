@@ -19,7 +19,7 @@ before(async () => {
         import {createRoot} from 'react-dom/client';
         import {Accounts, Budget} from './index.jsx';
         function App() {
-          const [month, setMonth] = useState('2026-11');
+          const [month, setMonth] = useState(window.initialMonth || '2026-11');
           const [hidden, hide] = useState(false);
           const [version, refresh] = useState(0);
           const [filters, setFilters] = useState(window.initialFilters);
@@ -70,8 +70,8 @@ async function narrow(page, width = 390) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 }
 
-async function setup(t) {
-  const book = await startWorkbench();
+async function setup(t, options) {
+  const book = await startWorkbench(options);
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, timezoneId: 'Asia/Shanghai' });
   const errors = [];
   t.after(async () => {
@@ -230,6 +230,119 @@ async function seed(page, book, resource, body) {
   } });
   assert.equal(reply.status(), 200);
 }
+
+// A currency string can span three lines even when the page has no overflow.
+function measureMoney() {
+  const root = document.querySelector('.v5-finance');
+  const nodes = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const errors = [];
+  const range = document.createRange();
+  let count = 0;
+  for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+    for (const match of node.data.matchAll(/[-−+]?¥[\d,]+\.\d{2}/g)) {
+      const element = node.parentElement;
+      if (element.closest('details:not([open])')) continue;
+      const cell = element.closest('td, dd, strong.fa-available, button, .fa-inline, .fa-spent, li, .fa-line, .fa-hero');
+      const bounds = cell.getBoundingClientRect();
+      const start = match.index, end = start + match[0].length;
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      const box = range.getBoundingClientRect();
+      range.setEnd(node, start + 1);
+      const first = range.getBoundingClientRect();
+      range.setEnd(node, end);
+      range.setStart(node, end - 1);
+      const dy = Math.abs(range.getBoundingClientRect().top - first.top);
+      const style = getComputedStyle(cell);
+      const spill = Math.max(0, bounds.left + parseFloat(style.paddingLeft) - box.left,
+        box.right + parseFloat(style.paddingRight) - bounds.right, -box.left, box.right - innerWidth);
+      const size = parseFloat(getComputedStyle(element).fontSize);
+      if (dy > 0.5 || spill > 1 || !box.width || size < 14) errors.push({ value: match[0], dy, spill, size });
+      count++;
+    }
+  }
+  if (document.documentElement.scrollWidth > innerWidth) errors.push('page overflow');
+  return { count, errors };
+}
+
+for (const [sample, expense, total, bank, over] of [
+  ['six', 987654.32, '-¥843,858.84', '-¥878,858.96', '¥965,153.40'],
+  ['million', 1234567.89, '-¥1,090,772.41', '-¥1,125,772.53', '¥1,212,066.97'],
+  ['extended', 12345678.98, '-¥12,201,883.50', '-¥12,236,883.62', '¥12,323,178.06'],
+]) {
+  test(`money stays intact across account and budget breakpoints (${sample})`, async t => {
+    const { page, book, open } = await setup(t, { empty: true });
+    await page.clock.setFixedTime(new Date('2026-12-19T01:00:00Z'));
+    await page.addInitScript(() => { window.initialMonth = '2026-12'; });
+    const account = 'acc_bank';
+    await seed(page, book, 'record', { items: [
+      { account, date: '2026-12-11', type: 'income', category: '收入', amount: 142560.92 },
+      { account, date: '2026-12-12', type: 'expense', merchant: '很长的合成商户名称'.repeat(8), category: '外食', amount: expense },
+      { account, date: '2026-12-13', type: 'refund', category: '外食', amount: 1234.56 },
+      { account, date: '2026-12-14', type: 'transfer', to_account: 'acc_cash', amount: 35000.12 },
+    ] });
+    await seed(page, book, 'budgets', { month: '2026-12', amount: 22500.92 });
+    const failures = [];
+    async function check(state, expectedCount) {
+      if (!expectedCount) assert.doesNotMatch(await page.locator('main').ariaSnapshot(), /¥|%/);
+      const widths = [320, 360, 375, 390, 414, 599, 600, 601, 602, 684, 768, 819, 820, 821, 840, 867, 868, 931, 932, 1024, 1536];
+      for (const width of widths) {
+        await page.setViewportSize({ width, height: 900 });
+        const { count, errors } = await page.evaluate(measureMoney);
+        if (errors.length || count !== expectedCount) failures.push({ state, width, count, errors });
+        if ([320, 360, 375, 600, 601, 820, 821, 840, 867, 868].includes(width)) {
+          await capture(page, `${sample}-${state}-${width}`);
+        }
+      }
+    }
+    await open('accounts');
+    await expect(page.locator('.fa-net dd')).toHaveText(total);
+    await expect(page.locator('.fa-group strong')).toHaveText(total);
+    await expect(page.locator('.fa-account').filter({ hasText: '银行卡' })).toContainText(bank);
+    await check('accounts', 9);
+    await button(page, '核对详情').click();
+    await expect(page.locator('table')).toHaveClass('fa-open');
+    await expect(page.locator('.fa-group strong')).toHaveText(total);
+    await check('detail', 9);
+    await button(page, '隐藏金额').click();
+    await expect(page.locator('.fa-net dd')).toHaveText('••••••');
+    await check('detail-private', 0);
+    await page.goto(book.origin + '/app?test=budget#budget');
+    await expect(page.locator('.fa-available')).toHaveText(over);
+    await check('budget', 3);
+    await button(page, '隐藏金额').click();
+    await expect(page.locator('.fa-available')).toHaveText('••••••');
+    await check('budget-private', 0);
+    assert.deepEqual(failures, []);
+  });
+}
+
+test('a long confirmation and its evidence fit beside a usable account link on phones', async t => {
+  const { page, open } = await setup(t);
+  await page.route('**/api/view?*', async route => {
+    const data = await (await route.fetch()).json();
+    const bank = data.accounts.find(a => a.id === 'acc_fixture_cash');
+    bank.balance = -12236883.62;
+    Object.assign(bank.observed, {
+      amount: -24567891.22, book_balance_at_observation: bank.balance, book_difference: 12331007.60,
+      evidence: { previous_observed_on: '2026-10-18', previous_observed_balance: -11888777.22 },
+    });
+    return route.fulfill({ json: data });
+  });
+  await open('accounts');
+  const row = page.getByRole('row').filter({ hasText: '测试储蓄卡' });
+  await expect(row.getByRole('cell')).toHaveText(['-¥12,236,883.62', '-¥24,567,891.22']);
+  for (const width of [401, 400, 399, 375, 320]) {
+    await narrow(page, width);
+    assert.deepEqual((await page.evaluate(measureMoney)).errors, [], String(width));
+  }
+  await button(page, '查看测试储蓄卡流水').press('Enter');
+  assert.equal(await page.evaluate(() => window.destination.filters.account), 'acc_fixture_cash');
+  await button(page, '核对详情').press('Enter');
+  await row.locator('summary').press('Enter');
+  await expect(row).toContainText('确认余额 -¥11,888,777.22');
+  assert.deepEqual((await page.evaluate(measureMoney)).errors, []);
+});
 
 test('parent and leaf budget entries match counted expenses, explicit template edits respect monthly overrides', async t => {
   const { page, book, open } = await setup(t);
