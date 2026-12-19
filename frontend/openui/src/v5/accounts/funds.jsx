@@ -25,7 +25,7 @@ export function FundsOverview({ view, privateMode, open }) {
   </section>;
 }
 
-function Custody({ funds, amount, privateMode, navigate, settle }) {
+function Custody({ funds, amount, privateMode, navigate }) {
   const [pendingOnly, setPendingOnly] = useState(false);
   const rows = funds.custody.filter(row => !pendingOnly || row.pending > 0);
   function original(id) {
@@ -46,21 +46,23 @@ function Custody({ funds, amount, privateMode, navigate, settle }) {
             <button type="button" onClick={() => original(row.incoming_id)}>
               入账原单{!privateMode && ' ' + row.incoming_id}<Icon name="arrow" />
             </button>
-            {!privateMode && <small>分项 {row.split_id}</small>}
+            {!privateMode && <small>分项 {row.split_id} · {row.work_source} · {row.account_id}</small>}
           </div>
           <span>代管金额 <b>{amount(row.amount)}</b></span>
           <span>已核销 <b>{amount(row.settled)}</b></span>
           <span>待转 <b>{amount(row.pending)}</b></span>
-          {row.pending > 0 ? !privateMode && settle &&
-            <button type="button" className="fa-action" onClick={() => settle(row)}>核销</button>
+          {row.pending == null ? '待核金额缺失' : row.pending > 0 ? !privateMode &&
+            <button type="button" className="fa-action" onClick={() => original(row.incoming_id)}>查看原单</button>
             : <strong className="wf-done">已结清</strong>}
         </div>
         {!!row.settlements.length && <ul className="wf-history" aria-label="核销记录">
-          {row.settlements.map(item => <li className="fa-line" key={item.outgoing_id}>
+          {row.settlements.map(item => <li className="fa-line" key={JSON.stringify([item.outgoing_id, item.part])}>
             <button type="button" onClick={() => original(item.outgoing_id)}>
-              {item.occurred_at.slice(0, 10)} · 实际出账{!privateMode && ' ' + item.outgoing_id}<Icon name="arrow" />
+              {item.occurred_at.slice(0, 10)} · {{ pay: '代付', return: '原路退回', pay_refund: '代付退款' }[item.kind]}
+              {!privateMode && ' ' + item.outgoing_id + ' / ' + item.part}
+              {!privateMode && item.kind === 'pay_refund' && ' ← ' + item.parent_tx + ' / ' + item.parent_part}<Icon name="arrow" />
             </button>
-            <span>核销 {amount(item.amount)}</span>
+            <span>{item.kind === 'pay_refund' ? '退款' : '核销'} {amount(item.amount)}</span>
           </li>)}
         </ul>}
       </li>)}
@@ -68,7 +70,7 @@ function Custody({ funds, amount, privateMode, navigate, settle }) {
   </section>;
 }
 
-export function FundsPanel({ data, navigate, amount, privacy, privateMode, settle }) {
+export function FundsPanel({ data, navigate, amount, privacy, privateMode }) {
   const funds = data.work_funds;
   if (!funds) return <p role="alert" className="fa-error">当前账本服务未提供工作资金明细。</p>;
   const { month } = data;
@@ -91,8 +93,8 @@ export function FundsPanel({ data, navigate, amount, privacy, privateMode, settl
         {!funds.by_income_member.length && <p className="fa-empty">本期没有工作所得。</p>}
         {funds.by_income_member.map(({ member_id: id, amount: value }) =>
           <button type="button" className="wf-row" key={JSON.stringify(id)}
-            onClick={() => entries({ member: id ?? '未分配' })}>
-            <span>{id == null ? '未分配' : privateMode ? '成员' : id}</span>
+            onClick={() => entries({ member: id ?? 'unassigned' })}>
+            <span>{id == null || id === 'unassigned' ? '未分配' : privateMode ? '成员' : id}</span>
             <span>{amount(value)}<Icon name="arrow" /></span>
           </button>)}
       </section>
@@ -108,9 +110,9 @@ export function FundsPanel({ data, navigate, amount, privacy, privateMode, settl
             <span>{privateMode ? '工作账户' : account.name}{account.archived && ' · 已归档'}</span>
             <span>{amount(account.balance)}<Icon name="arrow" /></span>
           </button>)}
-        {!!funds.work_accounts.length && <p className="fa-note">账面余额截至 {funds.as_of}。选择账户可核对当前实账。</p>}
+        {!!funds.work_accounts.length && <p className="fa-note">工作账户列当前账面余额。选择账户可核对当前实账。</p>}
       </section>
     </div>
-    <Custody {...{ funds, amount, privateMode, navigate, settle }} />
+    <Custody {...{ funds, amount, privateMode, navigate }} />
   </>;
 }

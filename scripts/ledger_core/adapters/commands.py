@@ -1,661 +1,219 @@
-"""CLI argument and output adapters for the local services."""
-from ledger_core.domain import money
-import csv
-import functools
-import io
+"""Shared, side-effect-free boundary for the local CLI and loopback HTTP server."""
+from __future__ import annotations
+
+from contextlib import closing
 import json
-import sys
-from datetime import date
+import os
 from pathlib import Path
-from ledger_core.storage.documents import ledger_lock, write_text_secure
-from ledger_core.domain.model import now_iso, default_currency, ledger_preferences
-from ledger_core.domain.metrics import account_balances, tx_day, month_key, compact_candidate, category_entries
-from ledger_core.domain.semantics import counts_as, nature_of, settlement_of
-from ledger_advice import build_advice
-from ledger_brief import digest, render_brief
-from ledger_core.services.findings import active_insights as build_findings
-from ledger_voice import compose_record
+import re
+import stat
+import tempfile
 
-from ledger_core.domain.vocabulary import (VALID_ADVANCE_STATES)
-from ledger_core.services.analysis import build_summary, collect_open_items, filter_from_args, render_show
-from ledger_core.services.common import advance_remaining, advance_settled_amount, coerce_tags, load_ledger, load_optional_ledger, safe_amount
-from ledger_core.services.inspections import build_review_queue
-from ledger_core.services.interpretation import (classify_event_detailed, extract_date_token, normalized_text, parse_text_transaction)
-from ledger_core.services import business
-from ledger_core.services.presentation import attach_bill_file, format_list_row, render_bill_html, render_bill_pack
-
-
-def json_command(func):
-    @functools.wraps(func)
-    def cli(args):
-        result = func(args)
-        if result is not None:
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-        return result
-    cli.result = func
-    return cli
+MAX_BODY_BYTES = 5_000_000
+VIEWS = ("transactions", "summary", "accounts", "members", "work_funds", "budget", "reconcile")
+FILTERS = ("start", "end", "account_id", "member_id", "category", "offset", "limit")
+ACTIONS = {"record", "edit", "delete", "import", "link", "split", "settle", "undo",
+           "account", "budget", "rule", "settings", "reconcile"}
+CODES = set("""
+invalid_mode confirmation_required result_hash_required result_mismatch stale_revision
+op_id_conflict invalid_time invalid_allocation likely_duplicate source_conflict deleted_match
+tx_not_found settlement_exists refund_exists undo_conflict route_mismatch invalid_order
+settlement_exceeded pay_not_found refund_exceeded invalid_request invalid_amount
+invalid_reference control_mismatch dependency_exists busy unsafe_path read_only backup_invalid
+""".split())
 
 
-def _cli_write(args, action):
-    """Translate public flag spellings. Only a local command can supply a Namespace."""
-    params = {k: v for k, v in vars(args).items() if k not in {"func", "ledger", "json", "command"}
-              and not k.endswith("_command") and v is not None and v is not False}
-    if action == "delete":
-        params["confirm"] = params.pop("yes", False)
-    if action in {"delete_rule", "delete_budget", "set_rule"}:
-        params["confirm"] = True
-    if action == "delete_rule" and "phrase" in params:
-        params.setdefault("id", params.pop("phrase"))
-    if action == "set_category" and "old_name" in params:
-        params["id"] = params.pop("old_name")
-    if action == "update" and (args.exclude_from_totals or args.include_in_totals or args.not_mine):
-        params["excluded_from_totals"] = args.exclude_from_totals or args.not_mine
+def reject(code="invalid_request"):
+    raise ValueError(code, {})
+
+
+def failure(error):
+    """Do not expose parser, database, filesystem or exception text."""
+    code = "invalid_request"
+    details = {}
+    if isinstance(error, ValueError) and error.args and isinstance(error.args[0], str) and error.args[0] in CODES:
+        code = error.args[0]
+        if len(error.args) == 2 and isinstance(error.args[1], dict):
+            details = error.args[1]
+    conflict = {"code": code}
+    for key in ("row", "tx_id", "part", "candidates", "blocking_op_ids"):
+        if key in details:
+            conflict[key] = details[key]
+    return {"saved": False, "replayed": False, "conflicts": [conflict]}
+
+
+def isolated_db(path, *, new=False):
+    """Only an explicit database inside a private local scratch directory.
+
+    Accept macOS system /tmp and /var aliases, but no user-controlled symlinks.
+    Never resolve an arbitrary CLI path to see whether it might point into scratch.
+    """
+    raw = str(path)
+    if not re.fullmatch(r"/(?:private/)?(?:tmp|var/folders/[^/]+/[^/]+/T)/.+", raw):
+        reject("unsafe_path")
+    db = Path(raw)
+    if (db.suffix not in (".db", ".sqlite", ".sqlite3") or str(db) != raw or
+            set(p.lower() for p in db.parts) & {"..", "data", "ledgers", "default", "lazy-ledger", ".lazy-ledger",
+                                               ".agents", ".codex", "skills", "backups", "reports"}):
+        reject("unsafe_path")
     try:
-        return business.execute(args.ledger, action, params, cli_args=args)
-    except business.RequestError as exc:
-        if exc.payload["error"] == "operation_id_conflict":
-            raise SystemExit("Operation ID already used with different input") from exc
-        if exc.payload["error"] == "likely_duplicate":
-            from ..services.mutations import DuplicateTransaction
-            raise DuplicateTransaction(exc.payload["candidates"]) from exc
-        raise SystemExit(str(exc.__cause__ or exc)) from exc
-
-
-@json_command
-def add_transaction(args):
-    return _cli_write(args, "record")
-
-
-def brief_command(args):
-    """Say how things stand, as a person would, instead of printing a table."""
-    ledger = load_ledger(args.ledger, create=False)
-    currency = default_currency(ledger.get("currency"))
-    # A briefing is about now, so default to the current month rather than
-    # everything ever recorded.
-    if not (getattr(args, "month", None) or getattr(args, "start", None) or getattr(args, "end", None) or getattr(args, "range", None)):
-        args.range = "this-month"
-    data = build_summary(ledger, args)
-    findings = build_findings(
-        ledger,
-        currency=currency,
-        balances=data["accounts"],
-        limit=6,
-    )
-    open_items = collect_open_items(ledger, currency)
-    # A stale advance is reported both as a finding and as an open item. Showing
-    # both makes the butler look like it is nagging, so keep the finding's
-    # phrasing and drop the duplicate.
-    stale_ids = {
-        finding.get("transaction_id")
-        for finding in findings
-        if finding.get("kind") == "stale_advance"
-    }
-    open_items = [
-        item
-        for item in open_items
-        if not (item.get("kind") == "advance_open" and item.get("transaction_id") in stale_ids)
-    ]
-    expenses = [
-        tx
-        for tx in ledger.get("transactions") or []
-        if isinstance(tx, dict) and counts_as(tx, "expense") and month_key(tx.get("occurred_at")) == month_key(now_iso())
-    ]
-    advice = build_advice(ledger, expenses, month_key(now_iso()), currency, findings=findings) if ledger_preferences(ledger).get("communication", {}).get("advice", False) else []
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "headline": render_brief(data, ledger, currency, findings, open_items)[:1],
-                    "findings": findings,
-                    "open_items": open_items,
-                    "advice": advice,
-                    "totals": data.get("totals"),
-                    "count": data.get("count"),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return
-    for line in render_brief(data, ledger, currency, findings, open_items, advice=advice):
-        print(line)
-
-
-def record_command(args):
-    """Write a row the way ``add`` does, then say what it means.
-
-    ``add`` answers "what was stored"; this answers "what did I just do to my
-    money". Same write path, same validation, same duplicate protection -- only
-    the reply differs, which is why the two cannot drift apart.
-    """
-    payload = _cli_write(args, "resume" if getattr(args, "resume_operation", None) else "record")
-    ledger = args.result_ledger
-    currency = default_currency(ledger.get("currency"))
-    # Enrich only the reply, leaving the saved rows and retry receipt untouched.
-    payload["added"] = [{**row, "nature": nature_of(row), "settlement": settlement_of(row)}
-                        for row in payload["added"]]
-    after = payload.get("month") or {}
-    after_totals = dict(after.get("totals") or {})
-    after_totals["label"] = after.get("key")
-    payload.setdefault("before", {})  # Old replay receipts may not have a prior snapshot.
-    payload["after"] = after_totals
-
-    event = None
-    rows = payload.get("added") or []
-    if args.text and len(rows) == 1:
-        event = classify_event_detailed(args.text)
-        row = rows[0]
-        if event["type"] != row["type"]:
-            event.update(event=row["type"], type=row["type"], flags={}, reasons=[],
-                         confidence=row.get("confidence"))
-        event["category"] = row["category"]
-        payload["event"] = event
-
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-
-    findings = []
-    if len(rows) == 1:
-        findings = _related_findings(ledger, rows[0], currency)
-    for line in compose_record(payload, currency, findings=findings):
-        print(line)
-
-
-def _related_findings(ledger, row, currency):
-    """Findings this particular write could plausibly have caused or revealed.
-
-    Reporting everything would make every coffee purchase re-raise last month's
-    stale advance. Only two things are relevant right after a write: a balance
-    that just went negative, and the account the money moved through.
-    """
-    if not isinstance(row, dict):
-        return []
-    balances = account_balances(ledger)
-    findings = [item for item in build_findings(ledger, balances=balances, currency=currency) if item["kind"] == "negative_balance"]
-    touched = {row.get("account_id"), row.get("to_account_id")}
-    return [
-        finding
-        for finding in findings
-        if finding.get("account") in {record.get("name") for record in balances if record.get("id") in touched}
-    ]
-
-
-def digest_command(args):
-    """One report, ready to forward -- this is what a scheduled run prints.
-
-    It shares every number with ``brief`` and differs only in audience: a digest
-    is read away from the conversation, possibly on a phone, so commands and
-    internal vocabulary are dropped and the closing section names only what
-    genuinely needs a decision.
-    """
-    ledger = load_ledger(args.ledger, create=False)
-    currency = default_currency(ledger.get("currency"))
-    if not (args.month or args.start or args.end or args.range):
-        args.range = "this-month"
-    data = build_summary(ledger, args)
-    findings = build_findings(
-        ledger,
-        currency=currency,
-        balances=data["accounts"],
-        limit=6,
-    )
-    open_items = collect_open_items(ledger, currency)
-    stale_ids = {
-        finding.get("transaction_id")
-        for finding in findings
-        if finding.get("kind") == "stale_advance"
-    }
-    open_items = [
-        item
-        for item in open_items
-        if not (item.get("kind") == "advance_open" and item.get("transaction_id") in stale_ids)
-    ]
-    expenses = [
-        tx
-        for tx in ledger.get("transactions") or []
-        if isinstance(tx, dict) and counts_as(tx, "expense")
-    ]
-    advice = build_advice(ledger, expenses, month_key(now_iso()), currency, findings=findings) if ledger_preferences(ledger).get("communication", {}).get("advice", False) else []
-    lines = digest(data, ledger, currency, findings, open_items, advice=advice)
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "period": data.get("period"),
-                    "lines": lines,
-                    "totals": data.get("totals"),
-                    "findings": findings,
-                    "open_items": open_items,
-                    "advice": advice,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return
-    print("\n".join(lines))
-
-
-def _cli_read(args, action, **params):
-    try:
-        return business.execute(args.ledger, action, params, cli_args=args)
-    except business.RequestError as exc:
-        raise SystemExit(str(exc)) from exc
-
-
-def summary_command(args):
-    fields = ("month", "range", "start", "end", "query", "type", "category", "method", "account", "member", "compare")
-    data = _cli_read(args, "full_summary", **{k: getattr(args, k) for k in fields if getattr(args, k) is not None})
-    if args.json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
-        return
-    text = render_show(data, data["currency"]).rstrip()
-    if data.get("latest_month"):
-        text += f"\n最近有记录的月份是 {data['latest_month']}。"
-    print(text)
-
-
-show_command = summary_command
-
-
-def bill_show_command(args):
-    pack = attach_bill_file(_cli_read(args, "bill", **({"month": args.month} if args.month else {})), args.ledger)
-    if args.json:
-        print(json.dumps(pack, ensure_ascii=False, indent=2))
-        return
-    print(render_bill_pack(pack, pack.get("currency", "CNY")).rstrip())
-
-
-def bill_list_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    rows = [
-        {
-            "id": item.get("id"),
-            "month": item.get("month"),
-            "title": item.get("title"),
-            "updated_at": item.get("updated_at"),
-            "has_body": bool(item.get("body")),
-        }
-        for item in ledger.get("bills") or []
-        if isinstance(item, dict)
-    ]
-    rows.sort(key=lambda item: item.get("month") or "", reverse=True)
-    if args.json:
-        print(json.dumps({"bills": rows}, ensure_ascii=False, indent=2))
-        return
-    if not rows:
-        print("还没有月度账单。")
-        return
-    for item in rows:
-        mark = "已写" if item["has_body"] else "仅数字"
-        print(f"{item['month']} | {item.get('title') or '月度账单'} | {mark}")
-
-
-def bill_render_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    pack, html_path = render_bill_html(
-        ledger,
-        args.ledger,
-        month=args.month,
-        output_path=args.output,
-        template_path=args.template,
-    )
-    print(json.dumps({"month": pack["month"], "file": str(html_path)}, ensure_ascii=False, indent=2))
-
-
-def list_command(args):
-    result = _cli_read(args, "transactions")
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return
-    for tx in result["transactions"]:
-        print(format_list_row(tx))
-    if result["truncated"]:
-        print("（仅显示最近 {count} 笔，匹配共 {total} 笔；加 --limit {total} 查看全部）".format(**result))
-
-
-def find_command(args):
-    if args.text:
-        ledger = load_ledger(args.ledger, create=False, read_only=True)
-        # A lookup may know only the merchant, so do not demand an amount.
-        proposal = parse_text_transaction(
-            args.text,
-            ledger=ledger,
-            currency=args.currency or ledger.get("currency", "CNY"),
-            require_amount=False,
-        )
-        has_amount = proposal.get("amount") is not None
-        has_date = bool(extract_date_token(args.text.strip()))
-        # Without an amount, the merchant is the only strong signal.
-        merchant_weight = 2 if has_amount else 3
-        scored = []
-        for tx in ledger["transactions"]:
-            if not isinstance(tx, dict):
+        if os.uname().sysname == "Darwin" and db.parts[1] in ("tmp", "var"):
+            db = Path("/private") / db.relative_to("/")
+        for folder in reversed(db.parents):
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                reject("unsafe_path")
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            reject("unsafe_path")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                info = Path(str(db) + suffix).lstat()
+            except FileNotFoundError:
+                if not new and not suffix:
+                    reject("unsafe_path")
                 continue
-            score = 0
-            if has_amount and round(safe_amount(tx.get("amount")), 2) == round(float(proposal["amount"]), 2):
-                score += 2
-            if has_date and tx_day(tx) == tx_day(proposal):
-                score += 2
-            if normalized_text(tx.get("merchant")) and normalized_text(tx.get("merchant")) == normalized_text(proposal.get("merchant")):
-                score += merchant_weight
-            if tx.get("category") and tx.get("category") == proposal.get("category"):
-                score += 1
-            if score >= 3:
-                item = compact_candidate(tx)
-                item["score"] = score
-                scored.append(item)
-        scored.sort(key=lambda item: (item["score"], item.get("occurred_at") or ""), reverse=True)
-        print(json.dumps({"query": args.text, "proposal": proposal, "candidates": scored[: args.limit]}, ensure_ascii=False, indent=2))
-        return
-    list_command(args)
+            if new or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                reject("unsafe_path")
+    except OSError:
+        reject("unsafe_path")
+    return db
 
 
-def render_command(args):
-    from ledger_core.services import reports
-    if args.template:
-        raise SystemExit("Fixed templates are retired; use report build")
-    ledger = load_ledger(args.ledger, create=False)
-    days = [tx["occurred_at"][:10] for tx in ledger["transactions"]]
-    start, end = (min(days), max(days)) if days else (date.today().isoformat(), date.today().isoformat())
-    report = reports.build(args.ledger, start=start, end=end)
-    write_text_secure(args.output, reports.render(report, "html"))
-    print(str(Path(args.output).resolve()))
+def _object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        reject()
+    return value
 
 
-def serve_command(args):
-    from ledger_server import run_server
-
-    run_server(args.ledger, host=args.host, port=args.port, open_browser=args.open, block=True)
-
-
-def parse_command(args):
-    ledger = load_optional_ledger(args.ledger, args.currency)
-    try:
-        result = business.parse_proposals(ledger, args.text, currency=args.currency, source=args.source)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+def decode(raw):
+    if len(raw) > MAX_BODY_BYTES:
+        reject()
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=lambda _: reject())
+    if not isinstance(value, dict):
+        reject()
+    return value
 
 
-def recent_command(args):
-    list_command(args)
+def _nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
 
 
-def insight_command(args):
-    """Report what a careful person would notice, with evidence and a next step."""
-    ledger = load_ledger(args.ledger, create=True)
-    findings = build_findings(
-        ledger,
-        currency=default_currency(ledger.get("currency")),
-        limit=getattr(args, "limit", None),
-        balances=account_balances(ledger),
-    )
-    counts = {}
-    for finding in findings:
-        counts[finding["severity"]] = counts.get(finding["severity"], 0) + 1
-    if getattr(args, "json", False):
-        print(json.dumps({"findings": findings, "count": len(findings), "severity_counts": counts}, ensure_ascii=False, indent=2))
-        return
-    if not findings:
-        print("账本很干净，暂时没发现值得说的事。")
-        return
-    labels = {"alert": "要处理", "warn": "留意", "info": "看看", "praise": "不错"}
-    for finding in findings:
-        print(f"[{labels.get(finding['severity'], finding['severity'])}] {finding['message']}")
-        action = finding.get("action")
-        if action:
-            print(f"    → {action}")
+def _check_fields(value):
+    if isinstance(value, dict):
+        # The kernel owns the detailed action-specific field lists.
+        if value.keys() & {"path", "file", "db", "db_path", "sql", "output", "output_dir", "filename",
+                           "table", "tables", "changes", "inverse", "undo_of", "allow_direct", "direct",
+                           "skip_validation", "allow_duplicate", "force", "proposal", "profile"}:
+            reject()
+        for child in value.values():
+            _check_fields(child)
+    elif isinstance(value, list):
+        for child in value:
+            _check_fields(child)
 
 
-def doctor_command(args):
-    report = _cli_read(args, "checkup", deep=True)["integrity"]
-    if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return
-    print("账本体检: 通过" if report["ok"] else f"账本体检: {report['issue_count']} 个问题")
-    for issue in report["issues"]:
-        tx_id = issue.get("id") or "-"
-        print(f"- {issue['code']} | {tx_id} | {issue['message']}")
-
-
-@json_command
-def import_tsv_command(args):
-    from ledger_core.services.imports import import_legacy
-    return import_legacy(args.ledger, args.input, currency=args.currency,
-                         allow_duplicate=args.allow_duplicate, confirmed_image=getattr(args, "confirmed_image", False))
-
-
-def export_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    rows, period = filter_from_args(ledger["transactions"], args)
-    rows.sort(key=lambda item: item.get("occurred_at", ""), reverse=True)
-    fields = [
-        "id",
-        "occurred_at",
-        "type",
-        "amount",
-        "currency",
-        "category",
-        "merchant",
-        "method",
-        "account",
-        "to_account",
-        "note",
-        "tags",
-        "source",
-        "confidence",
-    ]
-    if args.format == "json":
-        payload = json.dumps({"period": period, "count": len(rows), "transactions": rows}, ensure_ascii=False, indent=2)
+def write_request(path, body, *, direct=False):
+    """Only the CLI passes its explicit --direct capability. Never infer it."""
+    if not isinstance(body, dict):
+        reject()
+    req = body.copy()
+    dry_run = req.pop("dry_run", None)
+    mode = req.get("mode")
+    if (type(dry_run) is not bool or mode not in ("preview", "confirm", "direct") or
+            dry_run != (mode == "preview") or direct is not (mode == "direct")):
+        reject("invalid_mode")
+    if mode == "confirm":
+        if req.get("confirm") is not True:
+            reject("confirmation_required")
+    elif "confirm" in req or (dry_run and "result_hash" in req):
+        reject("invalid_mode")
+    if (mode == "confirm" or "result_hash" in req) and not _nonempty(req.get("result_hash")):
+        reject("result_hash_required")
+    action = req.get("action")
+    revision = req.get("expected_revision")
+    if (not _nonempty(req.get("book_id")) or not _nonempty(req.get("op_id")) or
+            type(revision) is not int or revision < 0 or not _nonempty(action) or action not in ACTIONS):
+        reject()
+    if direct and action in {"delete", "undo"}:
+        reject("confirmation_required")
+    keys = {"mode", "action", "book_id", "op_id", "expected_revision", "result_hash", "confirm"}
+    target = {"delete": "tx_id", "undo": "target_op_id"}.get(action)
+    if target:
+        keys.add(target)
+        if not _nonempty(req.get(target)):
+            reject()
     else:
-        buffer = io.StringIO()
-        writer = csv.DictWriter(buffer, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        for tx in rows:
-            row = {field: tx.get(field, "") for field in fields}
-            row["tags"] = ",".join(coerce_tags(tx.get("tags")))
-            writer.writerow(row)
-        payload = buffer.getvalue()
-    if args.output:
-        output = Path(args.output)
-        write_text_secure(output, payload)
-        print(str(output.resolve()))
-        return
-    sys.stdout.write(payload if payload.endswith("\n") else payload + "\n")
+        keys.add("items")
+        items = req.get("items")
+        if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
+            reject()
+        for item in items:
+            if action in {"edit", "link", "split", "settle"} and not _nonempty(item.get("tx_id")):
+                reject()
+            if (action == "rule" or item.get("delete")) and item.get("confirm") is not True:
+                reject("confirmation_required")
+            if direct and (item.get("delete") or "previous_allocations" in item or item.get("unlink")):
+                reject("confirmation_required")
+            if "previous_allocations" in item and not _nonempty(item.get("evidence")):
+                reject("invalid_reference")
+        if action == "import":
+            keys.update(("file_hash", "controls"))
+            if (not _nonempty(req.get("file_hash")) or not re.fullmatch(r"[a-f0-9]{64}", req["file_hash"])
+                    or not isinstance(req.get("controls"), dict)):
+                reject()
+            if any(type(item.get("row")) is not int or item["row"] < 1 for item in items):
+                reject()
+    if req.keys() - keys:
+        reject()
+    _check_fields(req)
+    database = isolated_db(path)
+    from ledger_core import db, write
+    with closing(db.connect(database, readonly=dry_run)) as conn:
+        return write.write(req, dry_run, conn=conn, allow_direct=direct)
 
 
-from ledger_core.services.maintenance import prefer_command as _prefer_command
-prefer_command = json_command(_prefer_command)
+def query_request(path, filters):
+    if filters.get("view") not in VIEWS or filters.keys() - {"view", *FILTERS}:
+        reject()
+    filters = filters.copy()
+    for name in ("offset", "limit"):
+        if name in filters:
+            if not re.fullmatch(r"[0-9]+", str(filters[name])):
+                reject()
+            filters[name] = int(filters[name])
+    database = isolated_db(path)
+    from ledger_core import db, query
+    with closing(db.connect(database, readonly=True)) as conn:
+        return query.query(conn, filters)
 
 
-def category_list_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    entries = category_entries(ledger)
-    if args.json:
-        print(json.dumps({"categories": entries}, ensure_ascii=False, indent=2))
-        return
-    if not entries:
-        print("还没有自定义分类；内置分类可直接使用。")
-        return
-    for item in entries:
-        parent = f" -> {item['parent']}" if item.get("parent") else ""
-        icon = f"{item['icon']} " if item.get("icon") else ""
-        print(f"{icon}{item['name']}{parent}")
+def read_sql(path, sql):
+    database = isolated_db(path)
+    from ledger_core import db, query
+    with closing(db.connect(database, readonly=True)) as conn:
+        return query.read_sql(conn, sql)
 
 
-def review_refresh_command(args):
-    from ledger_core.services.maintenance import review_refresh_command as run
-    payload = run(args)
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-    print(f"新增 {payload['added']} 项待复核，当前共 {payload['open_count']} 项。")
-    for item in payload['open'][:10]:
-        print(f"- [{item.get('code')}] {item.get('transaction_id')} · {item.get('detail')}")
-
-
-def review_next_command(args):
-    ledger = load_ledger(args.ledger, create=True)
-    items = build_review_queue(ledger)
-    combined = items
-    priority = {"category_type_mismatch": 0, "unmatched_refund": 1, "low_confidence": 2}
-    combined.sort(key=lambda item: (priority.get(item.get("code"), 9), item.get("occurred_at") or ""))
-    if args.json:
-        payload = {"item": combined[0] if combined else None, "remaining": len(combined)}
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-    if not combined:
-        print("没有待复核项。")
-        return
-    item = combined[0]
-    print(f"[{item.get('code')}] {item.get('transaction_id')} · {item.get('detail')}")
-    print(f"建议: {item.get('action')}（共 {len(combined)} 项待处理）")
-
-
-def review_notifications_command(args):
-    from ledger_core.services.findings import notifications
-    from ledger_core.storage.documents import ledger_lock
-    with ledger_lock(args.ledger):
-        ledger = load_ledger(args.ledger, create=False)
-        receipt = json.loads(Path(args.ack).read_text()) if args.ack else None
-        result = notifications(args.ledger, build_review_queue(ledger), acknowledge=receipt)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-
-
-from ledger_core.services.maintenance import review_resolve_command as _review_resolve_command
-review_resolve_command = json_command(_review_resolve_command)
-
-
-def advance_list_command(args):
-    ledger = load_ledger(args.ledger, create=True)
-    rows = [
-        tx
-        for tx in ledger["transactions"]
-        if isinstance(tx, dict) and tx.get("advance") in VALID_ADVANCE_STATES
-    ]
-    if not getattr(args, "all", False):
-        rows = [tx for tx in rows if tx.get("advance") == "open"]
-    items = [
-        {
-            **compact_candidate(tx),
-            "advance": tx.get("advance"),
-            "remaining": advance_remaining(tx),
-            "settled": advance_settled_amount(tx),
-        }
-        for tx in rows
-    ]
-    if getattr(args, "json", False):
-        print(json.dumps({"advances": items, "count": len(items)}, ensure_ascii=False, indent=2))
-        return
-    if not items:
-        print("没有待收的垫付款。")
-        return
-    open_items = [item for item in items if item["advance"] == "open"]
-    lines = [
-        f"待收垫付 {len(open_items)} 笔，合计 {money.format_money(sum(item['remaining'] for item in open_items), ledger.get('currency'))}"
-    ]
-    states = {"open": "待收", "settled": "已收回", "written_off": "已核销"}
-    for item in items:
-        date = (item.get("occurred_at") or "")[:10]
-        label = item.get("merchant") or item.get("note") or item.get("id")
-        state = states.get(item["advance"], item["advance"])
-        if item["advance"] == "open":
-            detail = f"待收 {money.format_money(item['remaining'], ledger.get('currency'))}"
-        else:
-            detail = f"{state} {money.format_money(item['settled'], ledger.get('currency'))}"
-        lines.append(f"- {date} {label} {detail} · {item.get('id')}")
-    print("\n".join(lines))
-
-
-from ledger_core.services.maintenance import advance_settle_command as _advance_settle_command
-advance_settle_command = json_command(_advance_settle_command)
-
-
-from ledger_core.services.maintenance import advance_writeoff_command as _advance_writeoff_command
-advance_writeoff_command = json_command(_advance_writeoff_command)
-
-
-def habit_list_command(args):
-    payload = _cli_read(args, "habits")
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-    summary = (payload.get("profile") or {}).get("summary") or ""
-    if summary:
-        print(summary)
-        return
-    print("按原始信息记账；没有确认的默认账户时保留未分配，缺金额时询问。")
-
-
-def habit_profile_command(args):
-    from ledger_core.services.maintenance import habit_profile_command as run
-    payload = run(args)
-    print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else (payload.get("profile") or {}).get("summary") or "")
-
-
-from ledger_core.services.maintenance import habit_memory_command as _habit_memory_command
-habit_memory_command = json_command(_habit_memory_command)
-
-
-from ledger_core.services.maintenance import habit_rebuild_command as _habit_rebuild_command
-habit_rebuild_command = json_command(_habit_rebuild_command)
-
-
-def account_list_command(args):
-    payload = _cli_read(args, "accounts")
-    rows = payload["accounts"]
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-    default_id = payload["default_account_id"]
-    for item in rows:
-        mark = " *" if item["id"] == default_id else ""
-        print(f"{item['id']} | {item['name']} | {item['type']} | {item['balance']:.2f}{mark}")
-
-
-def budget_list_command(args):
-    result = _cli_read(args, "summary", period=args.month or "this-month")
-    period, payload = result["period"], result["budgets"]
-    if args.json:
-        print(json.dumps({"period": period, "budgets": payload}, ensure_ascii=False, indent=2))
-        return
-    if not payload:
-        print(f"{period.get('label')}没有预算。")
-        return
-    for item in payload:
-        status = "超支" if item["over"] else "剩余"
-        print(
-            f"{item['category']} | 限额 {item['limit']:.2f} | 已花 {item['spent']:.2f} | {status} {abs(item['remaining']):.2f}"
-        )
-
-
-from ledger_core.services.maintenance import backup_command as _backup_command
-backup_command = json_command(_backup_command)
-
-
-def init_command(args):
-    from ledger_core.services.maintenance import init_command as run
-    result = run(args)
-    if result.get("backup"): print("Backed up existing ledger to " + result["backup"])
-    print(("Ledger already exists: " if result.get("exists") else "") + result["path"])
-
-def _compat_command(action, key=None):
-    @json_command
-    def invoke(args):
-        receipt = _cli_write(args, action)
-        return receipt[key] if key else {"category": receipt["category"]}
-    return invoke
-
-
-bill_save_command = _compat_command("save_bill", "bill")
-update_command = _compat_command("update", "updated")
-delete_command = _compat_command("delete", "deleted")
-category_set_command = _compat_command("set_category")
-habit_set_command = _compat_command("set_rule", "rule")
-habit_delete_command = _compat_command("delete_rule", "deleted_rule")
-account_add_command = _compat_command("add_account", "account")
-account_update_command = _compat_command("update_account", "account")
-budget_set_command = _compat_command("set_budget", "budget")
-budget_delete_command = _compat_command("delete_budget", "deleted_budget")
+def parse_request(path, raw, *, provider, format, options=None):
+    database = isolated_db(path)
+    if not raw or len(raw) > MAX_BODY_BYTES or format not in ("csv", "tsv", "xlsx", "json"):
+        reject()
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", provider):
+        reject()
+    if options is not None:
+        if not isinstance(options, dict) or options.keys() - {"issuer", "account_id", "accounts", "source_tz"}:
+            reject()
+        for k, v in options.items():
+            if k == "accounts":
+                if not isinstance(v, dict) or not all(_nonempty(key) and _nonempty(val) for key, val in v.items()):
+                    reject()
+            elif not _nonempty(v):
+                reject()
+    from ledger_core import match
+    # Neither client supplies a filename. The parser sees a private, short-lived file.
+    with tempfile.TemporaryDirectory(dir=database.parent) as folder:
+        source = Path(folder) / ("statement." + format)
+        with source.open("xb") as output:
+            output.write(raw)
+        return match.parse_statement(source, provider=provider, options=options)

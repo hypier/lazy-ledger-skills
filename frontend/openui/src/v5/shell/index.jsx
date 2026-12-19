@@ -408,10 +408,10 @@ function FlowDetails({ view, money, privateMode, drill, close }) {
     <h3>成员收入</h3>
     {Object.entries(members).map(([member, amount]) =>
       <button type="button" className="v5-detail" key={member} onClick={() => drill({ basis: 'income', member })}>
-        {member}<b>{money(amount)}</b>
+        {{ unassigned: '未分配', untagged: '未标注' }[member] || member}<b>{money(amount)}</b>
       </button>)}
     {!Object.keys(members).length && <p>暂无可列示的成员收入。</p>}
-    <p>{figure('原流水收入', view.raw_income)}。家庭收入按账本规则调整。</p>
+    <p>家庭收入按分配统计，成员归属与账户持有人分开。</p>
     {transfers && <>
       <button type="button" className="v5-detail" onClick={() => drill({ basis: 'transfer' })}>
         转账 {transfers.count} 笔<b>{money(transfers.total)}</b>
@@ -655,22 +655,11 @@ function Budget({ view, money, privateMode, open }) {
   </button>;
 }
 
-const issueLabels = {
-  low_confidence: '分类待确认', category_type_mismatch: '分类与性质需核对', unmatched_refund: '退款待匹配',
-  duplicate: '疑似重复', duplicate_suspected: '疑似重复', source_conflict: '来源单号冲突', own_transfer: '可能是账户调拨',
-  credit_repayment: '信用卡还款待核对', stale_advance: '待收回垫付', negative_balance: '账户余额待核对',
-  balance_difference: '账户余额有差异', statement_mismatch: '账单与流水不符', pending_category: '待分类',
-};
 function Pending({ view, open }) {
-  const issues = view.issues || [];
-  const counts = new Map();
-  for (const issue of issues) {
-    const label = issueLabels[issue.code] || '其他待核对';
-    counts.set(label, (counts.get(label) || 0) + 1);
-  }
-  return <button type="button" className="v5-pending" onClick={() => open('review')}>
-    <strong><Icon name="bell" />待核对<b>{issues.length}</b><Icon name="next" /></strong>
-    <span>{issues.length ? [...counts].map(([label, count]) => count + ' 项' + label).join('  ·  ') : '暂无需要核对的项目'}</span>
+  const unknown = view.assets?.unknown_openings?.length;
+  return <button type="button" className="v5-pending" onClick={() => open('accounts')}>
+    <strong><Icon name="bell" />余额核对<Icon name="next" /></strong>
+    <span>{unknown ? unknown + ' 户期初未确认' : '查看账面、确认余额及同日差额'}</span>
   </button>;
 }
 

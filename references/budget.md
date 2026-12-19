@@ -1,14 +1,7 @@
-# Budget manager
+# 预算
 
-Load `context --task budget` and the user's profile and goals. Use
-a `summary` request with `period="YYYY-MM"` and inspect `budgets` for
-limits and spending. The core excludes open/settled advances, transfers and
-not-mine rows consistently; a written-off remainder consumes its writeoff month.
-
-Send `set_budget` with fresh [guards](request.md) only after a user instruction or approved proposal. State category, period and amount.
-Recurring budget templates are explicit configuration, never an inferred fact.
-
-If asked for guidance, show the observed amount, remaining budget and evidence
-behind any forecast. A partial month or incomplete import limits the forecast.
-Recommend an adjustment when useful; do not rewrite a budget merely because
-spending exceeded it. Return the persisted result and one relevant implication.
+用 budget 视图查询要核对的月份。设置时走[统一请求](request.md)，
+`action="budget"` 的条目包含 month、category、cents 或十进制 amount。
+空月份表示模板，空分类表示总额，同月仅覆盖相同分类模板。
+支出按家庭消费分配的毛额汇总，父类只计一次，退款单列。
+核对 limit、spent 和 remaining。负剩余额为超支，零值不能视为缺失。

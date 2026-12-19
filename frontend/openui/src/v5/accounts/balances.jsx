@@ -105,7 +105,7 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
   const workIds = workAccountIds(data);
   const groups = balanceGroups(data, workIds);
   const unknown = new Set(assets?.unknown_openings ?? data.accounts.filter(a => !a.opening_confirmed).map(a => a.id));
-  const credit = data.accounts.filter(a => a.type === 'credit' && !a.archived && !workIds.has(a.id));
+  const credit = data.accounts.filter(a => ['credit', 'credit_card'].includes(a.type) && !a.archived && !workIds.has(a.id));
   const hasCash = data.accounts.some(account => account.cash_balance != null);
   const entries = account => navigate('entries', { month: 'all', filters: { account: account.id } });
   const totals = assets?.totals;
@@ -126,7 +126,7 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
       </p> : <p role="status">正在读取资产负债…</p>)}
       {assets?.work_funds && <FundsOverview view={{ ...assets, currency: data.currency }} privateMode={privateMode}
         open={page => navigate(page, { month: data.month })} />}
-      <p className="fa-note">按在用{data.work_funds ? '家庭' : ''}账户当前账面余额汇总，与所选月份无关。
+      <p className="fa-note">按全部{data.work_funds ? '家庭' : ''}账户当前账面余额汇总，与所选月份无关。
         {!!workIds.size && '工作账户单列，不计入家庭资产、负债和净资产。'}
         {unknown.size > 0 && '有 ' + unknown.size + ' 个账户期初未确认，账面值可能不完整。'}</p>
       {credit.length > 0 && <details className="fa-credit" open={target?.type === 'credit'}>
@@ -149,7 +149,7 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
         </div>}
       </div>
       {accountId && !target && <p role="status" className="fa-note">未找到对应账户，已显示全部账户。</p>}
-      {open && <p className="fa-note">差额为确认当日同口径的余额减去确认值。没有同口径数据时显示「—」。</p>}
+      {open && <p className="fa-note">差额为确认值减去确认当日同口径的账面余额。没有同口径数据时显示「—」。</p>}
       {accounts.size ? <table id="fa-balances" aria-label="账户余额" className={open ? 'fa-open' : ''}>
         <thead><tr>
           <th scope="col">账户</th><th scope="col">{hasCash ? '余额' : '账面余额'}</th>

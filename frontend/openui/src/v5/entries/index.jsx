@@ -2,8 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { workbench } from '../../workbench-api.mjs';
 import { CategoryLabel } from '../../category-icons.jsx';
 import { Icon, Select, dateLabel, money, named, types, typeOptions } from './ui.jsx';
-import { EntryDialog } from './editor.jsx';
-import { SplitDetails } from './splits.jsx';
+import { labels, decimal } from './fields.mjs';
 import './entries.css';
 
 const fields = ['id', 'account', 'account_scope', 'category', 'type', 'source', 'method', 'basis', 'income_group', 'member', 'day'];
@@ -15,24 +14,13 @@ const basisNames = {
 function useView(params, refreshKey) {
   const [state, setState] = useState({});
   const [retry, setRetry] = useState(0);
-  const previous = useRef();
   const query = params.toString();
   const key = JSON.stringify([query, refreshKey, retry]);
   useEffect(() => {
     const controller = new AbortController();
     const request = new URLSearchParams(query);
-    const old = previous.current;
-    const token = old?.refreshKey === refreshKey && old?.retry === retry &&
-      old?.view.month === request.get('month') ? old.view.write_token : undefined;
-    if (token) request.set('rows_month', old.view.month);
-    workbench(request, controller.signal, token).then(result => {
+    workbench(request, controller.signal).then(view => {
       if (controller.signal.aborted) return;
-      if (result.month !== request.get('month') || result.rows_only &&
-          (!token || token !== result.write_token || old.view.revision !== result.revision)) {
-        throw new Error('账本已更新，请刷新后核对。');
-      }
-      const view = result.rows_only ? { ...old.view, transactions: result.transactions } : result;
-      previous.current = { view, refreshKey, retry };
       setState({ key, view });
     }).catch(error => {
       if (!controller.signal.aborted) setState({ key, error });
@@ -119,16 +107,16 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
     <tbody>{transactions.rows.map(row => {
       const kind = row.category === '余额调整' ? 'balance_adjustment' : row.type;
       const account = [row.account || '—', row.to_account].filter(Boolean).join(' → ');
-      const split = !!row.splits?.length;
-      const linked = !!row.custody_settlements?.length;
-      const name = display(row.merchant || row.note) || (split ? '工作款转入' : row.category || types[kind]);
+      const split = row.allocations?.length > 1;
+      const linked = row.allocations?.some(a => a.parent_tx);
+      const name = display(row.merchant || row.note) || row.category || types[kind];
       const sign = kind === 'expense' ? '−' : ['income', 'refund'].includes(kind) ? '+' : '';
       return <tr key={row.id} className={split || linked ? 've-detailed' : undefined}>
         <td>
           <strong>{name}</strong>
           <details>
             <summary><time dateTime={row.occurred_at}>{row.occurred_at.slice(0, 10)}</time> ·
-              {split ? ' 来源与 ' + row.splits.length + ' 项用途' : linked ? ' 来源与关联原单' : ' 查看来源'}</summary>
+              {split ? ' 来源与 ' + row.allocations.length + ' 项用途' : linked ? ' 来源与关联原单' : ' 查看来源'}</summary>
             <div className="ve-evidence">
               <div>
                 <small>{dateLabel(row.occurred_at)}</small>
@@ -141,7 +129,11 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
                   {privateMode ? '••••' : money(row.income_effect, currency)}
                 </span></small>}
               </div>
-              <SplitDetails {...{ row, currency, view, privateMode, inspect }} />
+              {!privateMode && row.allocations?.map(a => <div key={a.part}>
+                <small>分项 {a.part} · {labels[a.kind]} {decimal(a.cents)} {a.member_id}</small>
+                {a.parent_tx && <button type="button" className="ve-link" onClick={() => inspect(a.parent_tx)}>
+                  原单 {a.parent_tx} · {a.parent_part}</button>}
+              </div>)}
             </div>
           </details>
         </td>
@@ -152,7 +144,7 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
         </td>
         <td>{account}</td>
         <td className="ve-number"><strong>{privateMode ? '••••' : sign + money(row.amount, currency)}</strong>
-          {split ? <small>转账总额</small> : linked ? <small>含代管转出</small> :
+          {split ? <small>原单总额</small> : linked ? <small>已关联原单</small> :
             row.excluded_from_totals && <small>排除在收支之外</small>}
         </td>
         <td><button type="button" className="ve-link" aria-description={name} disabled={disabled}
@@ -168,7 +160,6 @@ function isSingleMonth(value) {
 
 export function Entries(props) {
   const { filters = {}, month, singleMonth, navigate, privateMode, onRecord, refreshKey } = props;
-  const [edit, setEdit] = useState(null);
   const [pager, setPager] = useState({});
   const start = useRef(null);
   const period = filters.month || month;
@@ -207,17 +198,13 @@ export function Entries(props) {
     {error && <div role="alert" className="ve-alert">{privateMode ? '读取流水失败。' : error.message}
       <button className="ve-link" type="button" onClick={refresh}>重新载入</button>
     </div>}
-    {!!view?.pending_entries?.length && <section aria-label="待补金额" className="ve-pending">
-      {view.pending_entries.map(({ operation_id, pending }) => <div key={operation_id}>
-        <div><strong>{pending.length} 笔待补金额</strong>
-          <small>{pending[0].occurred_at.slice(0, 10)} · {privateText(pending[0].note || pending[0].merchant, privateMode)}{pending.length > 1 && ' 等'}</small>
-        </div>
-        <button type="button" disabled={loading} onClick={() => setEdit({ kind: 'resume', operation_id })}>补填金额</button>
-      </div>)}
-    </section>}
+    {!privateMode && <div className="ve-tools">
+      <button type="button" className="ve-link" onClick={() => props.open('import')}>导入账单</button>
+      <button type="button" className="ve-link" onClick={() => props.open('undo', null, view, props.lastDelete)}>撤销操作 / 恢复</button>
+    </div>}
     {transactions && <div aria-busy={loading}>
       {transactions.rows.length > 0 ? <>
-        <Rows view={view} open={setEdit} disabled={loading} privateMode={privateMode} basis={filters.basis}
+        <Rows view={view} open={({ row }) => props.open('edit', row, view)} disabled={loading} privateMode={privateMode} basis={filters.basis}
           inspect={id => navigate('entries', { month: 'all', filters: { id } })} />
         <nav className="ve-pager" aria-label="流水翻页">
           <button type="button" disabled={loading || transactions.page <= 1} onClick={() => pageTo(transactions.page - 1)}><Icon name="left" />上一页</button>
@@ -228,10 +215,5 @@ export function Entries(props) {
         <p>当前筛选没有流水。</p><button type="button" className="ve-primary" onClick={onRecord}>记一笔</button>
       </div>}
     </div>}
-    {edit && <EntryDialog {...props} initialView={view} edit={edit} onStale={refresh} onClose={() => setEdit(null)} />}
   </section>;
-}
-
-export function RecordDialog({ open, ...props }) {
-  return open ? <EntryDialog {...props} edit={{ kind: 'new' }} /> : null;
 }

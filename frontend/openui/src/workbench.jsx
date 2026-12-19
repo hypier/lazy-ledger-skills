@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { workbench, previewSplits, onFundsPreview, onFundsCommit } from './workbench-api.mjs';
+import { workbench } from './workbench-api.mjs';
 import { Shell, Overview, useShellRoute } from './v5/shell/index.jsx';
-import { Entries, RecordDialog } from './v5/entries/index.jsx';
+import { Entries } from './v5/entries/index.jsx';
+import { EntryDialog } from './v5/entries/editor.jsx';
 import { Accounts, Budget, WorkFunds } from './v5/accounts/index.jsx';
 import { Stats, Monthly } from './v5/stats/index.jsx';
 import { More, Checkup, Review } from './v5/more/index.jsx';
@@ -20,7 +21,15 @@ function Workbench({ book, error, refresh, refreshKey }) {
   const route = useShellRoute(initialMonth);
   const { page, month, navigate } = route;
   const [privateMode, onPrivacyChange] = useState(false);
-  const [recording, setRecording] = useState(false);
+  const [edit, setEdit] = useState(null);
+  const [lastDelete, rememberDelete] = useState('');
+  function open(action, row, data = book, target) {
+    setEdit({ action, row, data, target });
+  }
+  function saved(receipt) {
+    if (edit.action === 'edit' && receipt.action === 'delete') rememberDelete(receipt.op_id);
+    refresh();
+  }
   // Only the initial, unfiltered overview may reuse the startup response.
   const [firstVisit, setFirstVisit] = useState(true);
   useEffect(() => {
@@ -30,20 +39,16 @@ function Workbench({ book, error, refresh, refreshKey }) {
   const Page = screens[page];
   const common = {
     ...route, privateMode, onPrivacyChange, refreshKey, onChanged: refresh,
-    onRecord: () => setRecording(true), previewSplits, onFundsPreview, onFundsCommit,
+    onRecord: () => open('record'), open, lastDelete,
   };
   return <Shell {...common} months={book.months} onRefresh={refresh}
     data={firstVisit && !refreshKey ? book : undefined}>
-    {error && <p className="v5-status" role="alert">月份列表和待补项目未更新。
+    {error && <p className="v5-status" role="alert">账本数据未更新。
       <button type="button" onClick={refresh}>重新载入</button></p>}
-    {!error && page !== 'entries' && !!book.pending_entries?.length &&
-      <p className="v5-status"><button type="button" onClick={() => navigate('entries', { month, filters: {} })}>
-        有流水待补金额，前往补填
-      </button></p>}
     <Page {...common} hidePrivacyToggle latestMonth={book.months[0]}
       renderSummary={month === 'all' ? (view, loading) =>
         <AllMonths {...common} view={view} loading={loading} onRefresh={refresh} /> : undefined} />
-    <RecordDialog {...common} open={recording} onClose={() => setRecording(false)} />
+    {edit && <EntryDialog {...{ edit, month, privateMode }} onChanged={saved} onClose={() => setEdit(null)} />}
   </Shell>;
 }
 
@@ -56,7 +61,7 @@ function App() {
   useEffect(() => {
     const controller = new AbortController();
     setError(false);
-    workbench(new URLSearchParams(), controller.signal).then(result => {
+    workbench(new URLSearchParams(refreshKey ? { screen: 'refresh' } : {}), controller.signal).then(result => {
       if (!result.month || !Array.isArray(result.months) || !result.totals || result.rows_only) throw new Error();
       if (!controller.signal.aborted) setView(result);
     }).catch(() => { if (!controller.signal.aborted) setError(true); });

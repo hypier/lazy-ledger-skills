@@ -2,10 +2,9 @@ import React, { useEffect, useState } from 'react';
 import * as api from '../../workbench-api.mjs';
 import { money } from '../../workbench-panels.jsx';
 import { AccountBalances } from './balances.jsx';
-import { BudgetEditor, BudgetProgress } from './budget.jsx';
+import { BudgetProgress } from './budget.jsx';
 import { Icon } from './icons.jsx';
 import { FundsPanel } from './funds.jsx';
-import { FundsEditor } from './funds-editor.jsx';
 import './accounts.css';
 
 export { FundsOverview } from './funds.jsx';
@@ -23,11 +22,9 @@ export function WorkFunds(props) {
 }
 
 function FinancePage({ accounts, funds, month, filters, navigate, privateMode, hidePrivacyToggle = false,
-  onPrivacyChange, refreshKey, onChanged, onMonthChange, onFundsPreview, onFundsCommit }) {
+  onPrivacyChange, refreshKey, open }) {
   const [reload, setReload] = useState(0);
   const [view, setView] = useState({});
-  const [edit, setEdit] = useState(null);
-  const [status, setStatus] = useState('');
   const retry = () => setReload(value => value + 1);
   const current = view.reload === reload && view.refreshKey === refreshKey;
   const data = current && view.data;
@@ -41,7 +38,7 @@ function FinancePage({ accounts, funds, month, filters, navigate, privateMode, h
       if (!signal.aborted) setView({ ...result, reload, refreshKey });
     };
     async function load() {
-      const data = await api.workbench(new URLSearchParams({ month }), signal);
+      const data = await api.workbench(new URLSearchParams({ month, screen: accounts ? 'accounts' : funds ? 'work_funds' : 'budget' }), signal);
       const incomplete = accounts || funds
         ? !Array.isArray(data.accounts) || !Array.isArray(data.account_balance_groups)
         : !Array.isArray(data.budgets) || data.totals?.expense == null;
@@ -62,37 +59,8 @@ function FinancePage({ accounts, funds, month, filters, navigate, privateMode, h
     return () => controller.abort();
   }, [accounts, funds, month, refreshKey, reload]);
 
-  function saved(receipt, outgoingDate) {
-    setEdit(null);
-    const history = receipt.history?.state;
-    const message = edit.funds ? (accounts ? '账户用途已更新。' : '核销已保存。') : '预算已保存。';
-    const replay = edit.funds ? '已核实原操作，没有重复保存。' : '已核实原操作，预算没有重复保存。';
-    const period = outgoingDate?.slice(0, 7);
-    setStatus(<>{receipt.replayed ? replay : message}
-      {history === 'pending' ? '本地快照待重试，无需再次保存。' : history === 'queued' ? '本地快照已排队。' : ''}
-      {period && period !== month && <button type="button" onClick={() => navigate('work_funds', { month: period })}>
-        查看 {period} 的核销记录<Icon name="arrow" />
-      </button>}
-    </>);
-    if (receipt.budget?.month && receipt.budget.month !== month) onMonthChange(receipt.budget.month);
-    if (onChanged) onChanged(receipt);
-    else retry();
-  }
-
-  function openEditor(row) {
-    setStatus('');
-    setEdit({ row });
-  }
-
-  const editFunds = !privateMode && data?.work_funds && onFundsPreview && onFundsCommit && (row => {
-    setStatus('');
-    setEdit({ funds: true, row, data });
-  });
+  const openEditor = row => open('budget', row, data);
   const amountText = value => privateMode ? '••••••' : money(value, data.currency);
-  const dialog = {
-    data, row: edit?.row, privateMode, saved,
-    cancel: () => setEdit(null), refresh: () => { setEdit(null); retry(); },
-  };
   const controls = {
     data, privateMode, navigate,
     amount: value => {
@@ -107,16 +75,35 @@ function FinancePage({ accounts, funds, month, filters, navigate, privateMode, h
   };
 
   return <div className="v5-finance">
-    {status && <p role="status" className="fa-status">{status}</p>}
+
     {current && view.error ? <p className="fa-error" role="alert">
       {privateMode ? '无法读取本地账本。' : view.error.message}
       <button type="button" onClick={retry}>重新载入</button>
     </p> : !data ? <p role="status">正在读取{accounts ? '账户' : funds ? '工作资金' : '预算'}…</p>
-      : funds ? <FundsPanel {...controls} settle={editFunds} />
-      : accounts ? <AccountBalances key={accountId} accountId={accountId} {...controls}
-          assets={view.assets} assetError={view.assetError} retry={retry} editRole={editFunds} />
-      : <BudgetProgress {...controls} amountText={amountText} edit={openEditor} />}
-    {edit?.funds ? <FundsEditor {...dialog} initial={edit.data} preview={onFundsPreview} commit={onFundsCommit} />
-      : edit && <BudgetEditor {...dialog} />}
+      : funds ? <>
+        <FundsPanel {...controls} />
+        {!privateMode && <div className="fa-line">
+          <button className="fa-action" type="button" onClick={() => open('record', undefined, data)}>工作款 / 代付 / 退款</button>
+          <button type="button" onClick={() => navigate('entries', { month: 'all', filters: {} })}>选择原单拆分或核销</button>
+        </div>}
+      </> : accounts ? <>
+        <AccountBalances key={accountId} accountId={accountId} {...controls}
+          assets={view.assets} assetError={view.assetError} retry={retry} />
+        {!privateMode && <section aria-label="账户管理">
+          <div className="fa-inline">
+            <button type="button" onClick={() => open('account', undefined, data)}>新增账户</button>
+            <button type="button" onClick={() => open('settings', null, data)}>设置成员</button>
+            <button type="button" className="fa-action" onClick={() => open('reconcile', null, data)}>确认余额</button>
+            <button type="button" onClick={() => navigate('work_funds')}>工作资金</button>
+          </div>
+          {data.accounts.map(a => <div key={a.id} className="fa-line">
+            <span>{a.name} · {a.id} · {a.owner_id || '持有人未确认'}</span>
+            <button type="button" onClick={() => open('account', a, data)}>编辑账户</button>
+          </div>)}
+          <details><summary>核对记录与合核范围</summary>
+            {data.observations.map((o, i) => <p key={i}>{o.observed_on} · {o.scope_key} · 确认 {amountText(o.cents / 100)} · 当日账面 {amountText(o.balance / 100)} · 差额 {amountText(o.difference / 100)}</p>)}
+          </details>
+        </section>}
+      </> : <BudgetProgress {...controls} amountText={amountText} edit={openEditor} />}
   </div>;
 }

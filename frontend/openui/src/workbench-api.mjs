@@ -1,130 +1,103 @@
-// The live UI uses local JSON projections only. Never follow a redirect with ledger data.
-const messages = {
-  stale_revision: '账本已更新，请重新核对后保存。',
-  likely_duplicate: '发现相似流水，本次尚未保存。',
-  forbidden_origin: '请从本机账本页面重新打开。',
-  confirmation_required: '本次操作未获确认，请重新核对。',
-  'Cannot analyze a future month': '请选择本月或已结束的月份。',
+// A query never supplies a path. Keep every read and every retry on this origin.
+export const messages = {
+  invalid_mode: '只允许先预览再确认。', confirmation_required: '请先预览并确认本次操作。',
+  result_hash_required: '缺少预览摘要，请重新预览。', result_mismatch: '试算已变化，请重新预览。',
+  stale_revision: '账本已更新，请刷新后重新预览。', op_id_conflict: '操作编号已使用，请重新核对原回执。',
+  invalid_time: '请核对日期、时刻和时区。', invalid_amount: '金额须精确到分。',
+  invalid_allocation: '请核对各份用途、金额与归属。', invalid_reference: '请核对引用的账户、成员、原单和分项。',
+  likely_duplicate: '有相似流水，请逐笔确认关联或另记。', source_conflict: '凭证冲突，请核对来源和原单。',
+  deleted_match: '命中已删除流水，请跳过该行或先撤销删除。', tx_not_found: '未找到目标流水。',
+  settlement_exists: '已有核销，请先撤销后续操作。', refund_exists: '已有退款，请先处理退款。',
+  undo_conflict: '原单或凭证已变化，无法直接恢复。', dependency_exists: '存在关联，请按提示逆序撤销。',
+  route_mismatch: '请核对原始账户、对方与工作来源。', invalid_order: '请核对实际先后顺序，同日可填写有依据的序号。',
+  settlement_exceeded: '超过当时可用的代管款。', pay_not_found: '请指定原代付及分项。',
+  refund_exceeded: '超出可退金额。', control_mismatch: '源笔数或金额不一致，整批未写入。',
+  invalid_request: '请核对必填项、字段和格式。', forbidden_origin: '请从本机账本页面重新打开。',
+  busy: '账本正忙，请稍后用原请求重试。', unsafe_path: '仅允许指定的隔离库。', read_only: '仅允许读取。',
 };
 
-async function request(path, { method = 'GET', body, signal, token } = {}) {
-  const headers = {};
-  if (token) headers['X-Ledger-Version'] = token;
-  if (body) headers['Content-Type'] = 'application/json';
-  let response;
-  let result;
+function error(code) {
+  return Object.assign(new Error(messages[code] || '本机服务未能核实请求。'), { code });
+}
+
+async function request(path, { body, signal, file, options } = {}) {
+  const upload = file != null;
+  const post = upload || body != null;
+  let response, result;
   try {
     response = await fetch('/api/' + path, {
-      method, headers, body: JSON.stringify(body), signal, mode: 'same-origin', redirect: 'error',
+      method: post ? 'POST' : 'GET', signal, mode: 'same-origin', referrerPolicy: 'same-origin', redirect: 'error', cache: 'no-store',
+      headers: post ? {
+        ...(options && { 'X-Ledger-Options': encodeURIComponent(JSON.stringify(options)) }),
+        'Content-Type': upload ? 'application/octet-stream' : 'application/json' } : {},
+      body: upload ? file : JSON.stringify(body),
     });
     result = await response.json();
   } catch (err) {
     if (signal?.aborted) throw err;
-    throw new Error(body ? '未收到有效回执，请先核对账本再重试。' : '无法读取本地账本，请检查服务后重试。');
+    throw new Error(post ? '未收到有效回执，请用原请求重试。' : '无法读取本地账本。');
   }
-  if (response.ok && result && !result.error) return result;
-  const code = result?.error;
-  let message = messages[code] || code || '操作失败，请重试。';
-  if (response.status === 404 || response.status === 405) message = '当前本地服务不支持此操作，请更新服务。';
-  if (String(code).startsWith('Multiple amounts found')) message = '有多个金额，请用逗号分开每笔交易。';
-  throw Object.assign(new Error(message), { code, candidates: result?.candidates, status: response.status });
-}
-
-export const workbench = (params, signal, token) => request('view?' + params, { signal, token });
-export const checkup = (month, deep) => request('checkup?' + new URLSearchParams(
-  deep ? { deep: '1', limit: '100' } : { month },
-));
-export function analysis(name, params) {
-  if (name === 'group') {
-    const body = { ...Object.fromEntries(params), details: true };
-    for (const key of ['include', 'exclude']) body[key] = params.getAll(key);
-    return request('group', { method: 'POST', body });
-  }
-  return request('month-check?details=1&' + params);
-}
-export const bill = (month, signal) => request('bill?' + new URLSearchParams({ month }), { signal });
-export const preview = text => request('record/preview', { method: 'POST', body: { text } });
-
-export function previewSplits({ kind, row }, body) {
-  return request('record/preview', { method: 'POST', body: kind === 'edit'
-    ? { ...body, target: 'update', id: row.id } : { ...body, target: 'record' } });
-}
-
-export function onFundsPreview({ action, operation_id, ...fields }) {
-  return request('record/preview', { method: 'POST', body: { ...fields, target: action } });
-}
-
-export async function onFundsCommit({ action, id, ...body }, previewResult) {
-  if (previewResult?.saved !== false || previewResult.revision !== body.expected_revision ||
-      previewResult.write_token !== body.context_token) {
-    throw Object.assign(new Error(messages.stale_revision), { code: 'stale_revision' });
-  }
-  if (action === 'update_account' && id && previewResult.account?.id === id &&
-      previewResult.account.role === body.role) {
-    return request('accounts/' + encodeURIComponent(id), { method: 'PATCH', body });
-  }
-  if (action === 'record' || (action === 'update' && id)) {
-    const receipt = await write(action === 'record' ? { kind: 'new' } : { kind: 'edit', row: { id } }, body);
-    const actual = action === 'record' ? receipt.added[0] : receipt.updated;
-    const expected = previewResult.rows?.[0];
-    const links = expected?.custody_settlements;
-    if (links?.length && actual?.occurred_at === expected.occurred_at &&
-        actual.custody_settlements?.length === links.length &&
-        links.every(({ incoming_id, split_id, amount }, index) => {
-          const link = actual.custody_settlements[index];
-          return link?.incoming_id === incoming_id && link.split_id === split_id && link.amount === amount;
-        })) return receipt;
-  }
-  throw new Error('未能核实操作回执，请刷新账本后核对。');
-}
-
-export async function projection(name, data, signal) {
-  const path = name === 'accounts' ? 'accounts' :
-    'summary?' + new URLSearchParams({ month: data.month, compare: '1', yoy: '1' });
-  const result = await request(path, { signal });
-  if (!result.totals || (result.currency && result.currency !== data.currency)) {
-    throw new Error('汇总数据与当前账本不匹配，请刷新后核对。');
-  }
-  // Legacy /summary has no version fields. New projections must match the displayed book.
-  if ((result.revision != null && result.revision !== data.revision) ||
-      (result.write_token != null && result.write_token !== data.write_token)) {
-    throw new Error('账本已更新，请刷新后核对。');
-  }
+  if (result?.conflicts?.length) throw Object.assign(error(result.conflicts[0].code), { receipt: result });
+  if (!response.ok || !result || result.error) throw error(result?.error);
   return result;
 }
 
-export async function write(edit, body) {
-  const transactions = 'transactions';
-  if (!body.context_token || !body.operation_id || !Number.isInteger(body.expected_revision)) {
-    throw new Error('缺少版本信息，请刷新账本后重试。');
-  }
-  if (['budget', 'new', 'resume'].includes(edit.kind)) {
-    const path = { budget: 'budgets', new: 'record', resume: 'record/resume' }[edit.kind];
-    const result = await request(path, { method: 'POST', body });
-    const valid = edit.kind === 'budget' ? result.saved && result.budget?.id :
-      Array.isArray(result.added) && result.count === result.added.length &&
-      (edit.kind === 'new' ? result.count > 0 : result.continued_from === body.resume_operation);
-    if (!valid || result.operation_id !== body.operation_id || !Number.isInteger(result.revision)) {
-      throw new Error('未能核实操作回执，请刷新账本后核对。');
-    }
-    return result;
-  }
-  if (edit.kind === 'edit') {
-    const result = await request(transactions + '/' + encodeURIComponent(edit.row.id), { method: 'PATCH', body });
-    if (!result.saved || result.operation_id !== body.operation_id || result.updated?.id !== edit.row.id) {
-      throw new Error('未能核实操作回执，请刷新账本后核对。');
-    }
-    return result;
-  }
-  const undo = edit.kind === 'undo';
-  if (!(undo ? body.apply === true && body.target_operation_id : edit.kind === 'delete' && body.confirm === true && edit.row.id)) {
-    throw new Error('缺少确认信息，请刷新账本后重试。');
-  }
-  const result = undo ? await request('undo', { method: 'POST', body }) :
-    await request(transactions + '/' + encodeURIComponent(edit.row.id), { method: 'DELETE', body });
-  if (result.operation_id !== body.operation_id || !Number.isInteger(result.revision) ||
-      (undo ? !result.saved || result.target_operation_id !== body.target_operation_id : result.deleted?.id !== edit.row.id)) {
-    throw new Error('未能核实操作回执，请刷新账本后核对。');
-  }
-  return result;
+export async function session(signal) {
+  const meta = await request('session', { signal });
+  if (!meta.book_id || !Number.isSafeInteger(meta.revision)) throw error('invalid_request');
+  return { ...meta, settings: typeof meta.settings === 'string' ? JSON.parse(meta.settings) : meta.settings };
 }
+
+export async function query(view, filters, meta, signal) {
+  const result = await request('query?' + new URLSearchParams({ view, ...filters }), { signal });
+  if (result.revision !== meta.revision) throw error('stale_revision');
+  return result.data;
+}
+
+export function parseStatement(file, provider, options) {
+  const format = file.name.split('.').at(-1).toLowerCase();
+  return request('parse?' + new URLSearchParams({ provider, format }), { file, options });
+}
+
+export function previewRequest({ book_id, revision }, payload) {
+  return { ...payload, book_id, expected_revision: revision, op_id: crypto.randomUUID(), mode: 'preview', dry_run: true };
+}
+
+export function confirmation(preview, receipt) {
+  if (preview.mode !== 'preview' || preview.dry_run !== true || receipt.saved !== false ||
+      receipt.op_id !== preview.op_id || receipt.revision !== preview.expected_revision ||
+      !Array.isArray(receipt.conflicts) || receipt.conflicts.length || !receipt.result_hash?.trim()) {
+    throw error('result_hash_required');
+  }
+  return { ...preview, mode: 'confirm', dry_run: false, confirm: true, result_hash: receipt.result_hash };
+}
+
+export async function write(body) {
+  if (!['preview', 'confirm'].includes(body.mode)) throw error('invalid_mode');
+  const receipt = await request('write', { body });
+  if (body.mode === 'preview') confirmation(body, receipt);
+  else if (receipt.saved !== true || receipt.op_id !== body.op_id || !Number.isSafeInteger(receipt.revision) ||
+           !Array.isArray(receipt.conflicts) || receipt.conflicts.length || receipt.result_hash !== body.result_hash) {
+    throw new Error('提交回执不完整，请核对操作编号并用原请求重试。');
+  }
+  return receipt;
+}
+
+// Bind each decision to exactly one source row. No blanket duplicate override.
+export function decide(payload, conflict, decision) {
+  const copy = structuredClone(payload);
+  const item = conflict.row == null
+    ? copy.items?.length === 1 && copy.items[0]
+    : copy.items?.find(i => i.row === conflict.row);
+  if (!item) throw error('invalid_request');
+  delete item.link_to;
+  delete item.distinct_from;
+  delete item.skip;
+  if (decision === 'skip' && copy.action === 'import') item.skip = true;
+  else if (decision === 'distinct' && conflict.candidates?.length) item.distinct_from = [...conflict.candidates];
+  else if (conflict.candidates?.includes(decision)) item.link_to = decision;
+  else throw error('invalid_reference');
+  return copy;
+}
+
+export { workbench, projection } from './workbench-view.mjs';
