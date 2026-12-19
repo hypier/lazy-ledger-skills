@@ -60,8 +60,10 @@ function Records({ rows, adjust, busy, excluded, basis }) {
               account, row.excluded_from_totals && '原流水排除'].filter(Boolean).join(' · ')}</small>
             {!hidden && row.sources?.filter(s => s.ref).map(s => <small key={s.id + s.ref}>{s.label} · {s.ref}</small>)}
           </span>
-          <span>{money(row.amount)}{basis === 'income' && row.income_effect != null &&
-            <small>{row.income_label || '计入收入'} {money(row.income_effect)}</small>}</span>
+          <span className="ls-record-amount"><span>{money(row.amount)}</span>
+            {basis === 'income' && row.income_effect != null &&
+              <small>{row.income_label || '计入收入'} <span>{money(row.income_effect)}</span></small>}
+          </span>
         </button>
         {adjust && <button type="button" className="ls-link" disabled={busy}
           onClick={() => adjust(row)}>{excluded ? '恢复' : '排除'}</button>}

@@ -48,6 +48,12 @@ before(async () => {
       [52, 3, 143, 22, 82, 49, 160, 299, 92, 37, 63, 140, 75, 95, 21, 203, 64, 85, 24, 70][i],
       'expense', { category: ['餐饮', '交通', '购物', '娱乐', '医疗'][i % 5] })),
     row('2024-06-08', 8900, 'income'), row('2024-06-12', 119, 'refund'),
+    row('2023-10-02', 300),
+    row('2024-09-02', 12600, 'income'), row('2024-10-02', 12500, 'income'),
+    ...[['09-19', 266.25], ['09-03', 72.25], ['09-11', 64.25], ['10-11', 549.25], ['10-03', 392.25], ['10-19', 305.25]]
+      .map(([day, value]) => row('2024-' + day, value, 'expense', { category: '购物', merchant: '换季衣物' })),
+    row('2024-09-05', 3337), row('2024-10-05', 3542.4),
+    row('2024-10-13', 12500, 'expense', { ...excluded, category: '余额调整' }),
   ] });
   original = await readFile(fixture.file, 'utf8');
   bundle = await build({
@@ -320,6 +326,79 @@ test('all dimensions fit a narrow viewport and redact amounts, visual encodings,
     await redacted();
   }
   await capture(page, 'private-mobile');
+});
+
+// Check the rendered currency token itself, even when the surrounding text wraps.
+async function measureAmounts(scope) {
+  return scope.evaluate(root => {
+    const results = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      for (const match of node.data.matchAll(/[+-]?¥[\d,]+\.\d{2}/g)) {
+        const range = document.createRange();
+        range.setStart(node, match.index);
+        range.setEnd(node, match.index + match[0].length);
+        const rects = [...range.getClientRects()].filter(r => r.width);
+        if (!rects.length) continue;
+        const parent = node.parentElement;
+        const box = (parent.closest('button, td, summary') || parent).getBoundingClientRect();
+        const fits = rects.every(r => r.left >= box.left - 1 && r.right <= box.right + 1);
+        results.push({ text: match[0], lines: new Set(rects.map(r => r.top)).size, fits });
+      }
+    }
+    return results;
+  });
+}
+
+for (const width of [320, 390, 1280]) test('intact amounts in stats and monthly at ' + width, async t => {
+  const page = await makePage(t, width);
+  await visit(page);
+  const bad = [];
+  for (const screen of ['stats', 'monthly']) {
+    await page.evaluate(page => window.render({ page, month: '2024-10' }), screen);
+    await expect(button(page, screen === 'stats' ? '查看月报' : '查看统计')).toBeVisible();
+    const compare = region(page, '收支同环比');
+    const check = region(page, '月度支出体检');
+    async function inspect(scope, name, expected) {
+      await expect(scope).toContainText(expected);
+      const amounts = await measureAmounts(scope);
+      assert.ok(amounts.some(item => item.text === expected), name);
+      bad.push(...amounts.filter(item => item.lines !== 1 || !item.fits).map(item => ({ screen, name, ...item })));
+      assert.ok(await scope.evaluate(el => el.scrollWidth <= el.clientWidth));
+      await fits(page);
+      if (process.env.OPENUI_TEST_SCREENSHOTS && screen === 'monthly') {
+        await scope.screenshot({ path: path.join(process.env.OPENUI_TEST_SCREENSHOTS, name + '-' + width + '.png') });
+      }
+    }
+    await expect(button(compare, '查看环比对比期家庭收入明细')).toHaveText('¥12,600.00');
+    await inspect(compare, 'comparison', '¥12,500.00');
+    await inspect(region(page, '本月收支摘要'), 'summary', '¥12,500.00');
+    await button(compare, '查看环比本期家庭收入明细').click();
+    const dialog = page.getByRole('dialog');
+    await inspect(dialog, 'dialog-income', '¥12,500.00');
+    await button(dialog, '关闭明细').click();
+    await button(compare, '查看环比对比期支出明细').click();
+    await expect(dialog).toContainText('2024-09-01 至 2024-09-30');
+    await inspect(dialog, 'dialog-interval', '¥266.25');
+    await button(dialog, '关闭明细').click();
+    await button(check, '查看支出变化').click();
+    await check.locator('summary').filter({ hasText: '购物' }).click();
+    await inspect(check, 'comparison-rows', '¥549.25');
+    await button(check, '排除').first().click();
+    await expect(check).toContainText('已临时排除 1 笔');
+    await button(check, '恢复').click();
+    await expect(check).not.toContainText('已临时排除');
+    await inspect(region(page, '不计收支汇总'), 'neutral', '-¥12,500.00');
+    if (screen === 'stats') {
+      await page.getByLabel('查看日期').selectOption('2024-10-02');
+      await inspect(region(page, '每日收支'), 'daily', '¥12,500.00');
+      await tab(page, '按账户').click();
+      await inspect(region(page, '账户收支'), 'accounts', '¥12,500.00');
+      await tab(page, '按类型').click();
+      await inspect(region(page, '收支类型'), 'types', '-¥12,500.00');
+    }
+  }
+  assert.deepEqual(bad, []);
 });
 
 test('unavailable, failing and timed-out local AI never block the report', async t => {
