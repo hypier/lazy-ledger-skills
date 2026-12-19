@@ -362,7 +362,7 @@ def build_parser():
     p_insight.add_argument("--json", action="store_true")
     p_insight.set_defaults(func=commands.insight_command)
 
-    p_doctor = sub.add_parser("doctor", help="Validate ledger data and report likely duplicates")
+    p_doctor = sub.add_parser("doctor", help="Compatibility output for checkup --deep")
     p_doctor.add_argument("--ledger", required=True)
     p_doctor.add_argument("--json", action="store_true")
     p_doctor.set_defaults(func=commands.doctor_command)
@@ -412,7 +412,15 @@ def main(argv=None):
                           "message": "Likely duplicate transaction. Pass --allow-duplicate to add anyway."},
                          ensure_ascii=False, indent=2), file=sys.stderr)
         raise
-    if getattr(args, "ledger", None) and args.command not in {"request", "context", "serve", "history", "checkup", "group", "month-check"}:
+    # Business writes flush after committing. A read must never drain old work.
+    subcommand = getattr(args, args.command + "_command", getattr(args, "action", None))
+    maintenance_write = (args.command, subcommand) in {
+        ("profile", "apply"), ("schema", "register"), ("advance", "settle"), ("advance", "writeoff"),
+        ("review", "refresh"), ("review", "resolve"), ("habit", "rebuild"),
+        ("proposal", "commit"), ("import", "commit"),
+    } or args.command in {"prefer", "import-tsv"} or (
+        args.command in {"proposal", "metadata-migrate", "migrate"} and getattr(args, "apply", False))
+    if maintenance_write:
         from ledger_core.services.history import flush_auto_sync
         result = flush_auto_sync(args.ledger)
         if result:

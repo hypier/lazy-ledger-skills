@@ -27,7 +27,7 @@ const ledger = async () => JSON.parse(await readFile(path.join(folder, 'fixture.
 const flow = page => page.getByRole('table', { name: '流水明细', exact: true });
 const responseFor = (page, method, route) => page.waitForResponse(response => {
   const url = new URL(response.url());
-  return url.origin === origin && url.pathname === '/api/workbench/' + route &&
+  return url.origin === origin && url.pathname === '/api/' + route &&
     response.request().method() === method;
 });
 
@@ -398,7 +398,7 @@ test('live workbench records a row, preserves edit fields, rejects stale edits a
   await field(add, '分类').selectOption('餐饮');
   await field(add, '对方').fill('测试新流水');
   await field(add, '日期').fill('2026-10-25');
-  const added = responseFor(page, 'POST', 'transactions');
+  const added = responseFor(page, 'POST', 'record');
   await button(add, '保存流水').click();
   assert.ok((await added).ok());
   assert.equal((await ledger()).transactions.find(row => row.merchant === '测试新流水')?.amount, 19.5);
@@ -448,7 +448,12 @@ test('live workbench records a row, preserves edit fields, rejects stale edits a
   await field(budget, '预算金额').fill('1200');
   const saved = responseFor(page, 'POST', 'budgets');
   await button(budget, '保存预算').click();
-  assert.ok((await saved).ok());
+  const budgetReply = await saved;
+  assert.ok(budgetReply.ok());
+  const data = budgetReply.request().postDataJSON();
+  assert.ok(data.context_token && data.operation_id && Number.isInteger(data.expected_revision));
+  assert.equal((await budgetReply.json()).operation_id, data.operation_id);
+  assert.equal((await (await page.request.post(budgetReply.url(), { data })).json()).replayed, true);
   const updated = (await ledger()).budgets.filter(item => item.month === '2026-10' && item.category === '餐饮');
   assert.deepEqual(updated.map(item => item.amount), [1200]);
 
@@ -482,7 +487,7 @@ test('quick entry previews on device, blocks missing details and saves both rows
   await expect(dialog.getByRole('listitem').last()).toContainText('¥36.00');
   assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), true);
   assert.deepEqual(await ledger(), before);
-  const posting = responseFor(page, 'POST', 'transactions');
+  const posting = responseFor(page, 'POST', 'record');
   await button(dialog, '确认记入 2 笔').click();
   const response = await posting;
   assert.ok(response.ok());
@@ -492,7 +497,7 @@ test('quick entry previews on device, blocks missing details and saves both rows
   assert.equal(after.revision, before.revision + 1);
   assert.equal(after.transactions.length, before.transactions.length + 2);
   await expect(page.getByText('已保存 2 笔流水。')).toBeVisible();
-  await expect(field(page, '月份')).toHaveValue(receipt.month.key);
+  await expect(field(page, '月份')).toHaveValue(receipt.added[0].occurred_at.slice(0, 7));
 });
 
 test('a possible duplicate keeps its draft and needs an explicit choice for one transaction', async t => {
@@ -506,7 +511,7 @@ test('a possible duplicate keeps its draft and needs an explicit choice for one 
     await field(dialog, '日期').fill('2026-11-04');
     await field(dialog, '金额').fill('22.45');
     await field(dialog, '对方').fill('十一月交通');
-    const conflict = responseFor(page, 'POST', 'transactions');
+    const conflict = responseFor(page, 'POST', 'record');
     await button(dialog, '保存流水').click();
     const payload = await (await conflict).json();
     assert.equal(payload.error, 'likely_duplicate');
@@ -534,12 +539,19 @@ test('checking the ledger is read only and filtering one page never blocks openi
   const basic = await (await checkup).json();
   assert.equal(basic.read_only, true);
   assert.equal(basic.current_accounts, undefined);
+  assert.equal(basic.integrity, undefined);
+  const deep = page.waitForResponse('**/api/checkup?deep=1**');
+  await button(page, '全账本详查').click();
+  const diagnostics = await (await deep).json();
+  assert.equal(diagnostics.read_only, true);
+  assert.ok(Array.isArray(diagnostics.integrity.issues));
+  await expect(page.getByText(/全账本详查包含/)).toBeVisible();
   await expect(page.getByText(/已检查 .* 笔流水/)).toBeVisible();
   await button(page, '流水').click();
   let release;
   const gate = new Promise(resolve => { release = resolve; });
   t.after(() => release());
-  await page.route('**/api/workbench?**', async route => {
+  await page.route('**/api/view?**', async route => {
     await gate;
     await route.continue();
   });
@@ -572,11 +584,12 @@ test('stale previews preserve input and require fresh confirmation, including du
   await button(dialog, '预览流水').click();
   await expect(button(dialog, '确认记入 1 笔')).toBeEnabled();
   const before = await ledger();
-  const post = data => page.request.post(origin + '/api/workbench/transactions', { data });
+  const post = data => page.request.post(origin + '/api/record', { data });
   const other = await post({ expected_revision: before.revision, operation_id: 'other-client',
-    date: '2026-10-30', amount: 989, type: 'expense', merchant: '另一窗口' });
+    context_token: (await (await page.request.get(origin + '/api/view')).json()).write_token,
+    items: [{ date: '2026-10-30', amount: 989, type: 'expense', merchant: '另一窗口' }] });
   assert.ok(other.ok());
-  const stale = responseFor(page, 'POST', 'transactions');
+  const stale = responseFor(page, 'POST', 'record');
   await button(dialog, '确认记入 1 笔').click();
   assert.equal((await (await stale).json()).error, 'stale_revision');
   await expect(text).toHaveValue(phrase);
@@ -589,7 +602,7 @@ test('stale previews preserve input and require fresh confirmation, including du
   await button(dialog, '预览流水').click();
   await button(dialog, '确认记入 1 笔').click();
   await expect(dialog.getByRole('alert')).toContainText('发现相似流水');
-  const confirm = responseFor(page, 'POST', 'transactions');
+  const confirm = responseFor(page, 'POST', 'record');
   await button(dialog, '确实是另一笔').click();
   const confirmed = await confirm;
   assert.ok(confirmed.ok());
@@ -654,7 +667,7 @@ test('missing amounts require a separate choice, persist after reload and can be
   await input.press('Enter');
   await expect(first).toBeVisible();
   assert.deepEqual(await ledger(), before);
-  const save = responseFor(page, 'POST', 'transactions');
+  const save = responseFor(page, 'POST', 'record');
   await first.click();
   const receipt = await (await save).json();
   assert.deepEqual(receipt.saved_lines, [1, 2]);
@@ -674,7 +687,7 @@ test('missing amounts require a separate choice, persist after reload and can be
   await button(banner, '补填金额').click();
   await expect(skip.last()).not.toBeChecked();
   await field(dialog, '第 3 笔金额').fill('18');
-  const resumed = responseFor(page, 'POST', 'transactions');
+  const resumed = responseFor(page, 'POST', 'record/resume');
   await button(dialog, '确认补记 1 笔').click();
   const second = await (await resumed).json();
   assert.equal(second.continued_from, receipt.operation_id);
@@ -687,7 +700,7 @@ test('missing amounts require a separate choice, persist after reload and can be
   await button(banner, '补填金额').click();
   await skip.check();
   await expect(field(dialog, '第 4 笔金额')).toBeDisabled();
-  const skipped = responseFor(page, 'POST', 'transactions');
+  const skipped = responseFor(page, 'POST', 'record/resume');
   await button(dialog, '确认跳过 1 笔').click();
   const third = await (await skipped).json();
   assert.deepEqual(third.skipped_lines, [4]);

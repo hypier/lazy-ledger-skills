@@ -90,19 +90,12 @@ def dispatch(args):
             generation_dispatch(args)
             return
         if args.command in {"checkup", "group", "month-check"}:
-            from ..services import checkup
-            from ..storage import repository
-            ledger = repository.load(args.ledger, create=False, read_only=True)
-            if args.command == "month-check":
-                result = checkup.month_check(ledger, month=args.month, exclude=args.exclude, details=args.details)
-            elif args.command == "group":
-                result = checkup.group(ledger, month=args.month, start=args.start, end=args.end, tag=args.tag,
-                                       merchant=args.merchant, member=args.member, query=args.query,
-                                       include=args.include, exclude=args.exclude)
-            else:
-                result = checkup.checkup(ledger, month=args.month, start=args.start, end=args.end,
-                                         account=args.account, source=args.source, code=args.code,
-                                         limit=args.limit, details=args.details)
+            from ..services import business
+            params = {k: v for k, v in vars(args).items()
+                      if k not in {"command", "ledger", "func", "json"} and v is not None}
+            if args.command == "group":
+                params["details"] = True
+            result = business.execute(args.ledger, args.command.replace("-", "_"), params)
         elif args.command == "metadata-migrate":
             result = migrations.apply(args.ledger, read(args.input)) if args.apply else migrations.prepare(args.ledger, read(args.input))
         elif args.command == "proposal":
@@ -178,6 +171,7 @@ def add_commands(sub):
             p.add_argument("--exclude", action="append", default=[], help="Omit a transaction ID for this view only")
         if name != "group":
             p.add_argument("--details", action="store_true", help="Include supporting transaction rows")
+            p.add_argument("--deep", action="store_true", help="Include historical trends and checkup integrity checks")
         if name == "checkup":
             p.add_argument("--account", help="Account name or ID")
             p.add_argument("--source", help="Statement provider or source")

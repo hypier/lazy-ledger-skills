@@ -45,8 +45,8 @@ caller implementing an interactive client should use `require_context=True`.
 
 ## Versioned requests
 
-All new HTTP mutations and every non-record write need the following fields.
-The working UI can reuse `GET /api/workbench`. New reads also return a
+All HTTP mutations and every non-record write need the following fields.
+The working UI can reuse `GET /api/view`. New reads also return a
 `revision` and `write_token`. For CLI review use `context --task record` for
 the guard pair and inspect the appropriate specialist context and profile.
 
@@ -71,14 +71,19 @@ body and pass a path ID only in the URL. Results and errors are top-level object
 
 | Action | HTTP | Fields and result |
 |---|---|---|
+| `workbench` | GET /api/view | Paginated page data, pending entries and the guards. Reuse rows only with matching `X-Ledger-Version` and `rows_month`. |
+| `preview` | POST /api/record/preview | Read-only `text` preview. Check `rows`, `needs_account` per row and `can_save_clear`. |
 | `record` | POST /api/record | `items` and optional `original`, or `text`. Returns `added`, `count`, `batch_totals` and affected `balances`. |
 | `resume` | POST /api/record/resume | `resume_operation` is the prior receipt ID. Use one-based `answers` and/or `corrections`. Check `pending`, `corrected`, `skipped_lines` and `saved_lines`. |
-| `update` | PATCH /api/transactions/{id} or /api/workbench/transactions/{id} | Supply the guards and just the changed fields. Send `id` locally. The protected response has `updated` and `balances`. |
-| `delete` | DELETE /api/workbench/transactions/{id} or /api/transactions/{id} | Send `id` locally and `confirm=true`. Both routes reject an empty body. Returns `deleted` and affected `balances`. |
+| `update` | PATCH /api/transactions/{id} | Supply the guards and just the changed fields. Send `id` locally. The protected response has `updated` and `balances`. |
+| `delete` | DELETE /api/transactions/{id} | Send `id` locally and `confirm=true`. An empty body is rejected. Returns `deleted` and affected `balances`. |
 | `undo` | POST /api/undo | `target_operation_id` identifies the successful receipt. Use a new operation ID. Preview first when needed. Only `apply=true` saves the reversal. Changed targets are blocked. |
 | `import` | POST /api/import | Preview UTF-8 CSV or TSV in `content`. Check `errors`, `mismatches`, `review`, `dispositions`, `source_total` and `ready`. Apply only a reviewed, ready plan with the same inputs plus `preview_token` and `apply=true`. |
-| `rules`, `set_rule` | GET or POST /api/rules | POST requires `confirm=true`, `phrase` and the explicitly authorized fields among `category`, `amount`, `merchant`, `account`, `type`, `method`. For revocation use the existing habit/profile workflow. |
+| `rules`, `set_rule` | GET or POST /api/rules | POST requires `confirm=true`, `phrase` and the explicitly authorized fields among `category`, `amount`, `merchant`, `account`, `type`, `method`. For an existing rule use PATCH /api/rules/{id} with confirmation. |
 | `set_budget` | POST /api/budgets | `amount` and optional `month`, `category`. |
+| `delete_budget`, `delete_rule` | DELETE /api/budgets/{id} or /api/rules/{id} | Requires `confirm=true` and the current guards. |
+| `set_category` | POST /api/categories or PATCH /api/categories/{old_name} | Use `name`, optional `parent` and `icon`. Supply the old name as `id` in a local rename. |
+| `bill`, `save_bill` | GET /api/bill or POST /api/bills | `month` selects a report. Send `body` and optional `title` to save an authorized letter. |
 | `add_account`, `update_account` | POST /api/accounts or PATCH /api/accounts/{id} | Use existing account fields. Only set `default` on explicit instruction. |
 | `transactions` | GET /api/transactions | Filter by `period`, `category`, `keyword` or `id`. The result includes `rows`, `total`, `page`, `pages` and `page_size`. |
 | `accounts` | GET /api/accounts | `accounts`, positive liabilities and assets in `totals`, `totals.net_assets` and `unknown_openings`. |
@@ -99,7 +104,7 @@ and set `save_clear=true`. An answer can be `{"line":2,"amount":18}` or an
 explicit `{"line":2,"skip":true}`. Corrections may change amount or category
 on unchanged ordinary receipt rows. Use a [coordinated proposal](runtime.md)
 for linked corrections. Account and rule changes need explicit corrections.
-See [record.md](record.md) for detailed safeguards and older commands.
+See [record.md](record.md) for detailed safeguards.
 
 For imports, provide `expected_count` and `expected_total` when supported by
 the statement. Optional `provider`, `account`, `links` mapping source line to
@@ -125,3 +130,19 @@ invalid fields or missing confirmation, 403 for an invalid origin, and 409 for
 `likely_duplicate`. Confirm a genuine duplicate separately with fresh guards
 and `allow_duplicate=true` for that single item. An import or undo preview has
 `saved=false`. Do not report it as a completed change.
+
+## Compatibility
+
+Use the routes above for new clients. Earlier versions of the local page may
+still be open. The old workbench paths and flat transaction forms forward to
+the same actions. They cannot omit guards. Refresh an old page before writing,
+especially a budget. A conflicting operation ID requires inspection of the
+original receipt before any retry. Use one text input or explicit items.
+The original summary query shape still serves clients that consume full
+insights. Use `period` or `yoy` for the compact projection.
+
+The public `checkup`, `group` and `month-check` commands forward to the service.
+The old `doctor` spelling only projects the integrity section of a deep check
+for scripts that consume flat issue codes. Legacy flag commands retain their
+receipt fields, parser options, local flag fingerprints and output formatting.
+New clients should send `request` and preserve the original guards on retry.

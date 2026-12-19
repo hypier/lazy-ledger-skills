@@ -313,6 +313,8 @@ def _analysis(action, book, params, period):
                                  code=params.get("code"), limit=limit, details=details, scan=scan)
         result["period"] = period
         result["scope"] = "仅列待核实的疑点，未确认的差额不计入收支。"
+        if result.get("analysis_skipped"):
+            return result
         coverage = result["coverage"]
         if not any(s["declared_period"] for s in coverage["statements"]):
             coverage["scope"] += "缺少覆盖本期的账单区间，无法确认是否漏记。"

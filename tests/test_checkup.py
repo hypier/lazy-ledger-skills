@@ -33,6 +33,43 @@ class CheckupTest(unittest.TestCase):
         self.now = clock.start()
         self.addCleanup(clock.stop)
 
+    def test_unified_duplicate_rules_keep_independent_orders_and_habits_quiet(self):
+        def duplicate(*rows):
+            self.rows[:] = rows
+            report = checkup.checkup(self.ledger, limit=100)
+            return {g["code"]: g for g in report["groups"]
+                    if g["code"] in {"duplicate_suspected", "source_conflict"}}
+
+        for attrs in ({"note": "订单晚餐"}, {"attachment": "same.png"}):
+            with self.subTest(attrs=attrs):
+                a, b = tx("a", 20, merchant="A", **attrs), tx("b", 20, merchant="B", **attrs)
+                result = duplicate(a, b)
+                self.assertEqual(result["duplicate_suspected"]["count"], 1)
+                self.assertEqual(set(result["duplicate_suspected"]["items"][0]["ids"]), {"a", "b"})
+                self.assertFalse(duplicate(dict(a, alipay_transaction_id="1"), dict(b, alipay_transaction_id="2")))
+        a = tx("a", 20, merchant="A")
+        self.assertEqual(duplicate(a, dict(a, id="b"))["duplicate_suspected"]["count"], 1)
+        self.assertTrue(duplicate(a, tx("b", 20.01, "2026-10-12", merchant="A")))
+        self.assertFalse(duplicate(a, tx("b", 20.02, "2026-10-12", merchant="A")))
+        self.assertFalse(duplicate(a, tx("b", 20.01, "2026-10-13", merchant="A")))
+        self.assertFalse(duplicate(*(tx(str(i), 20, f"2026-10-0{i}", merchant="A") for i in range(1, 6))))
+        self.assertTrue(duplicate(dict(a, type="income"), dict(a, type="income", id="b")))
+        self.assertFalse(duplicate(a, dict(a, type="income", id="b")))
+        source = duplicate(dict(a, alipay_transaction_id="1"), tx("b", 60, "2026-11-01",
+                           sources=[{"provider": "alipay", "transaction_id": "1"}]))
+        self.assertEqual(list(source), ["source_conflict"])
+
+    def test_checkup_integrity_is_opt_in_and_precedes_unsafe_arithmetic(self):
+        self.rows.append(tx("a", 20, method="invalid"))
+        with patch.object(checkup, "structural_issues", side_effect=AssertionError("deep pass")):
+            self.assertNotIn("integrity", checkup.checkup(self.ledger, scan="basic"))
+        report = checkup.checkup(self.ledger, scan="deep", limit=100)
+        self.assertIn("invalid_method", {g["code"] for g in report["groups"]})
+        self.rows.append(tx("a", "broken"))
+        report = checkup.checkup(self.ledger, scan="deep")
+        self.assertTrue(report["analysis_skipped"])
+        self.assertTrue({"invalid_amount", "duplicate_id"} <= {i["code"] for i in report["integrity"]["issues"]})
+
     def test_filter_after_matching_keeps_cross_period_evidence_and_decisions(self):
         self.rows.extend([
             tx("a", 10, "2026-09-30", merchant="店", account_id="acc_cash", source="manual"),

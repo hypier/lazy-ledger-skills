@@ -9,8 +9,7 @@ from ledger_core.domain.semantics import counts_as
 from ledger_core.domain.sources import category_confirmed, source_ids, transfer_hint
 from ledger_core.domain.vocabulary import (INCOME_ONLY_CATEGORIES, REQUIRED_TX_FIELDS, VALID_ACCOUNT_TYPES, VALID_METHODS, VALID_RELATIONS, VALID_TYPES)
 from ledger_core.services.analysis import (unmatched_refunds)
-from ledger_core.services.common import (account_names, find_account, known_category_names, safe_amount, validate_month)
-from ledger_core.services.interpretation import (likely_duplicate_candidates)
+from ledger_core.services.common import find_account, known_category_names, validate_month
 from .evidence import latest_observations
 
 
@@ -23,9 +22,16 @@ def add_issue(issues, code, message, tx=None, **extra):
 
 
 def doctor_report(ledger):
+    """Compatibility for callers consuming the original flat validation response."""
+    from .checkup import checkup
+    return checkup(ledger, scan="deep")["integrity"]
+
+
+def structural_issues(ledger):
     issues = []
     transactions = ledger.get("transactions", [])
     seen_ids = {}
+    categories = known_category_names(ledger)
     all_ids = {row.get("id") for row in transactions if isinstance(row, dict) and isinstance(row.get("id"), str)}
     for index, tx in enumerate(transactions):
         if not isinstance(tx, dict):
@@ -45,7 +51,7 @@ def doctor_report(ledger):
         if not isinstance(tx_type, str) or tx_type not in VALID_TYPES:
             add_issue(issues, "invalid_type", "Invalid transaction type", tx, value=tx_type)
         tx_category = tx.get("category")
-        if tx_category and (not isinstance(tx_category, str) or tx_category not in known_category_names(ledger)):
+        if tx_category and (not isinstance(tx_category, str) or tx_category not in categories):
             add_issue(issues, "unknown_category", "Unknown category", tx, value=tx_category)
         # Accounting invariant: an income-only category on a non-income row means
         # the event was classified inconsistently and would distort totals
@@ -53,7 +59,7 @@ def doctor_report(ledger):
         if (
             isinstance(tx_category, str)
             and tx_category in INCOME_ONLY_CATEGORIES
-            and tx_type in VALID_TYPES
+            and isinstance(tx_type, str) and tx_type in VALID_TYPES
             and tx_type != "income"
         ):
             add_issue(
@@ -78,7 +84,7 @@ def doctor_report(ledger):
         if "excluded_from_totals" in tx and not isinstance(tx.get("excluded_from_totals"), bool):
             add_issue(issues, "invalid_exclusion", "excluded_from_totals must be true or false", tx, value=tx.get("excluded_from_totals"))
         if tx.get("relation"):
-            if tx.get("relation") not in VALID_RELATIONS:
+            if not isinstance(tx["relation"], str) or tx["relation"] not in VALID_RELATIONS:
                 add_issue(issues, "invalid_relation", "Invalid transaction relation", tx, value=tx.get("relation"))
             related_id = tx.get("related_transaction_id")
             if not related_id:
@@ -101,27 +107,6 @@ def doctor_report(ledger):
                     add_issue(issues, "invalid_confidence", "Confidence must be between 0 and 1", tx, value=confidence)
             except (TypeError, ValueError):
                 add_issue(issues, "invalid_confidence", "Confidence must be numeric", tx, value=confidence)
-    # Reference collisions can span days and contradictory amounts. Ordinary
-    # duplicate checks need only the matching date and amount.
-    by_value, by_reference = defaultdict(list), defaultdict(list)
-    for index, tx in enumerate(transactions):
-        if not isinstance(tx, dict):
-            continue
-        bucket = by_value[(tx_day(tx), round(safe_amount(tx.get("amount")), 2))]
-        matches = set(bucket)
-        for reference in source_ids(tx):
-            matches.update(by_reference[reference])
-            by_reference[reference].append(index)
-        bucket.append(index)
-        duplicates = likely_duplicate_candidates((transactions[i] for i in sorted(matches)), tx)
-        for duplicate in duplicates:
-            add_issue(
-                issues,
-                "likely_duplicate",
-                "Likely duplicate transaction",
-                tx,
-                duplicate_id=duplicate.get("id"),
-            )
     account_ids = set()
     account_names = set()
     for index, account in enumerate(ledger.get("accounts", []) or []):
@@ -142,7 +127,7 @@ def doctor_report(ledger):
             add_issue(issues, "duplicate_account_name", "Duplicate account name", value=account_name)
         else:
             account_names.add(account_name)
-        if account.get("type") not in VALID_ACCOUNT_TYPES:
+        if not isinstance(account.get("type"), str) or account["type"] not in VALID_ACCOUNT_TYPES:
             add_issue(issues, "invalid_account", "Invalid account type", value=account.get("type"))
     budget_ids = set()
     budget_keys = set()
@@ -160,7 +145,7 @@ def doctor_report(ledger):
         budget_category = budget.get("category")
         if budget_category and not isinstance(budget_category, str):
             add_issue(issues, "invalid_budget", "Budget category must be a string", index=index, value=budget_category)
-        elif budget_category and (not isinstance(budget_category, str) or budget_category not in known_category_names(ledger)):
+        elif budget_category and (not isinstance(budget_category, str) or budget_category not in categories):
             add_issue(issues, "unknown_category", "Unknown budget category", value=budget_category)
         budget_month = budget.get("month")
         if budget_month and not isinstance(budget_month, str):
@@ -193,7 +178,7 @@ def doctor_report(ledger):
                 add_issue(issues, "duplicate_bill", "Duplicate bill month", value=month)
             else:
                 bill_months.add(month)
-    return {"ok": not issues, "issue_count": len(issues), "issues": issues}
+    return issues
 
 
 def statement_lines(entry):

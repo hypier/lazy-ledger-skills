@@ -483,7 +483,17 @@ def parse_text_transaction(text, ledger=None, currency="CNY", source="text", con
         proposal["account_reason"] = "卡号尾数无法唯一确定付款账户"
         return proposal
     apply_usage_defaults(proposal, ledger)
-    return apply_account_fields(proposal, ledger)
+    try:
+        return apply_account_fields(proposal, ledger)
+    except ValueError as exc:
+        if not getattr(ledger, "preview_only", False) or str(exc) not in {
+                "account_confirmation_required", "transfer_accounts_required"}:
+            raise
+        for key in ("account", "account_id", "to_account", "to_account_id"):
+            proposal.pop(key, None)
+        proposal["_unresolved_card"] = True
+        proposal["account_reason"] = "账户无法唯一确定，请填写明确账户。"
+        return proposal
 
 
 def parse_text_transactions(text, ledger=None, currency="CNY", source="text", *, require_amount=True):

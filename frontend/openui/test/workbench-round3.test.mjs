@@ -16,7 +16,7 @@ after(async () => {
 });
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const region = (page, name) => page.getByRole('region', { name, exact: true });
-const snapshot = async page => (await page.request.get(fixture.origin + '/api/workbench?month=2026-11')).json();
+const snapshot = async page => (await page.request.get(fixture.origin + '/api/view?month=2026-11')).json();
 const ledger = async book => JSON.parse(await readFile(book.file, 'utf8'));
 async function newPage(t, width, book = fixture) {
   const page = await browser.newPage({ viewport: { width, height: width < 600 ? 844 : 960 } });
@@ -97,9 +97,9 @@ test('empty local ledger recovers after load failure, saves once, and never fall
   const deletes = [], writes = [];
   page.on('request', request => {
     if (request.method() === 'DELETE') deletes.push(new URL(request.url()).pathname);
-    if (request.method() === 'POST' && request.url().endsWith('/transactions')) writes.push(request.postDataJSON());
+    if (request.method() === 'POST' && request.url().endsWith('/record')) writes.push(request.postDataJSON());
   });
-  await page.route('**/api/workbench?**', route => route.fulfill({ status: 503, body: 'offline' }), { times: 1 });
+  await page.route('**/api/view?**', route => route.fulfill({ status: 503, body: 'offline' }), { times: 1 });
   await page.goto(empty.origin + '/app');
   await expect(page.getByRole('alert')).toContainText('无法读取本地账本');
   await button(page, '重新载入').click();
@@ -134,7 +134,7 @@ test('empty local ledger recovers after load failure, saves once, and never fall
   const pending = page.waitForResponse(response => response.request().method() === 'DELETE');
   await button(dialog, '确认删除').click();
   const response = await pending;
-  assert.deepEqual(deletes, ['/api/workbench/transactions/' + afterSave.transactions[0].id]);
+  assert.deepEqual(deletes, ['/api/transactions/' + afterSave.transactions[0].id]);
   assert.ok(response.ok());
   await expect(button(page, '撤销本次操作')).toBeEnabled();
   assert.equal((await ledger(empty)).transactions.length, 0);
@@ -150,7 +150,7 @@ test('live account balances, repayment drilldown and comparable periods use one 
   const page = await newPage(t, 390, book);
   const api = book.origin + '/api/';
   async function write(method, route, operation_id, params) {
-    const { revision, write_token } = await (await page.request.get(api + 'workbench')).json();
+    const { revision, write_token } = await (await page.request.get(api + 'view')).json();
     const response = await page.request.fetch(api + route, { method, data: {
       expected_revision: revision, context_token: write_token, operation_id, ...params,
     } });
@@ -213,7 +213,7 @@ test('contract: account and summary projections show credit, transfers, partial 
     by_type: book.monthly_report.by_type.map(row => ({ ...row, amount: totals[row.id] || 0, count: totals[row.id] ? 1 : 0 })),
     transfers: { account: null, by_category: [{ category: '信用卡还款', total: 20, count: 1 }] },
   };
-  await page.route('**/api/workbench?**', route => route.fulfill({ json: {
+  await page.route('**/api/view?**', route => route.fulfill({ json: {
     ...book, month: '2025-11', months: ['2025-11'], totals, accounts, monthly_report: report,
     coverage: { ...book.coverage, last: '2025-11-15' }, raw_income: 330, by_income_member: { 成员甲: 330 },
     options: { ...book.options, accounts }, account_balance_groups: [{ id: 'other', label: '主账户', account_ids: ['bank', 'credit'], book_total: 1410 }],
@@ -273,11 +273,11 @@ test('contract: guarded delete rejects unconfirmed and stale requests, retries w
   let release;
   const gate = new Promise(resolve => { release = resolve; });
   t.after(release);
-  await page.route('**/api/workbench?**', async route => {
+  await page.route('**/api/view?**', async route => {
     if (book.revision === initial.revision + 2) await gate;
     await route.fulfill({ json: book });
   });
-  await page.route('**/api/workbench/transactions/*', route => {
+  await page.route('**/api/transactions/*', route => {
     const request = route.request();
     const body = request.postDataJSON();
     deletes.push({ body, method: request.method(), path: new URL(request.url()).pathname });
@@ -326,7 +326,7 @@ test('contract: guarded delete rejects unconfirmed and stale requests, retries w
   const operation = deletes[3].body.operation_id;
   assert.ok(operation && operation !== deletes[0].body.operation_id);
   assert.deepEqual(deletes[2], deletes[3]);
-  assert.deepEqual(deletes[3], { method: 'DELETE', path: '/api/workbench/transactions/' + row.id,
+  assert.deepEqual(deletes[3], { method: 'DELETE', path: '/api/transactions/' + row.id,
     body: { expected_revision: initial.revision + 1, context_token: 'changed', operation_id: operation, confirm: true } });
   await expect(page.getByText(row.merchant)).toHaveCount(0);
   await button(page, '撤销本次操作').click();

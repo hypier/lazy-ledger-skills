@@ -44,16 +44,17 @@ Compatibility entry points:
 
 Bind to a loopback address. `ledger open` and `serve --open` open the live
 ledger and run until stopped. The first JSON line gives the actual URL.
-The application queries a paginated projection at `/api/workbench`, current
-balances at `/api/accounts`, basic checks at `/api/checkup` and period comparisons
-at `/api/summary` with `compare=1&yoy=1`. Legacy summary parameters still return
-the full analysis.
-Its same-origin write endpoints use the existing core commands. Creation
-and transaction edits send a revision, context token and operation ID.
-Budget writes also check the revision under the ledger lock.
-Both transaction DELETE routes require `confirm=true`, an operation ID and
-the matching revision and context token. For undo, refresh the guards and use
-the original receipt ID as `target_operation_id` with a fresh operation ID.
+The application reads the paginated view at `/api/view`, accounts at
+`/api/accounts`, monthly facts at `/api/bill` and comparisons at
+`/api/summary` with `compare=1&yoy=1`. It uses `/api/checkup`,
+`/api/month-check` and read-only POST `/api/group` for analysis.
+
+Preview text at `/api/record/preview`. Post new entries to `/api/record`,
+follow-ups to `/api/record/resume` and budgets to `/api/budgets`.
+Edit or delete at `/api/transactions/{id}`. Every write needs the original
+revision, context token and operation ID. Delete requires `confirm=true`.
+For undo, refresh the guards and send the original receipt ID as
+`target_operation_id` with a fresh operation ID to `/api/undo`.
 See [request.md](request.md) for details on confirmation, retries and snapshots.
 
 Generate one-off visualizations from the minimal `report data` projection using

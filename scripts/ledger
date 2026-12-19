@@ -4,8 +4,8 @@
 # Wraps the three Python entry points so callers do not repeat the full
 # interpreter path, skill directory, and --ledger flag on every invocation.
 #
-#   ledger add --text "昨天微信 星巴克 38"
-#   ledger show --compare
+#   ledger request --input '{"action":"preview","text":"昨天微信 星巴克 38"}'
+#   ledger request --input '{"action":"summary","period":"this-month","compare":true}'
 #   ledger audit --json
 #   ledger shot prepare --image ./bill.jpg --output ./rows.tsv --json
 #
@@ -38,7 +38,7 @@ Usage: ledger <command> [options]
 Commands are forwarded to the matching script:
   <any ledger_tool subcommand>   request record add parse update delete show summary bill list
                                  checkup group month-check context history
-                                 recent find prefer habit account budget doctor
+                                 recent find prefer habit account budget
                                  import-tsv export backup render serve init
   open [options]                 Open the local ledger in your browser
   audit [options]                ledger_audit.py (needs the ledger)

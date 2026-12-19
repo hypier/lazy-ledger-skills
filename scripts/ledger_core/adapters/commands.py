@@ -1,4 +1,4 @@
-"""Command output adapters shared by the CLI and local HTTP service."""
+"""CLI argument and output adapters for the local services."""
 from ledger_core.domain import money
 import csv
 import functools
@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from ledger_core.storage.documents import ledger_lock, write_text_secure
 from ledger_core.domain.model import now_iso, default_currency, ledger_preferences
-from ledger_core.domain.metrics import account_balances, budget_progress, tx_day, month_key, compact_candidate, category_entries
+from ledger_core.domain.metrics import account_balances, tx_day, month_key, compact_candidate, category_entries
 from ledger_core.domain.semantics import counts_as, nature_of, settlement_of
 from ledger_advice import build_advice
 from ledger_brief import digest, render_brief
@@ -17,13 +17,12 @@ from ledger_core.services.findings import active_insights as build_findings
 from ledger_voice import compose_record
 
 from ledger_core.domain.vocabulary import (VALID_ADVANCE_STATES)
-from ledger_core.services.analysis import build_summary, collect_open_items, filter_from_args, filter_transactions, render_show, resolve_period
-from ledger_core.services.common import advance_remaining, advance_settled_amount, coerce_tags, load_ledger, load_optional_ledger, mutating, safe_amount, tx_sort_key
-from ledger_core.services.habits import habits_payload
-from ledger_core.services.inspections import (build_review_queue, doctor_report)
-from ledger_core.services.interpretation import (classify_event_detailed, extract_date_token, likely_duplicate_candidates, normalized_text, parse_text_transaction, parse_text_transactions)
-from ledger_core.services.mutations import add_to_ledger, add_transaction_result
-from ledger_core.services.presentation import attach_bill_file, build_bill_pack, format_list_row, render_bill_html, render_bill_pack
+from ledger_core.services.analysis import build_summary, collect_open_items, filter_from_args, render_show
+from ledger_core.services.common import advance_remaining, advance_settled_amount, coerce_tags, load_ledger, load_optional_ledger, safe_amount
+from ledger_core.services.inspections import build_review_queue
+from ledger_core.services.interpretation import (classify_event_detailed, extract_date_token, normalized_text, parse_text_transaction)
+from ledger_core.services import business
+from ledger_core.services.presentation import attach_bill_file, format_list_row, render_bill_html, render_bill_pack
 
 
 def json_command(func):
@@ -37,9 +36,34 @@ def json_command(func):
     return cli
 
 
+def _cli_write(args, action):
+    """Translate public flag spellings. Only a local command can supply a Namespace."""
+    params = {k: v for k, v in vars(args).items() if k not in {"func", "ledger", "json", "command"}
+              and not k.endswith("_command") and v is not None and v is not False}
+    if action == "delete":
+        params["confirm"] = params.pop("yes", False)
+    if action in {"delete_rule", "delete_budget", "set_rule"}:
+        params["confirm"] = True
+    if action == "delete_rule" and "phrase" in params:
+        params.setdefault("id", params.pop("phrase"))
+    if action == "set_category" and "old_name" in params:
+        params["id"] = params.pop("old_name")
+    if action == "update" and (args.exclude_from_totals or args.include_in_totals or args.not_mine):
+        params["excluded_from_totals"] = args.exclude_from_totals or args.not_mine
+    try:
+        return business.execute(args.ledger, action, params, cli_args=args)
+    except business.RequestError as exc:
+        if exc.payload["error"] == "operation_id_conflict":
+            raise SystemExit("Operation ID already used with different input") from exc
+        if exc.payload["error"] == "likely_duplicate":
+            from ..services.mutations import DuplicateTransaction
+            raise DuplicateTransaction(exc.payload["candidates"]) from exc
+        raise SystemExit(str(exc.__cause__ or exc)) from exc
+
+
 @json_command
 def add_transaction(args):
-    return add_transaction_result(args)
+    return _cli_write(args, "record")
 
 
 def brief_command(args):
@@ -97,7 +121,6 @@ def brief_command(args):
         print(line)
 
 
-@mutating
 def record_command(args):
     """Write a row the way ``add`` does, then say what it means.
 
@@ -105,9 +128,9 @@ def record_command(args):
     money". Same write path, same validation, same duplicate protection -- only
     the reply differs, which is why the two cannot drift apart.
     """
-    ledger = load_ledger(args.ledger, args.currency, current_only=True)
+    payload = _cli_write(args, "resume" if getattr(args, "resume_operation", None) else "record")
+    ledger = args.result_ledger
     currency = default_currency(ledger.get("currency"))
-    payload = add_to_ledger(args, ledger)
     # Enrich only the reply, leaving the saved rows and retry receipt untouched.
     payload["added"] = [{**row, "nature": nature_of(row), "settlement": settlement_of(row)}
                         for row in payload["added"]]
@@ -214,37 +237,34 @@ def digest_command(args):
     print("\n".join(lines))
 
 
+def _cli_read(args, action, **params):
+    try:
+        return business.execute(args.ledger, action, params, cli_args=args)
+    except business.RequestError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
 def summary_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    data = build_summary(ledger, args)
+    fields = ("month", "range", "start", "end", "query", "type", "category", "method", "account", "member", "compare")
+    data = _cli_read(args, "full_summary", **{k: getattr(args, k) for k in fields if getattr(args, k) is not None})
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return
-    print(render_show(data, ledger.get("currency", "CNY")).rstrip())
-
-
-def show_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    default_range = None if (args.month or args.start or args.end or args.range) else "this-month"
-    data = build_summary(ledger, args, default_range=default_range)
-    if args.json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
-        return
-    text = render_show(data, ledger.get("currency", "CNY")).rstrip()
-    if data["count"] == 0 and default_range == "this-month":
-        months = [month_key(tx.get("occurred_at")) for tx in ledger.get("transactions", []) if isinstance(tx, dict) and month_key(tx.get("occurred_at"))]
-        if months:
-            text += f"\n最近有记录的月份是 {max(months)}。"
+    text = render_show(data, data["currency"]).rstrip()
+    if data.get("latest_month"):
+        text += f"\n最近有记录的月份是 {data['latest_month']}。"
     print(text)
 
 
+show_command = summary_command
+
+
 def bill_show_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    pack = attach_bill_file(build_bill_pack(ledger, args.month), args.ledger)
+    pack = attach_bill_file(_cli_read(args, "bill", **({"month": args.month} if args.month else {})), args.ledger)
     if args.json:
         print(json.dumps(pack, ensure_ascii=False, indent=2))
         return
-    print(render_bill_pack(pack, ledger.get("currency", "CNY")).rstrip())
+    print(render_bill_pack(pack, pack.get("currency", "CNY")).rstrip())
 
 
 def bill_list_command(args):
@@ -285,28 +305,14 @@ def bill_render_command(args):
 
 
 def list_command(args):
-    ledger = load_ledger(args.ledger, create=False, read_only=True)
-    rows, period = filter_from_args(ledger["transactions"], args)
-    rows.sort(key=tx_sort_key, reverse=True)
-    total = len(rows)
-    selected = rows[: args.limit]
-    # Silent truncation is how "that day has no transactions" mistakes happen:
-    # always report how many matched and whether this is all of them.
-    truncated = total > len(selected)
+    result = _cli_read(args, "transactions")
     if args.json:
-        print(json.dumps({
-            "transactions": selected,
-            "count": len(selected),
-            "total": total,
-            "limit": args.limit,
-            "truncated": truncated,
-            "period": period,
-        }, ensure_ascii=False, indent=2))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return
-    for tx in selected:
+    for tx in result["transactions"]:
         print(format_list_row(tx))
-    if truncated:
-        print(f"（仅显示最近 {len(selected)} 笔，匹配共 {total} 笔；加 --limit {total} 查看全部）")
+    if result["truncated"]:
+        print("（仅显示最近 {count} 笔，匹配共 {total} 笔；加 --limit {total} 查看全部）".format(**result))
 
 
 def find_command(args):
@@ -366,20 +372,8 @@ def serve_command(args):
 
 def parse_command(args):
     ledger = load_optional_ledger(args.ledger, args.currency)
-    proposals = parse_text_transactions(
-        args.text,
-        ledger=ledger,
-        currency=args.currency or ledger.get("currency", "CNY"),
-        source=args.source,
-    )
-    for proposal in proposals:
-        duplicates = likely_duplicate_candidates(ledger.get("transactions", []), proposal)
-        if duplicates:
-            proposal["possible_duplicates"] = duplicates
-    if len(proposals) == 1:
-        print(json.dumps(proposals[0], ensure_ascii=False, indent=2))
-        return
-    print(json.dumps({"count": len(proposals), "proposals": proposals}, ensure_ascii=False, indent=2))
+    result = business.parse_proposals(ledger, args.text, currency=args.currency, source=args.source)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 def recent_command(args):
@@ -413,8 +407,7 @@ def insight_command(args):
 
 
 def doctor_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    report = doctor_report(ledger)
+    report = _cli_read(args, "checkup", deep=True)["integrity"]
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
@@ -582,8 +575,7 @@ advance_writeoff_command = json_command(_advance_writeoff_command)
 
 
 def habit_list_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    payload = habits_payload(ledger)
+    payload = _cli_read(args, "habits")
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
@@ -609,12 +601,8 @@ habit_rebuild_command = json_command(_habit_rebuild_command)
 
 
 def account_list_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    rows = account_balances(ledger)
-    payload = {
-        "default_account_id": ledger_preferences(ledger).get("default_account_id"),
-        "accounts": rows,
-    }
+    payload = _cli_read(args, "accounts")
+    rows = payload["accounts"]
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
@@ -625,10 +613,8 @@ def account_list_command(args):
 
 
 def budget_list_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    period = resolve_period(month=args.month, range_name=None if args.month else "this-month")
-    rows = filter_transactions(ledger["transactions"], start=period["start"], end=period["end"])
-    payload = budget_progress(ledger, rows, period)
+    result = _cli_read(args, "summary", period=args.month or "this-month")
+    period, payload = result["period"], result["budgets"]
     if args.json:
         print(json.dumps({"period": period, "budgets": payload}, ensure_ascii=False, indent=2))
         return
@@ -652,24 +638,21 @@ def init_command(args):
     if result.get("backup"): print("Backed up existing ledger to " + result["backup"])
     print(("Ledger already exists: " if result.get("exists") else "") + result["path"])
 
-# Preserve output adapters while exposing return-value services to HTTP.
-from ledger_core.services.mutations import bill_save_command as _bill_save_command
-bill_save_command = json_command(_bill_save_command)
-from ledger_core.services.mutations import update_command as _update_command
-update_command = json_command(_update_command)
-from ledger_core.services.mutations import delete_command as _delete_command
-delete_command = json_command(_delete_command)
-from ledger_core.services.mutations import category_set_command as _category_set_command
-category_set_command = json_command(_category_set_command)
-from ledger_core.services.mutations import habit_set_command as _habit_set_command
-habit_set_command = json_command(_habit_set_command)
-from ledger_core.services.mutations import habit_delete_command as _habit_delete_command
-habit_delete_command = json_command(_habit_delete_command)
-from ledger_core.services.mutations import account_add_command as _account_add_command
-account_add_command = json_command(_account_add_command)
-from ledger_core.services.mutations import account_update_command as _account_update_command
-account_update_command = json_command(_account_update_command)
-from ledger_core.services.mutations import budget_set_command as _budget_set_command
-budget_set_command = json_command(_budget_set_command)
-from ledger_core.services.mutations import budget_delete_command as _budget_delete_command
-budget_delete_command = json_command(_budget_delete_command)
+def _compat_command(action, key=None):
+    @json_command
+    def invoke(args):
+        receipt = _cli_write(args, action)
+        return receipt[key] if key else {"category": receipt["category"]}
+    return invoke
+
+
+bill_save_command = _compat_command("save_bill", "bill")
+update_command = _compat_command("update", "updated")
+delete_command = _compat_command("delete", "deleted")
+category_set_command = _compat_command("set_category")
+habit_set_command = _compat_command("set_rule", "rule")
+habit_delete_command = _compat_command("delete_rule", "deleted_rule")
+account_add_command = _compat_command("add_account", "account")
+account_update_command = _compat_command("update_account", "account")
+budget_set_command = _compat_command("set_budget", "budget")
+budget_delete_command = _compat_command("delete_budget", "deleted_budget")

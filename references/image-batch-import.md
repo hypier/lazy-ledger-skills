@@ -56,8 +56,8 @@ Run:
 
 ```bash
 "$LEDGER_SKILL_DIR/scripts/ledger" audit --json
-"$LEDGER_SKILL_DIR/scripts/ledger" doctor --json
-"$LEDGER_SKILL_DIR/scripts/ledger" show --month YYYY-MM --compare
+"$LEDGER_SKILL_DIR/scripts/ledger" checkup --deep --json
+"$LEDGER_SKILL_DIR/scripts/ledger" request --input '{"action":"summary","month":"YYYY-MM","compare":true}'
 ```
 
 Refresh `habit memory` after a large import. If the local app is running, verify `/api/health` and `/api/ledger`. Remove the temporary TSV and preview files after successful application; keep the real backup.

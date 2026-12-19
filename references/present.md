@@ -4,11 +4,11 @@ Load `context --task report` and the user's profile. The purpose of presentation
 is comprehension, not filling a fixed set of pages. Start with a concise answer
 in chat. A single fact needs no dashboard.
 
-- `show` / `brief`: current facts and actionable items in dialogue.
-- `summary --json` / `show --json`: shared metric input for a chart or report.
+- an `overview` request or `brief`: current facts and actionable items in dialogue.
+- a `summary` request: shared metric input for a chart or report.
 - `export`: portable CSV or JSON detail when requested.
-- `bill show --month YYYY-MM --json`: monthly facts and an existing saved letter.
-- `bill save --month YYYY-MM --title ... --body ...`: save the written report.
+- a `bill` request with `month`: monthly facts and an existing saved letter.
+- a guarded `save_bill` request with `month`, `title` and `body`: save the written report.
   This does not create HTML. Avoid unsupported claims or moral judgments.
 
 Choose a graph for a trend or comparison when it makes the answer easier to

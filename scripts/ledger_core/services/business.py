@@ -1,4 +1,5 @@
 """Local JSON business boundary. The caller selects the book, never the payload."""
+import uuid
 from types import SimpleNamespace
 
 from ..domain import vocabulary
@@ -6,17 +7,18 @@ from ..domain.model import SCHEMA_VERSION
 from ..domain.money import decimal_amount
 from ..storage import change_history, repository
 from ..storage.documents import ledger_lock
-from . import common, habits, history, imports, mutations, proposals
+from . import analysis, common, habits, history, imports, mutations, proposals
 from .analysis import affected_balances
 from .interpretation import likely_duplicate_candidates
 
-READS = {"accounts", "transactions", "summary", "checkup", "month_check", "group", "overview", "todos", "rules"}
+READS = {"accounts", "transactions", "summary", "checkup", "month_check", "group", "overview", "todos", "rules",
+         "preview", "workbench", "bill", "full_summary", "habits", "parse"}
 WRITES = {"record", "resume", "update", "delete", "undo", "import", "set_rule", "set_budget",
-          "add_account", "update_account"}
+          "add_account", "update_account", "delete_budget", "delete_rule", "set_category", "save_bill"}
 GUARDS = {"operation_id", "expected_revision", "context_token", "background_history"}
 TX_FIELDS = {"amount", "type", "category", "merchant", "note", "date", "occurred_at",
              "method", "account", "to_account", "excluded_from_totals"}
-ROW_FIELDS = ("id", "type", "amount", "currency", "occurred_at", "category", "merchant", "note", "method",
+ROW_FIELDS = ("id", "type", "source", "amount", "currency", "occurred_at", "category", "merchant", "note", "method",
               "account", "account_id", "to_account", "to_account_id", "advance", "excluded_from_totals",
               "relation", "related_transaction_id", "line")
 
@@ -51,9 +53,85 @@ def _row(row):
     return {key: row[key] for key in ROW_FIELDS if key in row}
 
 
-def _read(path, action, params):
-    ledger = repository.load(path, create=False, read_only=True, current_only=action not in {"overview", "todos"})
-    if action == "rules":
+def parse_proposals(ledger, text, *, currency=None, source="text"):
+    """Parser compatibility output, also available before a book exists."""
+    from .interpretation import parse_text_transactions
+    rows = parse_text_transactions(text, ledger=ledger, currency=currency or ledger["currency"], source=source)
+    for row in rows:
+        duplicates = likely_duplicate_candidates(ledger["transactions"], row)
+        if duplicates:
+            row["possible_duplicates"] = duplicates
+    return rows[0] if len(rows) == 1 else {"count": len(rows), "proposals": rows}
+
+
+def _preview(ledger, params):
+    from .continuations import can_save_clear
+    from .interpretation import parse_text_transactions
+    _only(params, {"text"})
+    _strings(params, {"text"})
+    text = params.get("text", "")
+    if not text.strip():
+        raise ValueError("请填写记账内容")
+    ledger.strict_accounts = True
+    ledger.preview_only = True
+    rows = parse_text_transactions(text, ledger=ledger, currency=ledger["currency"], require_amount=False)
+    if not rows:
+        raise ValueError("请填写记账内容")
+    fields = ("amount", "category", "type", "merchant", "occurred_at", "advance", "note",
+              "account", "to_account", "account_reason")
+    return {"can_save_clear": can_save_clear(text, rows),
+            "rows": [{**{key: row.get(key) for key in fields},
+                      "needs_account": bool(row.get("_unresolved_card"))} for row in rows]}
+
+
+def _read(path, action, params, cli_args=None):
+    ledger = repository.load(path, create=False, read_only=True, current_only=action not in {
+        "overview", "todos", "workbench", "full_summary", "habits", "bill"})
+    if cli_args and action == "transactions":
+        # The public list command predates pagination and returns complete rows.
+        rows, period = analysis.filter_from_args(ledger["transactions"], cli_args)
+        rows.sort(key=common.tx_sort_key, reverse=True)
+        selected = rows[:cli_args.limit]
+        return {"transactions": selected, "period": period, "count": len(selected), "total": len(rows),
+                "truncated": len(rows) > len(selected), "limit": cli_args.limit}
+    if action == "workbench":
+        from . import workbench
+        from .continuations import pending_entries
+        token = repository.write_token(ledger)
+        result = workbench.payload(ledger, params, rows_only=params.get("rows_token") == token)
+        if not result.get("rows_only"):
+            result["pending_entries"] = pending_entries(ledger)
+    elif action == "preview":
+        result = _preview(ledger, params)
+    elif action == "parse":
+        _only(params, {"text"})
+        _strings(params, {"text"})
+        if not params.get("text", "").strip():
+            raise ValueError("Text is required")
+        result = parse_proposals(ledger, params["text"])
+    elif action == "bill":
+        from .presentation import build_bill_pack
+        _only(params, {"month"})
+        _strings(params, {"month"})
+        result = build_bill_pack(ledger, params.get("month"))
+    elif action == "full_summary":
+        fields = {"month", "range", "start", "end", "query", "type", "category", "method", "account", "member"}
+        _only(params, fields | {"compare"})
+        _strings(params, fields)
+        args = SimpleNamespace(**{**dict.fromkeys(fields), **params})
+        args.compare = params.get("compare") in (True, "1", "true", "yes")
+        default = None if args.month or args.start or args.end or args.range else "this-month"
+        if cli_args and cli_args.command == "summary":
+            default = None
+        result = analysis.build_summary(ledger, args, default_range=default)
+        if cli_args:
+            result["currency"] = ledger["currency"]
+            if default and not result["count"]:
+                result["latest_month"] = max((tx["occurred_at"][:7] for tx in ledger["transactions"]), default=None)
+    elif action == "habits":
+        _only(params, set())
+        result = habits.habits_payload(ledger)
+    elif action == "rules":
         _only(params, set())
         result = {"rules": ledger.profile["habits"], "defaults": ledger.profile["defaults"],
                   "merchant_categories": ledger.profile["merchant_categories"]}
@@ -65,6 +143,8 @@ def _read(path, action, params):
                 raise
             raise RequestError("read_service_unavailable", 503) from exc
         result = execute_read(action, params, ledger=ledger, profile=ledger.profile)
+        if cli_args and action == "accounts":
+            result["default_account_id"] = ledger["preferences"].get("default_account_id")
     return {**result, "revision": ledger["revision"], "write_token": repository.write_token(ledger),
             "snapshot_pending": history.pending(path)}
 
@@ -78,31 +158,34 @@ def _transaction_args(fields):
     return SimpleNamespace(**args)
 
 
-def _record(path, ledger, action, params, operation_id, request_hash):
-    if action == "resume":
+def _record(path, ledger, action, params, operation_id, request_hash, cli_args=None):
+    if not cli_args and action == "resume":
         _only(params, {"resume_operation", "answers", "corrections"})
         if not _identity(params.get("resume_operation")):
             raise ValueError("resume_operation_required")
-    else:
+    elif not cli_args:
         _only(params, {"items", "original", "text", "save_clear", "allow_duplicate"})
         _strings(params, {"original", "text"})
         _flags(params, {"save_clear", "allow_duplicate"})
         if ("text" in params) == ("items" in params) or ("text" in params and not params["text"].strip()):
             raise ValueError("provide_items_or_text")
-    args = _transaction_args(params)
-    args.ledger = str(path)
-    args.operation_id = operation_id
-    args.expected_revision = ledger["revision"]
-    args.context_token = repository.write_token(ledger)
-    args.background_history = ledger.background_history
-    result = mutations.add_to_ledger(args, ledger, request_hash=request_hash)
+    args = cli_args or _transaction_args(params)
+    if not cli_args:
+        args.ledger = str(path)
+        args.operation_id = operation_id
+        args.expected_revision = ledger["revision"]
+        args.context_token = repository.write_token(ledger)
+        args.background_history = ledger.background_history
+    result = mutations.add_to_ledger(args, ledger, request_hash=request_hash, compact=not cli_args)
+    if cli_args:
+        return result
     for key in ("added", "pending", "corrected"):
         if key in result:
             result[key] = [_row(row) for row in result[key]]
     return result
 
 
-def _edit(ledger, action, params):
+def _edit(ledger, action, params, cli_args=None):
     identity = params.get("id")
     if not _identity(identity):
         raise ValueError("transaction_id_required")
@@ -114,11 +197,12 @@ def _edit(ledger, action, params):
             raise ValueError("confirmation_required")
         mutations.delete_transaction(ledger, SimpleNamespace(id=identity, yes=True))
         habits.rebuild_learned_habits(ledger, affected_rows=[before])
-        return {"deleted": _row(before), "balances": affected_balances(ledger, [before])}
+        return {"deleted": before if cli_args else _row(before), "balances": affected_balances(ledger, [before])}
     fields = params.keys() - {"id"}
-    if not fields or fields - TX_FIELDS or {"date", "occurred_at"} <= fields:
+    if not fields or (not cli_args and fields - TX_FIELDS) or {"date", "occurred_at"} <= fields:
         raise ValueError("unsupported_transaction_fields")
-    _strings(params, fields - {"excluded_from_totals", "amount"})
+    if not cli_args:
+        _strings(params, fields - {"excluded_from_totals", "amount"})
     _flags(params, {"excluded_from_totals"})
     if "amount" in params:
         decimal_amount(params["amount"])
@@ -126,9 +210,10 @@ def _edit(ledger, action, params):
             current.get("related_transaction_id") or current.get("advance_settlements")
             or any(tx.get("related_transaction_id") == current["id"] for tx in ledger["transactions"])):
         raise ValueError("linked_transaction")
-    args = _transaction_args(params)
-    args.exclude_from_totals = args.excluded_from_totals is True
-    args.include_in_totals = args.excluded_from_totals is False
+    args = cli_args or _transaction_args(params)
+    if not cli_args:
+        args.exclude_from_totals = args.excluded_from_totals is True
+        args.include_in_totals = args.excluded_from_totals is False
     updated = mutations.update_transaction(ledger, args)
     if updated["type"] != "transfer" and (updated.get("to_account_id") or updated.get("category") == "转账"):
         raise ValueError("transfer_confirmation_required")
@@ -139,17 +224,43 @@ def _edit(ledger, action, params):
         duplicates = likely_duplicate_candidates(others, updated)
         if duplicates:
             raise mutations.DuplicateTransaction(duplicates)
-    return {"updated": _row(updated), "balances": affected_balances(ledger, [before, updated])}
+    return {"updated": updated if cli_args else _row(updated), "balances": affected_balances(ledger, [before, updated])}
 
 
-def _configure(ledger, action, params):
+def _configure(ledger, action, params, cli_args=None):
+    if action in {"delete_budget", "delete_rule"}:
+        _only(params, {"id", "confirm"})
+        if not _identity(params.get("id")) or params.get("confirm") is not True:
+            raise ValueError("confirmation_required")
+        if action == "delete_rule":
+            matches = [h for h in ledger.get("habits", []) if params["id"] in (h.get("id"), h.get("phrase"))]
+            if len(matches) != 1 or (not cli_args and matches[0].get("id") != params["id"]):
+                raise ValueError("unknown_or_ambiguous_rule")
+        change = mutations.delete_budget if action == "delete_budget" else mutations.delete_habit
+        return {"deleted_" + action[7:]: change(ledger, SimpleNamespace(id=params["id"], phrase=None))}
+    if action in {"save_bill", "set_category"}:
+        fields = {"month", "title", "body"} if action == "save_bill" else {"id", "name", "icon", "parent"}
+        _only(params, fields)
+        _strings(params, fields)
+        args = SimpleNamespace(**{**dict.fromkeys(fields), **params})
+        if action == "save_bill":
+            return {"bill": mutations.save_bill(ledger, args)}
+        args.old_name = args.id
+        return mutations.set_category(ledger, args)
     if action == "set_rule":
         fields = {"phrase", "amount", "category", "merchant", "account", "method", "type"}
-        _only(params, fields | {"confirm"})
-        _strings(params, fields - {"amount"})
+        flags = {"pin", "unpin", "clear_amount"}
+        _only(params, fields | flags | {"id", "confirm"})
+        _flags(params, flags)
+        _strings(params, (fields | {"id"}) - {"amount"})
+        if (params.get("pin") and params.get("unpin") or params.get("clear_amount") and "amount" in params):
+            raise ValueError("conflicting_rule_fields")
+        if "id" in params and not any(h.get("id") == params["id"] for h in ledger.get("habits", [])):
+            raise ValueError("unknown_rule")
         if params.get("confirm") is not True:
             raise ValueError("confirmation_required")
-        if (not params.keys() & (fields - {"phrase"}) or "phrase" not in params
+        if (not (params.keys() & (fields - {"phrase"}) or any(params.get(f) for f in flags))
+                or not params.keys() & {"phrase", "id"}
                 or any(not params[k].strip() for k in params.keys() & (fields - {"amount"}))):
             raise ValueError("rule_fields_required")
         if "method" in params and params["method"] not in vocabulary.VALID_METHODS:
@@ -159,8 +270,10 @@ def _configure(ledger, action, params):
         common.validate_category(ledger, params.get("category"))
         if "amount" in params:
             params = {**params, "amount": float(decimal_amount(params["amount"]))}
-        args = SimpleNamespace(**{**dict.fromkeys(fields), **params}, id=None, pin=False, unpin=False, clear_amount=False)
+        args = SimpleNamespace(**{**dict.fromkeys(fields | flags | {"id"}), **params})
         rule = mutations.set_habit(ledger, args)
+        if cli_args:
+            return {"rule": rule}
         return {"rule": {key: rule[key] for key in fields | {"id", "account_id", "amount_locked"} if key in rule}}
     if action == "set_budget":
         fields = {"category", "amount", "month"}
@@ -189,7 +302,7 @@ def _undo(path, ledger, params):
     target = params.get("target_operation_id")
     if not _identity(target) or target not in ledger.get("operations", {}):
         raise ValueError("unknown_target_operation")
-    if ledger["operations"][target]["result"].keys() & {"rule", "account"}:
+    if ledger["operations"][target]["result"].keys() & {"rule", "deleted_rule", "account", "category"}:
         raise ValueError("profile_changes_require_explicit_correction")
     operations = proposals.reversal(change_history.hydrate(path, ledger), target)
     preview = proposals.stage(ledger, {"reason": "Undo operation " + target, "undo_of": target,
@@ -237,10 +350,16 @@ def _import(ledger, params):
     return result
 
 
-def _write(path, ledger, action, body, require_context):
+def _write(path, ledger, action, body, require_context, cli_args=None):
+    creating = cli_args and ledger.file_digest is None
     if (ledger["schema_version"] != SCHEMA_VERSION or not ledger.get("ledger_id")
-            or not ledger.profile_token or not ledger.runtime_token):
+            or not creating and (not ledger.profile_token or not ledger.runtime_token)):
         raise ValueError("migration_required")
+    # Only a trusted, local argparse invocation can bind legacy flags inside
+    # this lock. Never infer a missing guard from JSON or HTTP input.
+    if cli_args:
+        body = {"operation_id": "op_" + uuid.uuid4().hex, "background_history": False,
+                "expected_revision": ledger["revision"], "context_token": repository.write_token(ledger), **body}
     _flags(body, {"background_history", "apply"})
     operation_id = body.get("operation_id")
     if not _identity(operation_id):
@@ -253,7 +372,9 @@ def _write(path, ledger, action, body, require_context):
             raise ValueError("expected_revision_required")
         if not isinstance(token, str) or not token:
             raise ValueError("context_token_required")
-    request_hash = repository.fingerprint([action, params, revision, token])
+    flag_record = cli_args and action in {"record", "resume"}
+    request_hash = repository.fingerprint(mutations.record_input(cli_args) if flag_record
+                                          else [action, params, revision, token])
     previous = ledger.get("operations", {}).get(operation_id)
     if previous:
         if previous["request_hash"] != request_hash:
@@ -261,6 +382,8 @@ def _write(path, ledger, action, body, require_context):
         if action not in {"record", "resume"}:
             return {**previous["result"], "replayed": True}
     elif revision is not None and (revision != ledger["revision"] or token != repository.write_token(ledger)):
+        if flag_record:
+            raise ValueError("Ledger or rules changed; reload context")
         raise RequestError("stale_revision", 409, revision=ledger["revision"])
     ledger.strict_accounts = True
     ledger.background_history = body.get("background_history", True)
@@ -268,35 +391,45 @@ def _write(path, ledger, action, body, require_context):
     ledger.operation = {"id": operation_id, "reason": action, "evidence": {"kind": "request", "input": params,
                         "revision": ledger["revision"], "profile_token": ledger.profile_token}}
     if action in {"record", "resume"}:
-        return _record(path, ledger, action, params, operation_id, request_hash)
+        return _record(path, ledger, action, params, operation_id, request_hash, cli_args)
     if action in {"update", "delete"}:
-        result = _edit(ledger, action, params)
+        result = _edit(ledger, action, params, cli_args)
     elif action == "undo":
         result = _undo(path, ledger, params)
     elif action == "import":
         result = _import(ledger, params)
     else:
-        result = _configure(ledger, action, params)
+        result = _configure(ledger, action, params, cli_args)
     if action in {"undo", "import"} and (not params.get("apply") or result.get("saved") is False):
         return {**result, "saved": False, "revision": ledger["revision"], "write_token": repository.write_token(ledger)}
     receipt = {**result, "operation_id": operation_id, "revision": ledger["revision"] + 1, "saved": True}
     ledger.setdefault("operations", {})[operation_id] = {"request_hash": request_hash, "result": receipt}
     common.save_ledger(path, ledger)
+    if cli_args and action in {"update", "set_rule"}:
+        habits.write_habit_memory(path, ledger, force=action == "set_rule")
     return {**receipt, "history": ledger.history_status}
 
 
-def execute(path, action, params, *, require_context=False):
+def execute(path, action, params, *, require_context=False, cli_args=None):
     """Return a JSON-compatible result or raise RequestError. No CLI parsing or server needed."""
     if not isinstance(params, dict) or not isinstance(action, str) or action not in READS | WRITES:
         raise RequestError("unsupported_request")
+    if cli_args and (require_context or str(cli_args.ledger) != str(path)):
+        raise RequestError("invalid_command_context")
     if params.keys() & {"sql", "ledger", "ledger_path", "path", "filename"}:
         raise RequestError("unsupported_fields")
     try:
         if action in READS:
-            return _read(path, action, params)
+            return _read(path, action, params, cli_args)
         with ledger_lock(path):
-            ledger = repository.load(path, create=False, current_only=True)
-            result = _write(path, ledger, action, params, require_context)
+            options = {}
+            if cli_args:
+                options["currency"] = getattr(cli_args, "currency", None) or "CNY"
+            create = bool(cli_args and action in {"record", "set_budget", "set_category", "add_account", "save_bill", "set_rule"})
+            ledger = repository.load(path, create=create, current_only=True, **options)
+            result = _write(path, ledger, action, params, require_context, cli_args)
+            if cli_args and cli_args.command == "record":
+                cli_args.result_ledger = ledger
             if result.get("replayed") and history.pending(path):
                 result["history"] = {"state": "pending", "remote_synced": False}
         if result.get("saved", True) and not result.get("replayed"):

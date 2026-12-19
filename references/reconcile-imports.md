@@ -84,7 +84,7 @@ Preserve source text and attachment paths. Keep transaction time in `occurred_at
 5. Run a semantic classification pass before import: consult the habit portrait and merchant preferences, normalize merchant/description text, and assign the most specific configured category. `其他` is allowed only when evidence is insufficient. Group only materially ambiguous type/account/category decisions for user confirmation. A screenshot still requires explicit table confirmation; an official statement import may proceed when the user's request already authorizes it and source validation is complete.
 6. Inspect the `import prepare` plan, including original evidence and exclusions. Its proposal is validated on a copy and bound to the ledger/profile/runtime version.
 7. Save the exact ready plan and use `import commit --input plan.json`. Changed context invalidates it; repeated submission returns the receipt.
-8. Run `audit --json`, `doctor --json` and the relevant period summary after a large import. Review findings are persisted automatically. Refresh observations explicitly if needed.
+8. Run `audit --json`, `checkup --deep --json` and the relevant period summary after a large import. Review findings are persisted automatically. Refresh observations explicitly if needed.
 
 ## Duplicate Decisions
 

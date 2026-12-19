@@ -8,20 +8,14 @@ from datetime import date
 from ledger_core.domain.model import now_iso, default_currency, ledger_preferences, ensure_accounts
 from ledger_core.domain.metrics import month_key, category_entries
 from ledger_core.domain.money import decimal_amount
-from ledger_core.storage import repository
 from ledger_core.services import continuations
 
 from ledger_core.domain.vocabulary import (INCOME_ONLY_CATEGORIES, VALID_ACCOUNT_TYPES, VALID_METHODS, VALID_TYPES)
 from ledger_core.services.analysis import (affected_balances, link_unmatched_refunds, month_snapshot, settle_advances)
-from ledger_core.services.common import (account_names, coerce_tags, find_account, find_transaction, learn_merchant_category, load_ledger, mutating, parse_when, payload_from_proposal, save_ledger, tx_sort_key, validate_category, validate_confidence, validate_month)
-from ledger_core.services.habits import (category_suggestions, ensure_habits, find_habit, learn_habits_from_transaction, rebuild_learned_habits, refresh_usage_profile, seed_habits_if_needed, upsert_habit, write_habit_memory)
+from ledger_core.services.common import (account_names, coerce_tags, find_account, find_transaction, learn_merchant_category, parse_when, payload_from_proposal, save_ledger, tx_sort_key, validate_category, validate_confidence, validate_month)
+from ledger_core.services.habits import (category_suggestions, ensure_habits, find_habit, learn_habits_from_transaction, rebuild_learned_habits, refresh_usage_profile, seed_habits_if_needed, upsert_habit)
 from ledger_core.services.interpretation import (likely_duplicate_candidates, merge_overrides, parse_text_transactions)
 from ledger_core.services.presentation import (default_bill_month, find_bill)
-
-
-@mutating
-def add_transaction_result(args):
-    return add_to_ledger(args, load_ledger(args.ledger, args.currency, current_only=True))
 
 
 class DuplicateTransaction(SystemExit):
@@ -30,12 +24,12 @@ class DuplicateTransaction(SystemExit):
         super().__init__(2)
 
 
-def _resolved_items(args, *, ledger=None):
+def _resolved_items(args, *, ledger, full_receipt=False):
     """One already interpreted event per row. Never re-split its evidence."""
     if not args.operation_id or args.expected_revision is None or not args.context_token:
         raise SystemExit("--items requires --operation-id, --expected-revision and --context-token")
     if not isinstance(args.items, list) or not args.items or (
-            (ledger is None or getattr(args, "save_clear", False)) and not getattr(args, "original", "").strip()):
+            (full_receipt or getattr(args, "save_clear", False)) and not getattr(args, "original", "").strip()):
         raise SystemExit("--items requires a nonempty array and --original evidence")
     fields = {"amount", "type", "category", "merchant", "note", "method", "account", "to_account",
               "occurred_at", "date", "tags", "confidence", "advance", "excluded_from_totals"}
@@ -44,7 +38,7 @@ def _resolved_items(args, *, ledger=None):
         raise SystemExit("Supply transaction fields on each item, not as global overrides")
     rows = []
     for index, item in enumerate(args.items, 1):
-        if not isinstance(item, dict) or set(item) - fields or (ledger is None and not {"type", "amount"} <= item.keys()):
+        if not isinstance(item, dict) or set(item) - fields or (full_receipt and not {"type", "amount"} <= item.keys()):
             raise SystemExit(f"Item {index} needs type, amount and supported fields only")
         for key, value in item.items():
             if key == "amount" and value is None and getattr(args, "save_clear", False):
@@ -56,9 +50,8 @@ def _resolved_items(args, *, ledger=None):
                 valid = (bool,)
             if type(value) not in valid or isinstance(value, str) and not value.strip():
                 raise SystemExit(f"Invalid {key} on item {index}")
-        if ledger is not None:
-            from .record_rules import resolve
-            item = resolve(ledger, item, index)
+        from .record_rules import resolve
+        item = resolve(ledger, item, index)
         if item["type"] not in VALID_TYPES or ("date" in item and "occurred_at" in item):
             raise SystemExit(f"Invalid type or conflicting dates on item {index}")
         if "to_account" in item and item["type"] != "transfer":
@@ -74,20 +67,20 @@ def _resolved_items(args, *, ledger=None):
     return rows
 
 
-def add_to_ledger(args, ledger, *, request_hash=None):
+def record_input(args):
+    # Keep existing flag-based retry receipts valid across an upgrade.
+    return {k: v for k, v in vars(args).items() if k not in {
+        "func", "ledger", "json", "command", "expected_revision", "operation_id", "context_token", "background_history"}}
+
+
+def add_to_ledger(args, ledger, *, request_hash, compact):
     """Add and save using the calling command's locked ledger."""
     operation_id = getattr(args, "operation_id", None)
     partial = getattr(args, "save_clear", False)
     parent = getattr(args, "resume_operation", None)
-    request = {k: v for k, v in vars(args).items() if k not in {
-        "func", "ledger", "json", "command", "expected_revision", "operation_id", "context_token", "background_history"}}
-    compact = request_hash is not None
-    if not compact:
-        request_hash = repository.fingerprint(request)
+    request = record_input(args)
     if operation_id and operation_id in ledger.get("operations", {}):
         receipt = ledger["operations"][operation_id]
-        if receipt["request_hash"] != request_hash:
-            raise SystemExit("Operation ID already used with different input")
         result = {**receipt["result"], "replayed": True}
         if "pending" in result:
             root = result.get("continued_from") or operation_id
@@ -95,12 +88,6 @@ def add_to_ledger(args, ledger, *, request_hash=None):
             result["pending"] = next((e["pending"] for e in continuations.pending_entries(ledger)
                                       if e["operation_id"] == root), [])
         return result
-    expected = getattr(args, "expected_revision", None)
-    if expected is not None and ledger["revision"] != expected:
-        raise SystemExit("Stale proposal revision; reload context")
-    if getattr(args, "context_token", None) is not None and args.context_token != repository.write_token(ledger):
-        raise SystemExit("Ledger or rules changed; reload context")
-    ledger.background_history = getattr(args, "background_history", False)
     if hasattr(args, "original") and not hasattr(args, "items"):
         raise SystemExit("--original requires --items")
     if partial or any(hasattr(args, key) for key in ("resume_operation", "answers", "corrections")):
@@ -111,7 +98,7 @@ def add_to_ledger(args, ledger, *, request_hash=None):
     if parent:
         parent, indexed, pending, corrections, skipped = continuations.resume(ledger, args)
     elif hasattr(args, "items"):
-        proposals = _resolved_items(args, ledger=ledger if compact else None)
+        proposals = _resolved_items(args, ledger=ledger, full_receipt=not compact)
     elif args.text:
         proposals = parse_text_transactions(
             args.text,
@@ -166,7 +153,7 @@ def add_to_ledger(args, ledger, *, request_hash=None):
                 "advance": getattr(args, "advance", None),
             }
         ]
-    if compact and not parent and any(row.get("_unresolved_card") for row in proposals):
+    if not parent and any(row.get("_unresolved_card") for row in proposals):
         raise ValueError("account_confirmation_required")
     if partial:
         indexed, pending = continuations.separate(ledger, args.text or args.original, proposals, args.source)
@@ -204,7 +191,7 @@ def add_to_ledger(args, ledger, *, request_hash=None):
             key = {"account_id": "account", "to_account_id": "to_account"}.get(field, field)
             if parent:
                 kind = "user" if key == "amount" else "continued"
-            elif item and compact and (field in proposal.get("_habit", {}).get("fields", [])
+            elif item and (field in proposal.get("_habit", {}).get("fields", [])
                                        or field == "category" and proposal.get("_merchant_category")):
                 kind = "confirmed_rule"
             elif item is not None:
@@ -281,9 +268,7 @@ def add_to_ledger(args, ledger, *, request_hash=None):
             **({"category_suggestions": suggestions} if suggestions else {})}
 
 
-@mutating
-def bill_save_command(args):
-    ledger = load_ledger(args.ledger, create=True)
+def save_bill(ledger, args):
     month = default_bill_month(ledger, args.month)
     body = (args.body or "").strip()
     if not body:
@@ -310,18 +295,7 @@ def bill_save_command(args):
             "updated_at": ts,
         }
         ledger.setdefault("bills", []).append(bill)
-    save_ledger(args.ledger, ledger)
-    payload = dict(bill)
-    return payload
-
-
-@mutating
-def update_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    tx = update_transaction(ledger, args)
-    save_ledger(args.ledger, ledger)
-    write_habit_memory(args.ledger, ledger, force=False)
-    return tx
+    return dict(bill)
 
 
 def update_transaction(ledger, args):
@@ -446,14 +420,6 @@ def update_transaction(ledger, args):
     return tx
 
 
-@mutating
-def delete_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    removed = delete_transaction(ledger, args)
-    save_ledger(args.ledger, ledger)
-    return removed
-
-
 def delete_transaction(ledger, args):
     index, tx = find_transaction(ledger, args.id)
     if not args.yes:
@@ -465,9 +431,7 @@ def delete_transaction(ledger, args):
     return ledger["transactions"].pop(index)
 
 
-@mutating
-def category_set_command(args):
-    ledger = load_ledger(args.ledger, create=True)
+def set_category(ledger, args):
     old_name = str(getattr(args, "old_name", "") or "").strip()
     name = str(getattr(args, "name", "") or "").strip()
     icon = str(getattr(args, "icon", "") or "").strip() or None
@@ -527,21 +491,11 @@ def category_set_command(args):
     else:
         entries.append({"name": name, "icon": icon, "parent": parent})
     ledger["categories"] = entries
-    save_ledger(args.ledger, ledger)
     category = next(item for item in entries if item["name"] == name)
     payload = {"name": category["name"], "icon": category["icon"]}
     if category["parent"]:
         payload["parent"] = category["parent"]
     return {"category": payload}
-
-
-@mutating
-def habit_set_command(args):
-    ledger = load_ledger(args.ledger, create=True)
-    habit = set_habit(ledger, args)
-    save_ledger(args.ledger, ledger)
-    write_habit_memory(args.ledger, ledger, force=True)
-    return habit
 
 
 def set_habit(ledger, args):
@@ -583,9 +537,7 @@ def set_habit(ledger, args):
     return habit
 
 
-@mutating
-def habit_delete_command(args):
-    ledger = load_ledger(args.ledger, create=False)
+def delete_habit(ledger, args):
     remaining = []
     removed = None
     needle = args.id or args.phrase
@@ -599,16 +551,7 @@ def habit_delete_command(args):
     if not removed:
         raise SystemExit(f"Habit not found: {needle}")
     ledger["habits"] = remaining
-    save_ledger(args.ledger, ledger)
     return removed
-
-
-@mutating
-def account_add_command(args):
-    ledger = load_ledger(args.ledger, create=True)
-    account = add_account(ledger, args)
-    save_ledger(args.ledger, ledger)
-    return account
 
 
 def add_account(ledger, args):
@@ -640,14 +583,6 @@ def add_account(ledger, args):
     ledger["accounts"].append(account)
     if args.default:
         ledger_preferences(ledger)["default_account_id"] = account["id"]
-    return account
-
-
-@mutating
-def account_update_command(args):
-    ledger = load_ledger(args.ledger, create=False)
-    account = update_account(ledger, args)
-    save_ledger(args.ledger, ledger)
     return account
 
 
@@ -686,14 +621,6 @@ def update_account(ledger, args):
         ledger_preferences(ledger)["default_account_id"] = account["id"]
     account["updated_at"] = now_iso()
     return account
-
-
-@mutating
-def budget_set_command(args):
-    ledger = load_ledger(args.ledger, create=True)
-    budget = set_budget(ledger, args)
-    save_ledger(args.ledger, ledger)
-    return budget
 
 
 def set_budget(ledger, args):
@@ -736,9 +663,7 @@ def set_budget(ledger, args):
     return budget
 
 
-@mutating
-def budget_delete_command(args):
-    ledger = load_ledger(args.ledger, create=False)
+def delete_budget(ledger, args):
     remaining = []
     removed = None
     for budget in ledger.get("budgets", []):
@@ -752,7 +677,4 @@ def budget_delete_command(args):
     if not removed:
         raise SystemExit(f"Budget not found: {args.id}")
     ledger["budgets"] = remaining
-    save_ledger(args.ledger, ledger)
     return removed
-    if any(isinstance(item, dict) and item.get("id") == args.id for item in remaining):
-        print("Warning: another budget still has the same id; run `ledger doctor`.", file=sys.stderr)

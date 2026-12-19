@@ -9,7 +9,7 @@ from ..domain.semantics import counts_as, remaining_amount
 from ..domain.sources import source_ids
 from . import analysis, reporting_basis
 from .common import local_today
-from .inspections import balance_comparison, build_review_queue, statement_lines
+from .inspections import balance_comparison, build_review_queue, statement_lines, structural_issues
 from .evidence import latest_observations, sources_for
 
 
@@ -33,7 +33,7 @@ def _lookup(ledger):
     check_currencies(rows, ledger["currency"])
     index = {tx["id"]: tx for tx in rows}
     if len(index) != len(rows):
-        raise ValueError("Duplicate transaction IDs. Run doctor before grouping or comparing rows.")
+        raise ValueError("Duplicate transaction IDs. Run checkup --deep before grouping or comparing rows.")
     return index
 
 
@@ -190,11 +190,23 @@ def _issue(item, index, details):
 
 
 def checkup(ledger, *, month=None, start=None, end=None, account=None, source=None, code=None, limit=3,
-            details=False, scan="legacy"):
+            details=False, scan="basic"):
     """Scope findings after matching, so evidence across accounts and periods is preserved."""
     if limit < 1:
         raise ValueError("--limit must be positive")
     period = _period(month, start, end)
+    # Validate the whole document before doing arithmetic or indexing corrupt rows.
+    issues = structural_issues(ledger) if scan == "deep" else []
+    integrity = {"ok": not issues, "issue_count": len(issues), "issues": issues}
+    extra = {"integrity": integrity} if scan == "deep" else {}
+    unsafe = {"invalid_transaction", "invalid_id", "duplicate_id", "invalid_amount", "invalid_type",
+              "invalid_account", "invalid_budget", "invalid_budget_amount", "invalid_bill"}
+    if any(i["code"] in unsafe or (i["code"] == "missing_field" and i["field"] in
+                                   {"amount", "id", "type", "occurred_at"}) for i in issues):
+        return {**_header(ledger, period), **extra, "analysis_skipped": True,
+                "groups": [], "group_count": 0, "issue_count": len(issues), "open_advances": [],
+                "current_accounts": [], "coverage": {"accounts": [], "statements": [],
+                                                     "scope": "账本结构异常，未计算金额和覆盖范围。"}}
     index = _lookup(ledger)
     rows = _within(ledger["transactions"], period)
     if account:
@@ -208,6 +220,11 @@ def checkup(ledger, *, month=None, start=None, end=None, account=None, source=No
     selected = {tx["id"] for tx in rows}
     by_code = defaultdict(list)
     for item in build_review_queue(ledger, scan=scan):
+        if scan == "deep" and item["code"] in {"duplicate_suspected", "source_conflict"}:
+            ids = _evidence_ids(item)
+            for other in ids[:-1]:
+                issues.append({"code": "likely_duplicate", "message": item["detail"],
+                               "id": ids[-1], "duplicate_id": other})
         if code and item["code"] != code:
             continue
         if item["code"] in {"statement_mismatch", "balance_difference"}:
@@ -224,6 +241,16 @@ def checkup(ledger, *, month=None, start=None, end=None, account=None, source=No
             if account and (item.get("facts") or {}).get("identity") not in {account, match["name"]}:
                 continue
         by_code[item["code"]].append(_issue(item, index, details))
+    integrity.update(ok=not issues, issue_count=len(issues))
+    for issue in issues:
+        kind = issue["code"]
+        if kind in {"category_type_mismatch", "likely_duplicate"} or (code and kind != code):
+            continue
+        key = issue.get("id")
+        if key and key not in selected or not key and (account or source or period["start"] or period["end"]):
+            continue
+        by_code[kind].append({"code": kind, "ids": [key] if key else [], "detail": issue["message"],
+                              "action": "核对原始记录，确认后再处理。"})
     high_impact = {"source_conflict", "duplicate_suspected", "credit_repayment", "own_transfer",
                    "negative_balance", "category_type_mismatch", "statement_mismatch", "balance_difference"}
     groups = []
@@ -232,10 +259,10 @@ def checkup(ledger, *, month=None, start=None, end=None, account=None, source=No
         groups.append({"code": kind, "count": len(issues), "largest_amount": issues[0].get("amount"),
                        "items": issues if details else issues[:1]})
     groups.sort(key=lambda group: (group["code"] not in high_impact, -(group["largest_amount"] or 0), group["code"]))
-    return json_numbers({**_header(ledger, period), "coverage": _coverage(ledger, rows, period, source),
+    return json_numbers({**_header(ledger, period), **extra, "coverage": _coverage(ledger, rows, period, source),
                          "issue_count": sum(len(items) for items in by_code.values()), "group_count": len(groups),
                          "groups": groups[:limit],
-                         "current_accounts": [] if scan != "legacy" and not details else _balances(
+                         "current_accounts": [] if not account and scan != "legacy" and not details else _balances(
                              ledger, rows, account, observations_period=None if source else period),
                          "open_advances": _outstanding(rows)})
 

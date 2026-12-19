@@ -310,6 +310,63 @@ class RoutesTest(Fixture):
         finally:
             connection.close()
 
+    def test_no_unguarded_routes_and_budget_retry_is_bound_to_profile(self):
+        initial = self.state()
+        for route in ["budgets", "workbench/budgets", "workbench/transactions", "transactions", "accounts",
+                      "categories", "rules", "habits", "bills", "record"]:
+            self.request("POST", route, {"amount": 1, "expected_revision": 0}, status=400)
+        for route in ["accounts/a", "transactions/a", "workbench/transactions/a", "categories/a", "habits/a"]:
+            self.request("PATCH", route, {"name": "test"}, status=400)
+        for route in ["budgets/a", "rules/a", "habits/a"]:
+            self.request("DELETE", route, {"confirm": True}, status=400)
+        self.assertEqual(self.state(), initial)
+        params = {**self.guard("budget"), "amount": "300", "month": "2025-06"}
+        doc = profile.profile_path(self.book)
+        doc.write_text(doc.read_text() + "\nconfirmed note\n")
+        before = self.state()
+        self.request("POST", "budgets", params, status=409)
+        self.request("POST", "workbench/budgets", params, status=409)
+        self.assertEqual(self.state(), before)
+        params.update(self.guard("budget"))
+        with patch.object(business, "execute", wraps=business.execute) as execute:
+            receipt = self.request("POST", "budgets", params)
+            self.assertEqual(execute.call_count, 1)
+            self.assertEqual(execute.call_args.args[1], "set_budget")
+        self.assertEqual(receipt["revision"], params["expected_revision"] + 1)
+        saved = self.state()
+        self.assertTrue(self.request("POST", "workbench/budgets", params)["replayed"])
+        self.request("POST", "budgets", {**params, "amount": "301"}, status=409)
+        route = "budgets/" + receipt["budget"]["id"]
+        remove = self.guard("remove-budget")
+        self.request("DELETE", route, remove, status=400)
+        self.assertEqual(self.state(), saved)
+        self.assertTrue(self.request("DELETE", route, {**remove, "confirm": True})["saved"])
+
+    def test_old_and_new_views_use_checkup_without_sync(self):
+        import ledger_tool
+        import io
+        from contextlib import redirect_stdout
+        before = self.state()
+        with patch.object(history, "flush_auto_sync", side_effect=AssertionError("read must not sync")):
+            for action, route in [("workbench", "view"), ("checkup", "checkup"),
+                                  ("group", "group"), ("month_check", "month-check")]:
+                path = route + "?month=2025-06&details=1"
+                with patch.object(business, "execute", wraps=business.execute) as execute:
+                    new = (self.request("POST", route, {"month": "2025-06", "details": True}) if action == "group"
+                           else self.request("GET", path))
+                    alias = "workbench?month=2025-06&details=1" if route == "view" else "workbench/" + path
+                    self.assertEqual(new, self.request("GET", alias))
+                    self.assertEqual([c.args[1] for c in execute.call_args_list], [action, action])
+            deep = self.request("GET", "checkup?deep=1")
+            for command, expected in [(["checkup", "--deep"], deep), (["doctor", "--json"], deep["integrity"])]:
+                out = io.StringIO()
+                with redirect_stdout(out), patch.object(business, "execute", wraps=business.execute) as run:
+                    ledger_tool.main([*command, "--ledger", str(self.book)])
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[1], "checkup")
+                self.assertEqual(json.loads(out.getvalue()), expected)
+        self.assertEqual(self.state(), before)
+
     def test_cancelled_page_read_closes_the_connection(self):
         handler = Mock()
         handler.close_connection = False

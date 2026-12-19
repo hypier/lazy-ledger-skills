@@ -87,7 +87,7 @@ def suggest_caps(transactions, month, currency, expenses):
                 f"占了 {stat['amount'] / total * 100:.0f}% 的支出。"
             ),
             "option": f"要不要给{category}设个 {_money(cap, currency)} 的上限？超了我提醒你。",
-            "command": f'ledger budget set --category {category} --amount {cap}',
+            "command": "ledger request", "request": {"action": "set_budget", "category": category, "amount": cap},
             "evidence": {"category": category, "count": stat["count"], "amount": round(current, 2), "cap": cap},
         }
     ]

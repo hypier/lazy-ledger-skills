@@ -87,12 +87,17 @@ class RecordAccuracyTest(unittest.TestCase):
     def test_a_card_suffix_requires_a_unique_account(self):
         self.command("account", "update", "--id", "acc_cash", "--default")
         self.command("account", "add", "--name", "甲行信用卡(1234)", "--type", "credit")
-        unknown = self.record("刷尾号5678的信用卡加油300")["added"][0]
-        self.assertNotIn("account_id", unknown)
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "account_confirmation_required"):
+            self.record("刷尾号5678的信用卡加油300")
+        self.assertEqual(self.path.read_bytes(), before)
         known = self.record("刷尾号1234的信用卡买菜15")["added"][0]
         self.assertEqual(known["account"], "甲行信用卡(1234)")
         self.command("account", "add", "--name", "乙行信用卡(1234)", "--type", "credit")
-        self.assertNotIn("account_id", self.record("尾号1234的卡买菜25")["added"][0])
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "account_confirmation_required"):
+            self.record("尾号1234的卡买菜25")
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_transfer_is_not_income_and_needs_both_sides(self):
         self.command("account", "update", "--id", "acc_cash", "--default")

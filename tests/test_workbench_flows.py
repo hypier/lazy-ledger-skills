@@ -106,7 +106,8 @@ class WorkbenchFlowsTest(unittest.TestCase):
         first = {**self.version("first"), "save_clear": True,
                  "text": "2025-06-05 早餐12，测试茶店忘了多少钱，午饭忘了多少钱"}
         self.request("/transactions", first)
-        self.request("/transactions", {**self.version("other"), "text": "2025-06-05 测试茶店忘了多少钱", "amount": 18})
+        self.request("/transactions", {**self.version("other"), "items": [
+            {"date": "2025-06-05", "note": "测试茶店", "type": "expense", "amount": 18}]})
         follow = {**self.version("next"), "resume_operation": "first",
                   "answers": [{"line": 2, "amount": 18}, {"line": 3, "skip": True}]}
         before = self.book.read_bytes()

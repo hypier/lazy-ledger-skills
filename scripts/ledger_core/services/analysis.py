@@ -893,7 +893,7 @@ def collect_open_items(ledger, currency="CNY"):
                     f"{money.format_money(refund.get('amount'), currency)} 还没对上原始支出。"
                 ),
                 "do": "告诉我它退的是哪一笔，我挂回去。",
-                "command": f"ledger update --id {refund.get('id')} --related-id <原支出id>",
+                "command": "ledger proposal prepare --input <reviewed-proposal.json>",
             }
         )
 

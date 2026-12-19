@@ -131,7 +131,11 @@ class TransferDetectionTest(unittest.TestCase):
     def test_withdrawal_records_as_transfer(self):
         with tempfile.TemporaryDirectory() as tmp:
             run("init", cwd=tmp)
-            run("add", "--text", "微信提现500", cwd=tmp)
+            before = ledger_path(tmp).read_bytes()
+            ambiguous = run("add", "--text", "微信提现500", cwd=tmp, check=False)
+            self.assertIn("transfer_accounts_required", ambiguous.stderr)
+            self.assertEqual(ledger_path(tmp).read_bytes(), before)
+            run("add", "--text", "微信提现到银行卡500", cwd=tmp)
             ledger = json.loads(ledger_path(tmp).read_text())
             tx = ledger["transactions"][0]
             self.assertEqual(tx["type"], "transfer")

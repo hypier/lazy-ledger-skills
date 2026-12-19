@@ -25,7 +25,7 @@ Keep a fully refunded purchase as one `expense` plus one `refund`.
 
 Decide the economic event once, then let `type` and `category` follow from it. They are not
 independent: an income-only category such as `收入` on an `expense` row is a contradiction,
-and `doctor` reports it as `category_type_mismatch`.
+and `checkup --deep` reports it as `category_type_mismatch`.
 
 ### Reimbursement, advance, and loan
 
@@ -52,7 +52,7 @@ Advances carry a state on the row, so they can be queried and closed in a later 
   row links back with `relation: reimbursement`. If several advances match, nothing is
   settled — ask the user instead of guessing.
 - When the user gives up on the money, `advance writeoff` turns it into real spending.
-- `--not-mine` records a row that is not the user's own spending (代付, 帮朋友垫一下) without
+- `excluded_from_totals=true` records a row that is not the user's own spending (代付, 帮朋友垫一下) without
   putting it in totals. It is the plain-language form of excluding a row from totals.
 
 ### Own-account transfers

@@ -44,7 +44,7 @@ financial write saved and reports pending; retry `history save`, not the origina
 transaction. `history list` lists snapshots. The core operation log retains row
 changes even when Git is off.
 
-For routine records, `record --background-history` and the local workbench
+For routine records, the `record` request and the local workbench
 can return after saving the ledger and a durable snapshot request. Each entry
 under `<stem>-runtime/snapshot-queue/` retains its own revision, profile,
 runtime and change references until that revision is committed. A `queued`

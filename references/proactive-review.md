@@ -22,14 +22,21 @@ Older imports may lack line evidence. For `balance_difference`, compare the
 recorded pair at the observation date and check scope and opening balance.
 Do not compare an old bank observation to today's book balance.
 
-Run the smallest relevant read-only check:
+The basic scan checks provider IDs across dates, same-day merchant, note and
+attachment matches, and similar expenses up to two calendar days and one
+cent apart. Frequent routine prices suppress weak matches. Distinct order
+numbers from one provider stay separate. Use `--deep` for historical trends
+and whole-book `integrity` diagnostics. If `analysis_skipped` is true, inspect
+the structural issues before interpreting financial amounts.
+
+Run only the relevant read-only check.
 
 ```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" doctor --json
+"$LEDGER_SKILL_DIR/scripts/ledger" checkup --deep --json
 "$LEDGER_SKILL_DIR/scripts/ledger" audit --json
 ```
 
-Use `doctor` for missing fields, invalid types or amounts, unknown accounts, broken transaction relations, likely duplicates, and `category_type_mismatch` (an income-only category on a non-income row). Use `audit` for authoritative source references and cross-source duplicate candidates. For a summary, also inspect review queues such as low-confidence rows, pending reimbursements, unmatched refunds, and open advances (`advance list`).
+Use `checkup --deep` for missing fields, invalid types or amounts, unknown accounts, broken transaction relations, likely duplicates, and `category_type_mismatch` (an income-only category on a non-income row). Use `audit` for authoritative source references and cross-source duplicate candidates. For a summary, also inspect review queues such as low-confidence rows, pending reimbursements, unmatched refunds, and open advances (`advance list`).
 
 ## Already Linked Automatically
 
@@ -63,7 +70,7 @@ Resolve clear findings automatically when evidence agrees: distinct authoritativ
 
 ## Confirm And Repair
 
-Use the user’s existing correction authorization. Ask only when unresolved facts or the scope of a destructive repair require a choice; do not repeat an approval already given. Prepare a coordinated proposal, then apply the authorized repair or record the user’s decision. Update by transaction ID, preserve unknown fields, and make the smallest requested change. Create a backup before a deletion. Then rerun `doctor --json` or `audit --json`, report the result, and only then present the next group.
+Use the user’s existing correction authorization. Ask only when unresolved facts or the scope of a destructive repair require a choice; do not repeat an approval already given. Prepare a coordinated proposal, then apply the authorized repair or record the user’s decision. Update by transaction ID, preserve unknown fields, and make the smallest requested change. Create a backup before a deletion. Then rerun `checkup --deep --json` or `audit --json`, report the result, and only then present the next group.
 
 If no deterministic repair exists, leave the rows unchanged and ask one focused question. Do not hide the issue by changing it to `其他`, lowering the amount, or suppressing the warning.
 

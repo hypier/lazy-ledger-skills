@@ -232,7 +232,8 @@ function App() {
       setStatus(message + (history === 'pending' ? ' 本地快照待重试，无需再次记账。' : history === 'queued' ? ' 本地快照已排队。' : ''));
       if (edit.kind === 'new' || (edit.kind === 'resume' && receipt.count)) {
         resetFilters();
-        chooseMonth(receipt.months?.length > 1 ? 'all' : receipt.month?.key || payload.date?.slice(0, 7) || '');
+        const months = [...new Set(receipt.added.map(row => row.occurred_at.slice(0, 7)))];
+        chooseMonth(months.length > 1 ? 'all' : months[0]);
         navigate('transactions');
       }
       refresh();
@@ -245,7 +246,7 @@ function App() {
   }
 
   const context = { data, loading, error, tab, month: period, navigate, chooseMonth, filters: { ...filters, query: keywordDraft }, chooseFilter, drilldown, resetFilters, setPage, setTransferAccount, reportDimension, setReportDimension,
-    edit, setEditor, status, refresh, submit, undo, currentRows: loaded.current?.search === search };
+    edit, setEditor, status, refresh, submit, undo, currentRows: loaded.current?.search === search && keywordDraft === filters.query };
   return <WorkbenchContext.Provider value={context}>
     <Workbench />
   </WorkbenchContext.Provider>;

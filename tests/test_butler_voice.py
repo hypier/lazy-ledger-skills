@@ -123,16 +123,13 @@ class AdviceTest(unittest.TestCase):
         self.assertLessEqual(cap["evidence"]["cap"], cap["evidence"]["amount"])
         self.assertIn("外食", cap["message"])
 
-    def test_cap_command_is_a_command_that_exists(self):
+    def test_cap_suggestion_uses_a_request_without_prior_approval_or_guards(self):
         expenses = self._expenses("外食", "美团", 8, 45)
         advice = build_advice({"transactions": expenses}, expenses, "2026-10", "CNY")
-        for item in advice:
-            command = item.get("command")
-            if not command:
-                continue
-            # budget set takes --amount; the suggestion must not invent a flag.
-            self.assertIn("--amount", command)
-            self.assertNotIn("--overall", command)
+        cap = next(item for item in advice if item["kind"] == "cap_suggestion")
+        self.assertEqual(cap["command"], "ledger request")
+        self.assertEqual(cap["request"], {"action": "set_budget", "category": "外食",
+                                          "amount": cap["evidence"]["cap"]})
 
     def test_advice_does_not_repeat_a_finding(self):
         expenses = self._expenses("外食", "美团", 8, 45)

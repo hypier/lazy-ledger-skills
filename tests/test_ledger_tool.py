@@ -688,15 +688,15 @@ class DocumentStoreTest(unittest.TestCase):
 class ServerArgsTest(unittest.TestCase):
     def test_add_and_update_args_include_cli_flags(self):
         _scripts_on_path()
-        from ledger_server import _add_args, _update_args
+        from ledger_core.services.business import _transaction_args
 
-        update = _update_args("/tmp/ledger.json", "tx_1", {"category": "餐饮"})
+        update = _transaction_args({"id": "tx_1", "category": "餐饮"})
         self.assertFalse(update.remember)
         self.assertIsNone(update.related_transaction_id)
         self.assertIsNone(update.relation)
         self.assertFalse(update.exclude_from_totals)
 
-        add = _add_args("/tmp/ledger.json", {"text": "星巴克 38"})
+        add = _transaction_args({"text": "星巴克 38"})
         self.assertFalse(add.remember)
         self.assertIsNone(add.related_transaction_id)
         self.assertIsNone(add.relation)
@@ -717,6 +717,7 @@ class LiveServerTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Path(tmp) / "ledger.json"
+            run_tool("init", "--ledger", str(ledger), "--git-mode", "off")
             server = run_server(ledger, port=18765, block=False)
             try:
                 port = server.server_address[1]
@@ -744,9 +745,15 @@ class LiveServerTest(unittest.TestCase):
                     settings_html = resp.read().decode("utf-8")
                 self.assertIn("账务报告", settings_html)
 
+                def guards(operation):
+                    with urllib.request.urlopen(base + "/api/view", timeout=5) as resp:
+                        view = json.load(resp)
+                    return {"expected_revision": view["revision"], "context_token": view["write_token"],
+                            "operation_id": operation}
+
                 add_req = urllib.request.Request(
-                    base + "/api/transactions",
-                    data=json.dumps({"text": "2026-07-07 星巴克 38"}).encode("utf-8"),
+                    base + "/api/record",
+                    data=json.dumps({**guards("op0"), "text": "2026-07-07 星巴克 38"}).encode("utf-8"),
                     method="POST",
                     headers={"Content-Type": "application/json"},
                 )
@@ -757,7 +764,7 @@ class LiveServerTest(unittest.TestCase):
 
                 rename_category = urllib.request.Request(
                     base + "/api/categories/%E5%92%96%E5%95%A1%E8%8C%B6%E9%A5%AE",
-                    data=json.dumps({"name": "下午茶", "icon": "coffee"}).encode("utf-8"),
+                    data=json.dumps({**guards("op1"), "name": "下午茶", "icon": "coffee"}).encode("utf-8"),
                     method="PATCH",
                     headers={"Content-Type": "application/json"},
                 )
@@ -766,7 +773,7 @@ class LiveServerTest(unittest.TestCase):
                 self.assertEqual(category["category"]["name"], "下午茶")
                 create_category = urllib.request.Request(
                     base + "/api/categories",
-                    data=json.dumps({"name": "旅行", "icon": "car"}).encode("utf-8"),
+                    data=json.dumps({**guards("op2"), "name": "旅行", "icon": "car"}).encode("utf-8"),
                     method="POST",
                     headers={"Content-Type": "application/json"},
                 )
@@ -785,7 +792,7 @@ class LiveServerTest(unittest.TestCase):
                     base + f"/api/transactions/{tx_id}",
                     data=json.dumps(
                         {
-                            "amount": 40,
+                            **guards("edit"), "amount": 40,
                             "category": "下午茶",
                             "type": "expense",
                             "merchant": "星巴克",
@@ -796,7 +803,7 @@ class LiveServerTest(unittest.TestCase):
                     headers={"Content-Type": "application/json"},
                 )
                 with urllib.request.urlopen(patch_req, timeout=5) as resp:
-                    updated = json.loads(resp.read().decode("utf-8"))
+                    updated = json.loads(resp.read().decode("utf-8"))["updated"]
                 self.assertEqual(updated["amount"], 40.0)
                 self.assertEqual(updated["category"], "下午茶")
 
@@ -816,22 +823,22 @@ class LiveServerTest(unittest.TestCase):
 
                 add_acc = urllib.request.Request(
                     base + "/api/accounts",
-                    data=json.dumps({"name": "招行储蓄卡", "type": "bank", "opening": "1200"}).encode("utf-8"),
+                    data=json.dumps({**guards("op3"), "name": "招行储蓄卡", "type": "bank", "opening": "1200"}).encode("utf-8"),
                     method="POST",
                     headers={"Content-Type": "application/json"},
                 )
                 with urllib.request.urlopen(add_acc, timeout=5) as resp:
-                    account = json.loads(resp.read().decode("utf-8"))
+                    account = json.loads(resp.read().decode("utf-8"))["account"]
                 self.assertEqual(account["name"], "招行储蓄卡")
                 self.assertEqual(account["opening_balance"], 1200.0)
                 patch_acc = urllib.request.Request(
                     base + f"/api/accounts/{account['id']}",
-                    data=json.dumps({"opening": "1500", "default": True}).encode("utf-8"),
+                    data=json.dumps({**guards("op4"), "opening": "1500", "default": True}).encode("utf-8"),
                     method="PATCH",
                     headers={"Content-Type": "application/json"},
                 )
                 with urllib.request.urlopen(patch_acc, timeout=5) as resp:
-                    updated_acc = json.loads(resp.read().decode("utf-8"))
+                    updated_acc = json.loads(resp.read().decode("utf-8"))["account"]
                 self.assertEqual(updated_acc["opening_balance"], 1500.0)
                 with urllib.request.urlopen(base + "/api/ledger", timeout=5) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
@@ -844,12 +851,12 @@ class LiveServerTest(unittest.TestCase):
                 self.assertEqual(bill["month"], "2026-08")
                 save_bill = urllib.request.Request(
                     base + "/api/bills",
-                    data=json.dumps({"month": "2026-08", "title": "八月", "body": "花得不多。"}).encode("utf-8"),
+                    data=json.dumps({**guards("op5"), "month": "2026-08", "title": "八月", "body": "花得不多。"}).encode("utf-8"),
                     method="POST",
                     headers={"Content-Type": "application/json"},
                 )
                 with urllib.request.urlopen(save_bill, timeout=5) as resp:
-                    saved = json.loads(resp.read().decode("utf-8"))
+                    saved = json.loads(resp.read().decode("utf-8"))["bill"]
                 self.assertIn("花得不多", saved["body"])
                 with urllib.request.urlopen(base + "/bill/2026-08", timeout=5) as resp:
                     canvas = resp.read().decode("utf-8")

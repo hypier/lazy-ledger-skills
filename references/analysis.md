@@ -1,8 +1,8 @@
 # Analyst
 
 Load `context --task analyze`, user rules, goals and coverage. Obtain metrics
-from `summary --json` / `show --json`, optionally with `--compare`; obtain
-findings from `insight`. Do not recompute spending from raw `type == expense`:
+from a `summary` request with the chosen `period` and optional `compare=true`.
+Use `checkup` to inspect findings. Do not recompute spending from raw `type == expense`:
 advances, exclusions and dated losses have different meanings.
 
 Explain the largest relevant change, its measured contributors, and any limits

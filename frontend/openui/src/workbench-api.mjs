@@ -30,11 +30,20 @@ async function request(path, { method = 'GET', body, signal, token } = {}) {
   throw Object.assign(new Error(message), { code, candidates: result?.candidates, status: response.status });
 }
 
-export const workbench = (params, signal, token) => request('workbench?' + params, { signal, token });
-export const checkup = month => request('checkup?' + new URLSearchParams({ month }));
-export const analysis = (name, params) => request('workbench/' + name + '?' + params);
+export const workbench = (params, signal, token) => request('view?' + params, { signal, token });
+export const checkup = (month, deep) => request('checkup?' + new URLSearchParams(
+  deep ? { deep: '1', limit: '100' } : { month },
+));
+export function analysis(name, params) {
+  if (name === 'group') {
+    const body = { ...Object.fromEntries(params), details: true };
+    for (const key of ['include', 'exclude']) body[key] = params.getAll(key);
+    return request('group', { method: 'POST', body });
+  }
+  return request('month-check?details=1&' + params);
+}
 export const bill = (month, signal) => request('bill?' + new URLSearchParams({ month }), { signal });
-export const preview = text => request('workbench/preview', { method: 'POST', body: { text } });
+export const preview = text => request('record/preview', { method: 'POST', body: { text } });
 
 export async function projection(name, data, signal) {
   const path = name === 'accounts' ? 'accounts' :
@@ -52,9 +61,21 @@ export async function projection(name, data, signal) {
 }
 
 export async function write(edit, body) {
-  const transactions = 'workbench/transactions';
-  if (edit.kind === 'budget') return request('workbench/budgets', { method: 'POST', body });
-  if (edit.kind === 'new' || edit.kind === 'resume') return request(transactions, { method: 'POST', body });
+  const transactions = 'transactions';
+  if (!body.context_token || !body.operation_id || !Number.isInteger(body.expected_revision)) {
+    throw new Error('缺少版本信息，请刷新账本后重试。');
+  }
+  if (['budget', 'new', 'resume'].includes(edit.kind)) {
+    const path = { budget: 'budgets', new: 'record', resume: 'record/resume' }[edit.kind];
+    const result = await request(path, { method: 'POST', body });
+    const valid = edit.kind === 'budget' ? result.saved && result.budget?.id :
+      Array.isArray(result.added) && result.count === result.added.length &&
+      (edit.kind === 'new' ? result.count > 0 : result.continued_from === body.resume_operation);
+    if (!valid || result.operation_id !== body.operation_id || !Number.isInteger(result.revision)) {
+      throw new Error('未能核实操作回执，请刷新账本后核对。');
+    }
+    return result;
+  }
   if (edit.kind === 'edit') {
     const result = await request(transactions + '/' + encodeURIComponent(edit.row.id), { method: 'PATCH', body });
     if (!result.saved || result.operation_id !== body.operation_id || result.updated?.id !== edit.row.id) {
@@ -63,8 +84,7 @@ export async function write(edit, body) {
     return result;
   }
   const undo = edit.kind === 'undo';
-  if (!body.context_token || !body.operation_id || !Number.isInteger(body.expected_revision) ||
-      !(undo ? body.apply === true && body.target_operation_id : edit.kind === 'delete' && body.confirm === true && edit.row.id)) {
+  if (!(undo ? body.apply === true && body.target_operation_id : edit.kind === 'delete' && body.confirm === true && edit.row.id)) {
     throw new Error('缺少确认信息，请刷新账本后重试。');
   }
   const result = undo ? await request('undo', { method: 'POST', body }) :

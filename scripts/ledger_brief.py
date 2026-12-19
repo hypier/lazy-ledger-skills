@@ -152,7 +152,7 @@ def action_items(period_data, ledger, currency, findings, open_items, pending_co
                 "kind": "no_budget",
                 "say": "还没有设月度预算，所以我没法提醒你快超支了。",
                 "do": "设一个总额，我就能在接近上限时提前说。",
-                "command": "ledger budget set --amount 5000",
+                "command": "ledger request", "request": {"action": "set_budget", "amount": 5000},
             }
         )
     elif pace.get("on_track") is False:

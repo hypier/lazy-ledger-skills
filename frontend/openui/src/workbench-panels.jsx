@@ -303,9 +303,9 @@ export function TransactionPage() {
         })}</tbody>
       </table></div> : <Empty>当前筛选没有流水。</Empty>}
       <div className="wb-pager">
-        <button type="button" className="wb-button" disabled={page <= 1 || loading} onClick={() => setPage(page - 1)}>上一页</button>
+        <button type="button" className="wb-button" disabled={page <= 1 || loading || !currentRows} onClick={() => setPage(page - 1)}>上一页</button>
         <span>第 {page} 页，共 {pages} 页</span>
-        <button type="button" className="wb-button" disabled={page >= pages || loading} onClick={() => setPage(page + 1)}>下一页</button>
+        <button type="button" className="wb-button" disabled={page >= pages || loading || !currentRows} onClick={() => setPage(page + 1)}>下一页</button>
       </div>
     </div>
   </div>;
@@ -460,11 +460,11 @@ export function Checkup() {
   const [report, setReport] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  async function inspect() {
+  async function inspect(deep = false) {
     setBusy(true);
     setError('');
     try {
-      const result = await api.checkup(data.month);
+      const result = await api.checkup(data.month, deep);
       if (result.write_token !== data.write_token) { refresh(); return; }
       setReport(result);
     } catch (err) {
@@ -473,14 +473,21 @@ export function Checkup() {
       setBusy(false);
     }
   }
-  return <Section title="账目体检" action={<button type="button" className="wb-button" disabled={busy} onClick={inspect}>
+  return <Section title="账目体检" action={<>
+    <button type="button" className="wb-button" disabled={busy} onClick={() => inspect(true)}>全账本详查</button>
+    <button type="button" className="wb-button" disabled={busy} onClick={() => inspect()}>
     {busy ? '检查中…' : report ? '重新检查' : '检查账目'}
-  </button>}>
+    </button></>}>
     {error && <p role="alert">{error}</p>}
+    {report?.integrity && <p className="wb-note">全账本详查包含数据结构和历史趋势。
+      {report.analysis_skipped && '数据异常，已暂停金额分析。'}
+    </p>}
     {!report ? <p className="wb-note">按所选月份核对账单、余额、重复、还款、退款和分类，不会改动账本。</p> :
       <>
+        {report.analysis_skipped ? <ul className="wb-review">{report.integrity.issues.map((issue, i) =>
+          <li key={i}>{issue.code} · {issue.message}</li>)}</ul> :
         <p role="status">已检查 {report.coverage.count} 笔流水，{report.issue_count} 项待核实。
-          {report.group_count > 0 && '每类列出一项，优先显示前 ' + report.groups.length + ' 类。'}</p>
+          {report.group_count > 0 && '每类列出一项，优先显示前 ' + report.groups.length + ' 类。'}</p>}
         {report.coverage.statements.some(item => !item.line_evidence) &&
           <p className="wb-note">{report.coverage.scope}</p>}
         <ul className="wb-review">{report.groups.map(group => {
@@ -586,7 +593,7 @@ export function TransactionEditor() {
   const quick = !!text.trim();
   const stale = revision !== data.revision || token !== data.write_token;
   const needsAmount = preview?.some(item => !positiveMoney(String(item.amount)));
-  const needsAccounts = preview?.some(item => item.type === 'transfer' &&
+  const needsAccounts = preview?.some(item => item.needs_account || item.type === 'transfer' &&
     (!item.account || !item.to_account || item.account === item.to_account));
   const ready = !busy && !stale && (quick ? !needsAmount && !needsAccounts : valid && (!row || Object.keys(differences).length > 0));
   const partial = parsed?.can_save_clear && needsAmount && !needsAccounts &&
@@ -611,7 +618,7 @@ export function TransactionEditor() {
       }
       return;
     }
-    const fields = row ? differences : saveClear ? { text, save_clear: true } : quick ? { text } : additions;
+    const fields = row ? differences : saveClear ? { text, save_clear: true } : quick ? { text } : { items: [additions] };
     const payload = { ...fields, expected_revision: revision };
     if (row && payload.date && row.occurred_at?.length > 10) {
       payload.occurred_at = payload.date + row.occurred_at.slice(10);
@@ -660,7 +667,7 @@ export function TransactionEditor() {
       </div>}
       {partial ? <p className="wb-note">可以补全金额后一起记，或先记金额明确的 {clearCount} 笔。其余 {preview.length - clearCount} 笔留在待补金额里。</p>
         : (needsAmount || needsAccounts) && <p role="alert" className="wb-status wb-error">
-        {needsAmount && '请补充金额。'}{needsAccounts && '转账请写清转出和转入账户。'}
+        {needsAmount && '请补充金额。'}{needsAccounts && '请写清付款账户，转账请写清转出和转入账户。'}
       </p>}
       {(error || stale) && <p role="alert" className="wb-status wb-error">
         {row && stale ? '账本已更新，请重新打开这笔流水后再编辑。' : error || '账本已更新，请重新核对。'}
@@ -820,15 +827,22 @@ export function BudgetEditor() {
   const [category, setCategory] = useState(edit.row?.category || '');
   const [amount, setAmount] = useState(edit.row ? String(edit.row.limit) : '');
   const [revision] = useState(data.revision);
+  const [token] = useState(data.write_token);
+  const operation = useRef(null);
+  const stale = revision !== data.revision || token !== data.write_token;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   async function save(event) {
     event.preventDefault();
-    if (!positiveMoney(amount) || busy || revision !== data.revision) return;
+    if (!positiveMoney(amount) || busy || stale) return;
     setBusy(true);
     setError('');
     try {
-      await submit({ amount, month: month || null, category: category || null, expected_revision: revision });
+      const payload = { amount, ...(month && { month }), ...(category && { category }),
+        expected_revision: revision, context_token: token };
+      const key = JSON.stringify(payload);
+      if (operation.current?.key !== key) operation.current = { key, id: crypto.randomUUID() };
+      await submit({ ...payload, operation_id: operation.current.id });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -842,9 +856,9 @@ export function BudgetEditor() {
         <FormSelect label="预算分类" value={category} onChange={setCategory} options={named(data.options.entry_categories || data.options.categories)} blank="总支出" />
         <label>预算金额<input type="number" min="0.01" step="0.01" inputMode="decimal" required value={amount} onChange={e => setAmount(e.target.value)} /></label>
       </div>
-      {(error || revision !== data.revision) && <p role="alert" className="wb-status wb-error">{error || '账本已更新。请重新打开记录后再保存。'}</p>}
+      {(error || stale) && <p role="alert" className="wb-status wb-error">{error || '账本已更新。请重新打开记录后再保存。'}</p>}
       <div className="wb-dialog-actions"><button type="button" className="wb-button" disabled={busy} onClick={() => setEditor(null)}>取消</button>
-        <button type="submit" className="wb-primary" disabled={!positiveMoney(amount) || busy || revision !== data.revision}>{busy ? '保存中…' : '保存预算'}</button></div>
+        <button type="submit" className="wb-primary" disabled={!positiveMoney(amount) || busy || stale}>{busy ? '保存中…' : '保存预算'}</button></div>
     </form>
   </Modal>;
 }

@@ -239,6 +239,9 @@ DUPLICATE_HABIT_REPEATS = 4
 
 def find_duplicate_suspected(transactions, today, currency="CNY"):
     """Compare nearby payments, respecting separate orders and routine purchases."""
+    from ledger_core.services.interpretation import likely_duplicate_candidates
+
+    transactions = list(transactions)
     counted = [row for row in transactions if _counts(row)]
     counted.sort(key=lambda row: (_day(row), _amount(row)))
     frequencies = Counter()
@@ -284,7 +287,7 @@ def find_duplicate_suspected(transactions, today, currency="CNY"):
             gap = abs((day - other_day).days)
             if gap > DUPLICATE_WITHIN_HOURS // 24:
                 break
-            if abs(amount - _amount(other)) > DUPLICATE_AMOUNT_TOLERANCE:
+            if abs(cents - round(_amount(other) * 100)) > round(DUPLICATE_AMOUNT_TOLERANCE * 100):
                 continue
             # Shared references are handled by the source conflict check;
             # different IDs in one channel are separate orders.
@@ -312,6 +315,35 @@ def find_duplicate_suspected(transactions, today, currency="CNY"):
                 }
             )
             break
+    # Exact same-day evidence also covers income, transfers and excluded rows.
+    # Reuse the write-side match rules. A shared source is already a source_conflict.
+    exact = defaultdict(list)
+    for row in transactions:
+        day, amount = _day(row), _amount(row)
+        if not day or not amount or not row.get("id"):
+            continue
+        bucket = exact[day, round(amount, 2), row.get("type")]
+        providers = {p for p, _ in source_ids(row)}
+        subject = row.get("merchant") or row.get("category")
+        cents = round(amount * 100)
+        frequent = _counts(row) and sum(frequencies[subject, n] for n in range(cents - 1, cents + 2)) >= DUPLICATE_HABIT_REPEATS
+        if frequent and not row.get("attachment"):
+            continue
+        candidates = (other for other in bucket
+                      if (not frequent or other.get("attachment") == row.get("attachment"))
+                      and not any(p in providers for p, _ in source_ids(other)))
+        matches = [m for m in likely_duplicate_candidates(candidates, row)
+                   if not (m["id"] in reported and row["id"] in reported)]
+        bucket.append(row)
+        if not matches:
+            continue
+        findings.append({
+            "kind": "duplicate_suspected", "severity": "alert", "transaction_id": row["id"],
+            "message": "同日同额流水的商户、备注或附件相符，请核对是否为同一笔。",
+            "evidence": {"amount": round(amount, 2), "ids": [m["id"] for m in matches] + [row["id"]],
+                         "days_apart": 0},
+            "action": "核对原始凭据和实际发生次数，确认后再处理。",
+        })
     return findings
 
 

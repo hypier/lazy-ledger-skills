@@ -19,7 +19,7 @@ The host chooses this skill; you choose its procedures and script commands.
 | Intent | Context task and reference | Outcome |
 |---|---|---|
 | Record actual income, spending, refunds or transfers; correct a row | `record`; [record.md](references/record.md) | Write the authorized facts using the core |
-| Check existing records for mistakes | `audit` and `checkup` · [proactive-review.md](references/proactive-review.md) | Rank unresolved issues and show the evidence |
+| Check existing records for mistakes | `checkup` and source-specific `audit` · [proactive-review.md](references/proactive-review.md) | Rank unresolved issues and show the evidence |
 | Collect a trip, project or related payments | `analyze` and `group` · [analysis.md](references/analysis.md) | Show confirmed rows, linked payments, candidates and outstanding amounts |
 | Explain this month's spending changes | `analyze` and `month-check` · [analysis.md](references/analysis.md) | Compare like periods and quantify the main drivers |
 | Import a statement or reconcile multiple sources | `import`; [reconcile-imports.md](references/reconcile-imports.md) | Extract, deduplicate and reconcile before applying |
@@ -41,8 +41,11 @@ may complete an already-authorized correction; keep its original scope.
 ## Use one local request for ordinary tasks
 
 When the selected ledger is already known, send the authorized events as one
-JSON object to `scripts/ledger request` on stdin. The same service handles
-filtered lookups, summaries, grouping and basic checks. It loads the selected
+JSON object to `scripts/ledger request` on stdin. Use `action="preview"` for a non-writing text preview. The same service handles
+`transactions`, `accounts`, `summary`, `set_budget`, `group`, `month_check` and `checkup`.
+Use `checkup` for all routine diagnostics. Start with the basic scan, add
+`details=true` for evidence and `deep=true` for structure and historical trends.
+Inspect `integrity` and `analysis_skipped` before relying on totals. It loads the selected
 ledger, confirmed profile and runtime. Do not read the whole ledger or invoke
 an extra context command for a straightforward new entry or lookup.
 
@@ -66,7 +69,7 @@ entry point. `ledger which` reports the resolved ledger and interpreter.
 Keep personal runtime files outside the installed skill when possible.
 
 For an unknown ledger, a prior receipt, a rule change, a reviewed action or
-the legacy commands, use the following procedure.
+a version-dependent request, use the following procedure.
 
 1. Run `ledger context --task record|import|budget|analyze|report|audit`.
 2. For routine recording, read `profile` and `profile_notes` in that response.

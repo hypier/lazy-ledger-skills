@@ -13,8 +13,7 @@ frequent accounts remain observations, regardless of frequency.
 `profile show` returns the current rules and token. To apply structured changes,
 write the complete revised rules to a temporary JSON file and run
 `profile apply --input FILE --expected-token TOKEN`. Read the profile first and
-preserve unrelated fields. The legacy `account update --default`, `prefer`, and
-`habit set/delete` commands update the same authority transactionally.
+preserve unrelated fields. Use guarded `update_account`, `set_rule` and `delete_rule` requests for targeted changes.
 
 Phrase rules may set `enabled: false` or `expires_on: YYYY-MM-DD`. They remain in
 the document but inactive rules must not fill fields. Deleting a confirmed rule
@@ -35,8 +34,7 @@ not overwrite confirmed rules.
 
 A write receipt can return `category_suggestions` after consistent explicit
 choices on at least two different transactions. Inspect the evidence IDs.
-Offer the category alone if useful. Save it with `habit set --phrase PHRASE
---category CATEGORY` only after the user authorizes the rule. Dismissed
+Offer the category alone if useful. Save it with a guarded `set_rule` request containing `phrase`, `category` and `confirm=true` only after the user authorizes the rule. Dismissed
 suggestions must not change the profile, account or price.
 
 ## Learn from conversation
@@ -107,7 +105,7 @@ attribution; they cannot infer ownership of unlabelled spending. Absent this
 configuration, existing metrics are unchanged.
 
 Once confirmed, use the existing structured profile fields and `profile apply`,
-`prefer` or `habit set` for rules the core supports. Preserve all unrelated
+`prefer` or a guarded `set_rule` request for rules the core supports. Preserve all unrelated
 fields and prose, use the current profile token, then reload context. Record the
 confirmation source and scope in the narrative notes, and close the matching
 candidate so it is not proposed again. Report what was saved and when it applies.

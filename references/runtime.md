@@ -113,14 +113,14 @@ or a converter on a supported host instead.
 ## Core migration and recovery
 
 Before switching a real ledger, take an independent copy of its JSON and runtime
-directory. Run `context`, `doctor`, `audit` and `migrate` on that copy; inspect the
+directory. Run `context`, `checkup --deep`, `audit` and `migrate` on that copy; inspect the
 financial before/after metrics and the neutral default-account change. Existing
 legacy writeoffs retain their date semantics and are called out in the preview.
 Do not silently reinterpret an old loss as a new dated event.
 
 Stop other writers during the final switch, reload current context and repeat the
 preview against that revision. `migrate --apply` writes a three-file backup and a
-recoverable bundle under the lock. Verify `doctor`, source counts, period totals,
+recoverable bundle under the lock. Verify `checkup --deep`, source counts, period totals,
 accounts, receivables and budgets, then point `LAZY_LEDGER_FILE` at the intended
 path. Keep the backup and migration receipt. No live ledger is migrated merely
 because the skill was updated.

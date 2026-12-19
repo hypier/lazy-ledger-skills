@@ -7,51 +7,44 @@ Read [bookkeeping-rules.md](bookkeeping-rules.md) for field inference and [habit
 | Input | Action |
 |---|---|
 | One or more understood events on the selected book, including different accounts and dates | One [request](request.md) with `action="record"` and `items` |
-| Simple text needing parser rules | `record --json --text` |
-| A missing amount in an otherwise clear group of independent purchases or ordinary income | `record --save-clear` with all original lines |
-| Follow-up amount or a correction to an unchanged ordinary row in the same receipt | `record --resume-operation` with answers or corrections |
+| Simple text needing parser rules | `record` request with `text` |
+| A missing amount in an otherwise clear group of independent purchases or ordinary income | `record` with `save_clear=true` with all original lines |
+| Follow-up amount or a correction to an unchanged ordinary row in the same receipt | `resume` with answers or corrections |
 | Other mixed additions and edits, explicit relationships or a saved review step | One reviewed `proposal prepare` and one `proposal commit --receipt` |
 | Hypothetical example or “这种账怎么记” without a write request | Explain the treatment; do not add a row |
-| Parseable but worth checking | `parse --text`, then add |
+| Parseable but worth checking | `preview`, then `record` |
 | Missing amount without an active user-confirmed fixed-price rule | Ask for the amount |
 | Type could change totals | Ask whether it is expense, income, refund, or own-account transfer |
-| One receipt or one-purchase image | Extract visible fields and `add --source image` |
+| One receipt or one-purchase image | Extract visible fields and preserve source evidence in a reviewed proposal |
 | Several visible rows or a long screenshot | Follow [image-batch-import.md](image-batch-import.md) |
 | Official statement or cross-source import | Follow [reconcile-imports.md](reconcile-imports.md) |
 | Correction or deletion | Find the existing row, then update/delete by ID |
 
-## Add Or Preview With The Legacy CLI
+## Record and preview
 
-For the versioned `record --items` command, read `revision` and `write_token` from the same
-`context --task record` response. Use a fresh request ID. Apply the current
-explicit facts before consulting active scoped rules. Pass only the events
-the user has authorized, one per array element. The core validates them and
-keeps `--original` as operation evidence without reinterpreting its numbers.
+Pass one JSON object on stdin to `scripts/ledger request`. The examples below
+use synthetic tokens, operation IDs and revisions. Use the current
+`context --task record` guard pair for reviewed writes. Send one item for
+each authorized event and retain `original` as evidence.
 
-```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" record --json --background-history \
-  --expected-revision "$REVISION" --context-token "$WRITE_TOKEN" --operation-id "$REQUEST_ID" \
-  --save-clear --original "早餐12，打车36，咖啡忘了多少钱" \
-  --items '[{"type":"expense","amount":12,"category":"餐饮","note":"早餐"},{"type":"expense","amount":36,"category":"交通","note":"打车"},{"type":"expense","amount":null,"category":"咖啡茶饮","note":"咖啡"}]'
+```json
+{"action":"record","operation_id":"batch-1","expected_revision":8,"context_token":"current-token","save_clear":true,"original":"早餐12，打车36，咖啡忘了多少钱","items":[{"type":"expense","amount":12,"category":"餐饮","note":"早餐"},{"type":"expense","amount":36,"category":"交通","note":"打车"},{"type":"expense","amount":null,"category":"咖啡茶饮","note":"咖啡"}]}
 ```
 
 Report two saved items totaling 48 and ask for the coffee price. Only use
-`--save-clear` when at least one item is complete and the remaining independent
+`save_clear=true` when at least one item is complete and the remaining independent
 items lack only the amount. Keep totals, splits, transfers, reimbursements,
 advances, refunds and uncertain directions together for review. A rejected
 request saves no rows. Submit a confirmed duplicate separately.
 
 For “咖啡18，刚才的车费改成32”, read a fresh `context --task record`.
 Verify the pending coffee in `pending_entries` and the ride in the successful
-receipt. Keep its original `REQUEST_ID`, use the new revision and token, and
-choose a new `NEXT_ID`. Line numbers are one-based positions in the original
+receipt. Keep its original `operation_id`, use the new revision and token, and
+choose a new operation ID. Line numbers are one-based positions in the original
 batch, including missing rows. Check `saved_lines` alongside `added`.
 
-```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" record --json --background-history \
-  --expected-revision "$REVISION" --context-token "$WRITE_TOKEN" --operation-id "$NEXT_ID" \
-  --resume-operation "$REQUEST_ID" --answers '[{"line":3,"amount":18}]' \
-  --corrections '[{"line":2,"amount":32}]'
+```json
+{"action":"resume","resume_operation":"batch-1","operation_id":"follow-up-1","expected_revision":9,"context_token":"refreshed-token","answers":[{"line":3,"amount":18}],"corrections":[{"line":2,"amount":32}]}
 ```
 
 This adds one item, updates one, and reports 62 in `batch_totals.expense`.
@@ -69,30 +62,23 @@ Optional fields are `date` or `occurred_at`, `account`, `to_account`, `method`,
 `category`, `merchant`, `note`, `tags`, `confidence`, `advance` and
 `excluded_from_totals`. Use both account IDs for own transfers and credit
 card repayments. Ask if either is missing. Use `advance: "open"` for money
-expected back. Use the explicit relationship flags below for an existing
-refund or reimbursement link.
+expected back. Use a reviewed proposal for an explicit refund or reimbursement link.
 
-For a simple parser-assisted entry, use the same safeguards.
+For a text preview, inspect `rows` and resolve any `needs_account` or missing
+amount before saving. A card suffix must identify a single account. Include
+both ends of a withdrawal. Keep quantity and total separate by submitting an
+explicit item with the paid amount when necessary.
 
-```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" record --json \
-  --text "昨天微信 星巴克 38" \
-  --expected-revision "$REVISION" --context-token "$WRITE_TOKEN" \
-  --operation-id "$REQUEST_ID" --background-history
+```json
+{"action":"preview","text":"原价45 实付38 星巴克"}
 ```
 
-Several lines or semicolon-separated items can be passed in one `--text` value. Prefer paid amount when the input also shows an original price. For a sentence containing quantity and total, pass the understood total explicitly rather than relying on positional number parsing.
-
-Use `parse` when a proposal should be inspected without writing:
-
-```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" parse \
-  --text "原价45 实付38 星巴克"
+```json
+{"action":"record","text":"原价45 实付38 星巴克","operation_id":"coffee-1","expected_revision":10,"context_token":"preview-token"}
 ```
 
-Useful overrides include `--type`, `--category`, `--merchant`, `--method`, `--account`, `--to-account`, `--date`, `--occurred-at`, `--tags`, `--source`, `--confidence`, and `--attachment`. Use `--related-id` and `--relation refund|reimbursement|repayment|split` for explicit links between rows. Use `--remember` only when the user asks to save a merchant rule.
-
-If `add` exits with `likely_duplicate`, show the candidate and ask whether both are real. Use `--allow-duplicate` only after confirmation.
+If `record` reports `likely_duplicate`, show the candidates. Only after
+confirmation send `allow_duplicate=true` with guards on that single event.
 
 Take the revision from the current `context --task record` and read its profile.
 Use one unique request ID per authorized write. Retry identical input with that
@@ -107,7 +93,7 @@ normalized row and the context revision, profile and runtime tokens, then run
 same saved proposal. Use the normal record path for habit matching, automatic
 refund linking and advance settlement.
 
-When correcting a just-recorded row, locate it with the conversation context or `find`, then update only the requested field. Do not turn that correction into a permanent merchant preference unless the user says to remember the rule.
+When correcting a just-recorded row, locate it with the conversation context or `transactions`, then update only the requested field. Do not turn that correction into a permanent merchant preference unless the user says to remember the rule.
 
 If the explanation suggests a recurring practice, follow [habits.md](habits.md)
 to propose a scoped habit. Keep the current correction separate from permission
@@ -125,64 +111,54 @@ does not. Check existing confirmed and pending notes before suggesting it again.
 
 ## Correct Or Delete
 
-Find the target first:
+Locate the target by its receipt or a filtered request. Narrow multiple candidates
+before acting. Use the returned ID, revision and write token. The following
+writes illustrate separate choices on the same version. Delete only after
+explicit confirmation. A correction gives no authority to create a rule.
 
-```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" find \
-  --text "昨天星巴克"
+```json
+{"action":"transactions","period":"yesterday","keyword":"星巴克","details":true}
 ```
 
-`find --text` is a lookup, so an amount is optional. Give whatever is known — merchant, date, or amount — and candidates are scored on the signals present.
-
-When one target is clear, keep its ID and update only requested fields:
-
-```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" update \
-  --id tx_20260707_ab12cd34 \
-  --category 咖啡茶饮
+```json
+{"action":"update","id":"tx_example","category":"咖啡茶饮","operation_id":"edit-1","expected_revision":11,"context_token":"query-token"}
 ```
 
-Use `--occurred-at` to add an exact time without replacing the transaction. Add `--remember` when a category update should also save a merchant preference; ordinary corrections remain scoped to the row.
-
-If several rows match, list concise candidates and ask which one. Delete only after the target is unambiguous:
-
-```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" delete \
-  --id tx_20260707_ab12cd34 \
-  --yes
+```json
+{"action":"delete","id":"tx_example","confirm":true,"operation_id":"remove-1","expected_revision":11,"context_token":"query-token"}
 ```
+
+For a targeted undo, use `action="undo"` with `target_operation_id` from
+the original receipt. Inspect the preview, then use `apply=true` only when
+authorized, with current guards and a fresh operation ID.
 
 ## Accounts And Transfers
 
 Use specific accounts when known. A payment channel is not necessarily the balance-bearing account; see [reconcile-imports.md](reconcile-imports.md) for imported payment data.
 
-```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" account list \
-  --json
+```json
+{"action":"accounts"}
+```
 
-"$LEDGER_SKILL_DIR/scripts/ledger" account add \
-  --name 招商银行储蓄卡 \
-  --type bank \
-  --opening 12000
+```json
+{"action":"add_account","name":"示例储蓄卡","type":"bank","opening":12000,"operation_id":"account-1","expected_revision":12,"context_token":"accounts-token"}
 ```
 
 Own-account movement and credit-card repayment are `transfer` rows with both source and destination accounts. Balance is opening balance plus income/refund/transfer-in minus expense/transfer-out.
 
 ## Budgets
 
-```bash
-"$LEDGER_SKILL_DIR/scripts/ledger" budget set \
-  --month 2026-08 \
-  --category 餐饮 \
-  --amount 2000
+```json
+{"action":"set_budget","month":"2026-08","category":"餐饮","amount":2000,"operation_id":"budget-1","expected_revision":13,"context_token":"budget-token"}
 ```
 
-Omit `--month` to create a reusable monthly template. A month-specific budget overrides the template for that category.
+Omit `month` for a reusable monthly template. A month-specific budget overrides
+the template for that category. Check `saved` and the returned `budget`.
 
 ## After A Write
 
 Check `added` or `transactions`, the affected `balances` (including both
-transfer accounts), `month` or `months`, `revision` and `history.state`.
+transfer accounts), `batch_totals`, `revision` and `history.state`.
 When they match, reply directly. Fetch more data only for missing facts,
 discrepancies or further work. A `replayed` result confirms the earlier
 operation and may omit live balances and snapshot status. A `queued` snapshot
