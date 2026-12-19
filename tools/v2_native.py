@@ -4,6 +4,7 @@ Never use repository.load here. Even a legacy read-only load can lock or
 recover the source. No path in a JSON document is interpreted as a filename.
 """
 from pathlib import Path
+import re
 from zoneinfo import ZoneInfo
 
 from tools.v2_audit import native_baseline
@@ -47,6 +48,45 @@ def companions(folder, snapshot, profile, runtime):
     return settings, capabilities
 
 
+def archived_sources(book, facts, archived, unlocated):
+    """A deleted card number is only authoritative in an explicitly confirmed issuer domain."""
+    from ledger_core.domain.sources import reference_value
+
+    domains = facts.get("issuer_domains", {})
+    live = {row["id"] for row in book["transactions"]}
+    batches = {item["file_hash"]: item for item in book.get("imports", []) if item.get("file_hash")}
+    result, used = [], {}
+    for deleted, extra in [*archived.values(), *unlocated]:
+        digest, line = extra.get("file_hash"), extra.get("row")
+        key, provider = deleted["id"], extra["provider"]
+        ref = extra.get("transaction_id")
+        require(ref is None or isinstance(ref, str), "historical_deletion", "invalid_reference")
+        ref = reference_value(ref)
+        if provider in ("bank", "credit"):
+            raw_ref = extra.get("raw", {}).get(provider + "_statement_ref")
+            require(raw_ref is None or isinstance(raw_ref, str), "historical_deletion", "invalid_reference")
+            raw_ref = reference_value(raw_ref)
+            require(not raw_ref or not ref or ref == raw_ref, "historical_deletion", "control_mismatch")
+            ref = ref or raw_ref
+        row = dict(deleted_id=key, file_hash=digest, row=line, provider=provider,
+                   transaction_id=ref or None, original_cents=cents(deleted["amount"]))
+        if digest not in batches or line is None:
+            row["unbatched"] = True
+        used.setdefault(key, set())
+        if provider in ("bank", "credit") and provider in domains.get(key, {}):
+            issuer = text(domains[key][provider])
+            require(re.fullmatch(r"[^/\s]+", issuer) and all(item.get("issuer") in (None, issuer)
+                    for item in (deleted, extra, extra.get("raw", {}), batches.get(digest, {}))),
+                    "issuer", "invalid_reference")
+            used[key].add(provider)
+            row["issuer"] = issuer
+        result.append(row)
+    for key in domains.keys() - live:
+        require(key in used, "confirmation_target")
+        require(used[key] and used[key] == domains[key].keys(), "issuer_target", "invalid_reference")
+    return result
+
+
 def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
     if manifest is None and manifest_sha256 is None:
         return Source(read_package(path, sha256), sha256, old)
@@ -79,8 +119,10 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
     validate_facts(book, facts)
     aliases, revisions, former = history_evidence(book, history, facts)
     original = native_baseline(book, settings, old)
-    links, archived = historical_links(book, revisions, facts.get("amount_formats", {}))
-    controls, coverage, errors, fees = statements(book, facts, snapshot, Path(manifest).parent, revisions, links, archived)
+    links, archived, unlocated = historical_links(book, revisions, facts.get("amount_formats", {}))
+    deletions = archived_sources(book, facts, archived, unlocated)
+    controls, coverage, errors, fees = statements(book, facts, snapshot, Path(manifest).parent,
+                                                  revisions, links, archived, unlocated)
     coverage["derived_fees"] = len(fees)
     tz = ZoneInfo(text(sealed["tz"]))
     prepared, supplementary, historical = [], [], {}
@@ -110,11 +152,10 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
     coverage["historical_lines"] = len(historical)
     coverage["historical_links"] = len(links)
     source.receipt["historical_links"] = []
-    coverage["historical_deletions"] = len(archived)
-    source.receipt["historical_deletions"] = []
-    for (digest, line), (deleted, extra) in archived.items():
-        source.receipt["historical_deletions"].append(dict(deleted_id=deleted["id"], file_hash=digest, row=line,
-            provider=extra["provider"], transaction_id=extra.get("transaction_id"), original_cents=cents(deleted["amount"])))
+    coverage["historical_deletions"] = len(deletions)
+    if independent := sum(bool(item.get("unbatched")) for item in deletions):
+        coverage["unbatched_deletions"] = independent
+    source.receipt["historical_deletions"] = deletions
     for key, extra, deleted, revision in links:
         deleted_id = deleted["id"]
         require(key not in facts.get("merge", {}) and
@@ -266,7 +307,8 @@ def validate_facts(book, facts):
                 owner = account[key]
                 require(facts["member_ids"].get(owner, owner) == item["owner_id"], "owner", "control_mismatch")
     ids = {row["id"] for row in book["transactions"]}
-    require(all(facts.get(key, {}).keys() <= ids for key in ("original_ids", "issuer_domains", "rows", "merge")),
+    # Issuer domains may also target verified historical deletions, checked in archived_sources.
+    require(all(facts.get(key, {}).keys() <= ids for key in ("original_ids", "rows", "merge")),
             "confirmation_target")
     merge = facts.get("merge", {})
     require(set(merge.values()) <= ids - merge.keys() and len(set(merge.values())) == len(merge), "merge_target")
@@ -451,6 +493,15 @@ def observations(book, facts, tz):
 def validate_statements(source):
     """Cross-check the locator and provider before accepting a statement disposition."""
     entries = {item["file_hash"]: item for item in source.pkg["statements"]}
+    deleted_refs = {}
+    for row in source.receipt["historical_deletions"]:
+        provider, ref = row["provider"], row["transaction_id"]
+        if not ref or not (provider in ("wechat", "alipay") or row.get("issuer")):
+            continue
+        namespace = provider + "/" + row["issuer"] if row.get("issuer") else provider
+        key = namespace, ref
+        require(key not in source.owners and deleted_refs.setdefault(key, row["deleted_id"]) == row["deleted_id"],
+                "historical_deletion", "control_mismatch")
     authorities = {}
     for (namespace, ref), owner in source.owners.items():
         if not namespace.startswith("row/"):

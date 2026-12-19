@@ -182,7 +182,7 @@ def reconcile(entry, index, parsed, decisions, convention, links):
     return dict(entry, reconciliation=result)
 
 
-def statements(book, facts, snapshot, root, history, links, archived):
+def statements(book, facts, snapshot, root, history, links, archived, unlocated):
     errors = Counter()
     formats = facts.get("amount_formats", {})
     index, fees = source_rows(book, errors, history, formats)
@@ -190,7 +190,7 @@ def statements(book, facts, snapshot, root, history, links, archived):
         require(locator not in index, "row_owner", "control_mismatch")
         index[locator] = pair
     require(formats.keys() <= {s.get("file_hash") for r in book["transactions"] for s in r.get("sources", [])}
-            | {digest for digest, _ in archived},
+            | {digest for digest, _ in archived} | {item.get("file_hash") for _, item in unlocated},
             "amount_format")
     supplied = snapshot.get("statement_sha256", [])
     entries = [e for e in book.get("imports", []) if e.get("provider") not in OBSERVED]

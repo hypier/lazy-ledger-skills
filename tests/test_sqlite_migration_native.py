@@ -632,6 +632,109 @@ class NativeMigration(unittest.TestCase):
         self.assertTrue(self.cli()["ok"])
         self.assertTrue(self.cli(True)["ok"])
 
+    def test_historical_deletion_blocks_original_and_confirmed_issuer_reexport(self):
+        events = self.batch_links()
+        original = CARD.replace("3.17", "3.18").replace("0001", "3").encode()
+        fingerprint = sha256(original).hexdigest()
+        old = events[0]["changes"][-1]["before"]
+        old["sources"][0]["file_hash"] = self.book["imports"][-1]["file_hash"] = fingerprint
+        self.shards(events)
+        self.facts["issuer_domains"]["card3"] = {"credit": "issuer1"}
+        migrate_v2.migrate(self.path, digest(self.path), self.db, **self.options())
+        result = check_v2.verify(self.path, digest(self.path), self.db, self.root, **self.options())
+        self.assertTrue(result["ok"])
+        path = self.root / "repeat.csv"
+        with closing(db.connect(self.db, readonly=True)) as conn:
+            for raw, issuer, blocked in ((original, "issuer2", True), (original + b"\n", "issuer1", True),
+                                         (original + b"\n", "issuer2", False)):
+                path.write_bytes(raw)
+                parsed = match.parse_statement(path, provider="credit", options=dict(account_id="H", issuer=issuer))
+                preview = write.write(dict(book_id="candidate", action="import", mode="preview",
+                    op_id="again", expected_revision=1, **parsed), True, conn=conn)
+                if blocked:
+                    self.assertEqual(preview["conflicts"], [dict(code="deleted_match", row=2, tx_id="card3",
+                                                                  blocking_op_ids=["init"])])
+                    self.assertIsNone(preview["result_hash"])
+                else:
+                    self.assertEqual(preview["conflicts"], [])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 6)
+
+    def test_deleted_issuer_requires_matching_evidence_and_a_known_target(self):
+        events = self.batch_links()
+        old = events[0]["changes"][-1]["before"]
+        old["sources"][0]["issuer"] = "issuer1"
+        self.shards(events)
+        self.facts["issuer_domains"]["unknown"] = {"credit": "issuer1"}
+        self.reject("confirmation_target")
+        del self.facts["issuer_domains"]["unknown"]
+        self.facts["issuer_domains"]["card3"] = {"credit": "other"}
+        self.reject("issuer")
+        self.facts["issuer_domains"]["card3"] = {"bank": "issuer1"}
+        self.reject("issuer_target")
+
+    def test_deleted_independent_sources_survive_migration_and_block_reimport(self):
+        events = self.batch_links()
+        old = events[0]["changes"][-1]["before"]
+        data = SALE.replace("3.17", "3.18").replace("0001", "WX-extra").replace("2032-01-03", "2032-01-04")
+        file_hash = sha256(data.encode()).hexdigest()
+        fields, values = data.splitlines()
+        old["sources"].extend([
+            dict(provider="wechat", file_hash=file_hash, row=2, transaction_id="WX-extra",
+                 raw=dict(zip(fields.split(","), values.split(",")))),
+            dict(provider="bank", file_hash="f" * 64,
+                 raw=dict(bank_statement_ref="B-extra", type="expense", amount="-3.18")),
+            dict(provider="normalized", file_hash="e" * 64, row=7),
+        ])
+        old["alipay_transaction_id"] = "A-extra"
+        self.facts["amount_formats"] = {"f" * 64: dict(provider="bank", negative="expense")}
+        self.facts["issuer_domains"]["card3"] = {"bank": "issuer2", "credit": "issuer1"}
+        self.shards(events)
+        migrate_v2.migrate(self.path, digest(self.path), self.db, **self.options())
+        self.assertTrue(check_v2.verify(self.path, digest(self.path), self.db, self.root, **self.options())["ok"])
+        path = self.root / "repeat.csv"
+        with closing(db.connect(self.db, readonly=True)) as conn:
+            receipt = json.loads(conn.execute("SELECT receipt FROM operations WHERE action='init'").fetchone()[0])
+            self.assertEqual(len(receipt["imports"]), 4)
+            self.assertEqual(receipt["coverage"]["historical_deletions"], 5)
+            self.assertEqual(receipt["coverage"]["unbatched_deletions"], 4)
+            extra = {r["provider"]: r for r in receipt["historical_deletions"] if r.get("unbatched")}
+            self.assertEqual(extra["wechat"]["file_hash"], file_hash)
+            self.assertEqual(extra["wechat"]["row"], 2)
+            self.assertIsNone(extra["bank"]["row"])
+            self.assertEqual(extra["bank"]["issuer"], "issuer2")
+            self.assertEqual(extra["bank"]["transaction_id"], "B-extra")
+            self.assertIsNone(extra["alipay"]["file_hash"])
+            self.assertIsNone(extra["alipay"]["row"])
+            for raw, provider, options in (
+                    (data, "wechat", {}), (data + "\n", "wechat", {}),
+                    ("交易日期,摘要,支出金额,收入金额,流水号\n2032-01-04,消费,3.18,,B-extra\n", "bank", {"issuer": "issuer2"}),
+                    ("交易创建时间,交易号,收/支,金额\n2032-01-04,A-extra,支出,3.18\n", "alipay", {})):
+                with self.subTest(provider=provider):
+                    path.write_text(raw, encoding="utf-8")
+                    packet = match.parse_statement(path, provider=provider, options=dict(account_id="H", **options))
+                    result = write.write(dict(book_id="candidate", op_id="again", expected_revision=1,
+                                             action="import", mode="preview", **packet), True, conn=conn)
+                    self.assertEqual(result["conflicts"], [dict(code="deleted_match", row=2, tx_id="card3",
+                                                                 blocking_op_ids=["init"])])
+                    self.assertIsNone(result["result_hash"])
+            self.assertEqual(conn.execute("SELECT count(*) FROM transactions").fetchone()[0], 6)
+
+    def test_unbatched_deletion_checks_identity_amount_and_live_owners(self):
+        events = self.batch_links()
+        old = events[0]["changes"][-1]["before"]
+        old["sources"].append(dict(provider="wechat", transaction_id="extra"))
+        for fields, check in (
+                (dict(raw=dict(amount="3.19")), "historical_link"),
+                (dict(raw={"交易单号": "different"}), "historical_deletion"),
+                (dict(row=7), "row_reference"),
+                (dict(file_hash="bad", row=2), "row_reference"),
+                (dict(transaction_id="0001"), "historical_deletion"),
+                (dict(file_hash="b" * 64, row=2), "row_owner")):
+            with self.subTest(check=check):
+                old["sources"][-1] = dict({"provider": "wechat", "transaction_id": "extra"}, **fields)
+                self.shards(events)
+                self.reject(check)
+
     def test_batch_deletion_cannot_hide_collisions_or_unrelated_updates(self):
         good = self.batch_links()
         base = deepcopy(self.book)

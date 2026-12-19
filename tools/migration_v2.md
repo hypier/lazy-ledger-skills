@@ -47,6 +47,14 @@ python3 -IB tools/check_v2.py   "${src[@]}" --database "$D" --scratch "$T"
 - 旧侧从固定 Git 对象和原档案直接复算，`oracle(...)["receipt"]["original_v2"]` 保留原始笔数、旧账户余额、逐月旧口径与预算、工作款链及旧可用余额。basis、corrections 和 statements 分列确认影响与目标口径。回执及 Python 返回值包含私有业务信息，禁止直接打印。命令行只输出计数和固定错误码。
 - 预检可返回 `checks` 分项计数和 `coverage` 已识别批次、材料齐全批次、可定位行及已过基础核验的流水数。身份、摘要或结构失败会先停止。常见检查包括 `snapshot`、`source_identity`、`profile_digest`、`history_binding`、`statement_dispositions`、`statement_evidence`、`row_owner`、`time_evidence`、`source_time_conflict`、`issuer`、`refund_original`、`work_source`、`scope_accounts`。覆盖计数不能代替完整验收。
 
+### 新版匹配器如何使用历史删除凭证
+
+匹配器另查初始化回执。文件摘要和正行号、平台交易号、已核实发行方的银行或卡流水号，
+任一命中都会阻止重记。发行方由 `confirmed.issuer_domains[已删旧单ID][来源]` 给出。
+没有批次或行号时仍保留可核实证据，标为 `unbatched`，缺少的定位字段保持 null。
+`coverage.historical_deletions` 统计删除凭证，非零的 `unbatched_deletions` 为其中的子集。
+旧回执只有计数或凭证不足时，按[导入核对流程](../references/reconcile-imports.md)人工复核。
+
 ## 合成复跑
 
 在仓库根目录使用独立子 shell，先设置临时根。macOS 用物理路径避开 `/tmp` 的符号链接。

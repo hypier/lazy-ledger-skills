@@ -1,5 +1,5 @@
 """Verify prior v2 cash facts independently of any SQLite row or new allocation."""
-from tools.v2_source import cents, require, timestamp
+from tools.v2_source import DIGEST, LEGACY_REFS, PROVIDERS, cents, require, text, timestamp
 
 
 FIELDS = ("account_id", "to_account_id", "amount", "type", "occurred_at")
@@ -100,6 +100,8 @@ def object_key(value):
 def historical_links(book, history, formats):
     """Match individual source objects across a bulk operation, never transaction amounts."""
     from collections import Counter, defaultdict
+    from ledger_core.domain.sources import reference_value
+    from ledger_core.services.imports import cell
     from tools.v2_evidence import original_amount
 
     live = {row["id"]: row for row in book["transactions"]}
@@ -121,7 +123,7 @@ def historical_links(book, history, formats):
     def amount(item):
         return original_amount(item.get("raw", {}), item["provider"], formats.get(item.get("file_hash")))
 
-    links, archived, seen = [], {}, set()
+    links, archived, unlocated, seen = [], {}, [], set()
     for deleted_id, events in history.items():
         rev, _, change, event = events[-1]
         deleted = change.get("before")
@@ -129,24 +131,32 @@ def historical_links(book, history, formats):
             continue
         if len(events) > 1:
             require(events[-2][2].get("after") == deleted, "historical_deletion", "control_mismatch")
-        for item in deleted.get("sources", []):
+        sources = deleted.get("sources", [])
+        for item in sources:
             token = object_key(item)
             digest, line = item.get("file_hash"), item.get("row")
             candidates = added[event, token]
-            if not candidates and not owners[token] and (digest not in batches or line is None):
-                continue
+            independent = not candidates and not owners[token] and (digest not in batches or line is None)
+            value = amount(item)
             require(deleted_id not in live and deleted["id"] == deleted_id
-                    and token not in seen and amount(item) == cents(deleted["amount"]),
+                    and token not in seen and (value == cents(deleted["amount"]) or independent and value is None),
                     "historical_link", "control_mismatch")
             seen.add(token)
             if not owners[token] and not candidates:
-                from ledger_core.domain.sources import reference_value
-                from ledger_core.services.imports import cell
                 raw = item.get("raw", {})
+                provider = item["provider"]
+                require(provider in PROVIDERS and raw.get("provider", provider) == provider
+                        and (not raw.get("currency") or raw["currency"] == book["currency"]), "source_provider")
                 identity = reference_value(cell(raw, "id") or raw.get("transaction_id"))
                 require(not identity or identity == item.get("transaction_id"),
                         "historical_deletion", "control_mismatch")
-                origin([deleted], item, amount(item), raw)
+                origin([deleted], item, value, raw)
+                require((digest is None or isinstance(digest, str) and DIGEST.fullmatch(digest))
+                        and (line is None or digest and type(line) is int and line > 0),
+                        "row_reference", "invalid_reference")
+                if line is None:
+                    unlocated.append((deleted, item))
+                    continue
                 require((digest, line) not in archived, "historical_deletion", "control_mismatch")
                 archived[digest, line] = (deleted, item)
                 continue
@@ -177,4 +187,12 @@ def historical_links(book, history, formats):
                 prior, last = change["after"], revision
             require(prior == current, "historical_link", "control_mismatch")
             links.append((key, item, deleted, rev))
-    return links, archived
+        # Some v2 receipts have only a top-level payment number. Never
+        # manufacture a file or line, or re-archive an already linked source.
+        for field, provider in LEGACY_REFS.items():
+            ref = reference_value(deleted.get(field))
+            if ref and not any(item["provider"] == provider and item.get("transaction_id") == ref for item in sources):
+                require(deleted_id not in live and deleted["id"] == deleted_id and text(deleted[field]) == ref,
+                        "historical_deletion", "control_mismatch")
+                unlocated.append((deleted, dict(provider=provider, transaction_id=ref)))
+    return links, archived, unlocated
