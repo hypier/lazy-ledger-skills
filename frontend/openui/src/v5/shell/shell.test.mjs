@@ -18,7 +18,7 @@ const entry = `
     const [refreshKey, change] = useState(0);
     const props = { ...route, privateMode, onPrivacyChange, refreshKey,
       onRecord: () => window.recorded = true, onChanged: () => change(k => k + 1) };
-    Object.assign(window, { route, normalizeRoute, routeUrl, changed: props.onChanged });
+    Object.assign(window, { route, normalizeRoute, routeUrl, changed: props.onChanged, onPrivacyChange });
     return <Shell {...props} data={window.testSnapshot} onRefresh={window.testSnapshot && props.onChanged}>
       {props.page === 'overview' ? <Overview {...props} /> : <p id="destination">{props.page}</p>}
     </Shell>;
@@ -135,6 +135,228 @@ test('legacy hash routes, keyboard navigation, global search and browser history
   assert.equal((await state(page)).month, '2026-11');
   await button(page, '隐藏金额').click();
   await expect(button(page, '显示金额')).toBeVisible();
+});
+
+const monthPicker = page => page.getByRole('combobox', { name: '月份' });
+const singleMonth = page => page.evaluate(() => window.route.singleMonth);
+
+test('singleMonth follows account drills, all-month searches and back/forward visits', async t => {
+  const page = await makePage(t);
+  await page.goto(book.origin + '/app#book');
+  await expect(monthPicker(page)).toHaveValue('2026-11');
+  const initial = await singleMonth(page);
+  await button(page, '上个月').click();
+  await page.evaluate(() => window.route.navigate('entries', { month: 'all', filters: { account: 'acc_fixture_cash' } }));
+  await expect(monthPicker(page)).toHaveValue('all');
+  assert.deepEqual([initial, await singleMonth(page)], ['2026-11', '2026-10']);
+  await page.keyboard.press('/');
+  await page.getByRole('searchbox').fill('午餐');
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await state(page), { page: 'entries', month: 'all', filters: { q: '午餐' } });
+  assert.equal(await singleMonth(page), '2026-10');
+  await monthPicker(page).selectOption('2026-11');
+  assert.equal(await singleMonth(page), '2026-11');
+  await monthPicker(page).selectOption('all');
+  assert.equal(await singleMonth(page), '2026-11');
+  for (const [month, single] of [['2026-11', '2026-11'], ['all', '2026-10'], ['all', '2026-10'], ['2026-10', '2026-10']]) {
+    await page.goBack();
+    await expect(monthPicker(page)).toHaveValue(month);
+    assert.equal(await singleMonth(page), single);
+  }
+  await expect(page.locator('#destination')).toHaveText('accounts');
+  await page.goForward();
+  await expect(monthPicker(page)).toHaveValue('all');
+  assert.deepEqual((await state(page)).filters, { account: 'acc_fixture_cash' });
+  await page.goForward();
+  await expect.poll(async () => (await state(page)).filters).toEqual({ q: '午餐' });
+  assert.equal(await singleMonth(page), '2026-10');
+  await button(page, '账户').click();
+  await expect(monthPicker(page)).toHaveValue('2026-10');
+  await page.evaluate(() => window.route.onMonthChange('2022-03'));
+  await page.evaluate(() => window.route.navigate('entries', { month: 'all' }));
+  await expect(monthPicker(page)).toHaveValue('all');
+  assert.equal(await singleMonth(page), '2022-03');
+  assert.equal(await monthPicker(page).locator('option[value="2022-03"]').count(), 1);
+});
+
+test('overview opens an unfiltered all-month summary in entries and keeps charts monthly', async t => {
+  const page = await makePage(t, 390);
+  const months = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/view' || url.pathname === '/api/summary') months.push(url.searchParams.get('month'));
+  });
+  await page.goto(book.origin + '/app#ledger');
+  await page.evaluate(() => window.route.navigate('entries', { month: '2026-10', filters: { q: '午餐' } }));
+  await button(page, '总览').tap();
+  await ready(page);
+  const picker = monthPicker(page);
+  await expect(picker).toHaveValue('2026-10');
+  assert.match(await picker.innerText(), /全部月份汇总.*流水/);
+  await picker.selectOption('all');
+  await expect(page.locator('#destination')).toHaveText('entries');
+  assert.deepEqual(await state(page), { page: 'entries', month: 'all', filters: {} });
+  assert.equal(await singleMonth(page), '2026-10');
+  await page.goBack();
+  await ready(page);
+  await expect(picker).toHaveValue('2026-10');
+  await page.goForward();
+  await expect(picker).toHaveValue('all');
+  assert.ok(months.length && !months.includes('all'));
+});
+
+test('checkup and review use scope for all months and restore the source month per visit', async t => {
+  const page = await makePage(t);
+  await page.goto(book.origin + '/app#book');
+  await button(page, '上个月').click();
+  await page.evaluate(() => window.route.navigate('entries', { month: 'all', filters: {} }));
+  await page.evaluate(() => window.route.navigate('review', { filters: { scope: 'all', code: 'duplicate' } }));
+  await expect(page.locator('#destination')).toHaveText('review');
+  const picker = monthPicker(page);
+  assert.equal(await picker.inputValue(), 'all');
+  await expect(page.locator('.v5-picker [aria-live]')).toHaveText('全部月份');
+  await expect(page.locator('.v5-asof')).toHaveCount(0);
+  await expect(button(page, '上个月')).toBeDisabled();
+  await expect(button(page, '下个月')).toBeDisabled();
+  assert.equal(await singleMonth(page), '2026-10');
+  assert.equal((await state(page)).month, '2026-10');
+  await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished)));
+  await capture(page, 'review-all');
+  await button(page, '搜索流水').click();
+  await page.getByRole('searchbox').fill('晚餐');
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await state(page), { page: 'entries', month: 'all', filters: { q: '晚餐' } });
+  assert.equal(await singleMonth(page), '2026-10');
+  await page.goBack();
+  await expect(page.locator('#destination')).toHaveText('review');
+  await expect(picker).toHaveValue('all');
+  await picker.selectOption('2026-10');
+  assert.deepEqual(await state(page), { page: 'review', month: '2026-10', filters: { code: 'duplicate' } });
+  await picker.selectOption('all');
+  assert.deepEqual((await state(page)).filters, { code: 'duplicate', scope: 'all' });
+  await page.evaluate(() => window.route.navigate('checkup', { filters: { scope: 'all' } }));
+  await expect(picker).toHaveValue('all');
+  await picker.selectOption('2026-11');
+  assert.deepEqual(await state(page), { page: 'checkup', month: '2026-11', filters: {} });
+  assert.equal(await singleMonth(page), '2026-11');
+  await page.goBack();
+  await expect(picker).toHaveValue('all');
+  assert.deepEqual(await state(page), { page: 'checkup', month: '2026-10', filters: { scope: 'all' } });
+  await page.goBack();
+  await expect(page.locator('#destination')).toHaveText('review');
+  assert.deepEqual((await state(page)).filters, { scope: 'all', code: 'duplicate' });
+  await page.goForward();
+  await expect(page.locator('#destination')).toHaveText('checkup');
+  await page.goForward();
+  await expect(picker).toHaveValue('2026-11');
+  await picker.selectOption('all');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await capture(page, 'checkup-all');
+  await page.evaluate(() => window.route.navigate('review'));
+  await expect(page.locator('#destination')).toHaveText('review');
+  await expect(picker).toHaveValue('all');
+  await page.evaluate(() => window.route.onMonthChange('2026-11'));
+  await expect(picker).toHaveValue('2026-11');
+  assert.deepEqual((await state(page)).filters, {});
+  await page.evaluate(() => window.route.onMonthChange('all'));
+  assert.deepEqual(await state(page), { page: 'review', month: '2026-11', filters: { scope: 'all' } });
+  await button(page, '账户').click();
+  await expect(picker).toHaveValue('2026-11');
+  assert.deepEqual((await state(page)).filters, {});
+});
+
+// Exercise paste without reading or modifying the owner's system clipboard.
+async function paste(input, text) {
+  await input.evaluate((field, data) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', data);
+    if (field.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))) {
+      field.setRangeText(data, field.selectionStart, field.selectionEnd, 'end');
+      field.dispatchEvent(new InputEvent('input', { data, inputType: 'insertFromPaste', bubbles: true }));
+    }
+  }, text);
+}
+
+for (const width of [1280, 390]) test('private search masks keyboard and pasted text at ' + width + 'px', async t => {
+  const page = await makePage(t, width);
+  const mobile = width === 390;
+  const input = page.getByLabel('关键词', { exact: true });
+  const dialog = page.getByRole('dialog');
+  const raw = '午餐 7814.52';
+  await page.goto(book.origin + '/app#book');
+  await button(page, '隐藏金额').click();
+  if (mobile) await button(page, '搜索流水').tap();
+  else await page.keyboard.press('Control+k');
+  await expect(input).toBeFocused();
+  if (mobile) await paste(input, raw);
+  else {
+    await page.keyboard.insertText('午餐 ');
+    await page.keyboard.type('7814.52');
+  }
+  await capture(page, 'search-masked');
+  await expect(input).toHaveValue('•'.repeat(raw.length));
+  assert.doesNotMatch(await dialog.ariaSnapshot(), /7814|午餐/);
+  assert.doesNotMatch(await dialog.innerHTML(), /7814|午餐/);
+  await expect(input).toHaveAccessibleDescription(/隐藏/);
+  if (mobile) await button(page, '搜索').tap();
+  else await page.keyboard.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  assert.deepEqual(await state(page), { page: 'entries', month: '2026-11', filters: { q: raw } });
+  assert.equal(page.url(), book.origin + '/app#transactions');
+  assert.deepEqual(await page.evaluate(() => Object.keys(history.state)), ['llVisit']);
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify(history.state)), /7814|午餐/);
+  await button(page, '搜索流水').click();
+  await expect(input).toHaveValue('');
+  await paste(input, '999.99');
+  if (mobile) await button(page, '关闭').tap();
+  else await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(button(page, '搜索流水')).toBeFocused();
+  await button(page, '搜索流水').click();
+  await expect(input).toHaveValue('');
+  await button(page, '关闭').click();
+  await button(page, '显示金额').click();
+  await button(page, '搜索流水').click();
+  await expect(page.getByRole('searchbox')).toHaveValue(raw);
+  await page.getByRole('searchbox').fill('私密 999.99');
+  await page.evaluate(() => window.onPrivacyChange(true));
+  await expect(input).toHaveAccessibleDescription(/隐藏/);
+  assert.doesNotMatch(await dialog.ariaSnapshot(), /私密|999|7814|午餐/);
+  assert.doesNotMatch(await dialog.innerHTML(), /私密|999|7814|午餐/);
+  await page.keyboard.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  assert.deepEqual((await state(page)).filters, { q: '私密 999.99' });
+  await page.goBack();
+  await expect.poll(async () => (await state(page)).filters).toEqual({ q: raw });
+  await page.goForward();
+  await expect.poll(async () => (await state(page)).filters).toEqual({ q: '私密 999.99' });
+});
+
+test('private search supports composition and editing inside masked text', async t => {
+  const page = await makePage(t);
+  await page.goto(book.origin + '/app#book');
+  await button(page, '隐藏金额').click();
+  await page.keyboard.press('/');
+  const input = page.getByLabel('关键词', { exact: true });
+  await expect(input).toBeFocused();
+  const ime = await page.context().newCDPSession(page);
+  for (const text of ['wu', 'wucan']) {
+    await ime.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+    const { nodes } = await ime.send('Accessibility.getFullAXTree');
+    const field = nodes.find(node => node.name?.value === '关键词' && node.role.value === 'textbox');
+    assert.equal(field.value.value, '•'.repeat(text.length));
+  }
+  await ime.send('Input.insertText', { text: '午餐' });
+  await ime.detach();
+  await expect(input).toHaveValue('••');
+  await page.keyboard.type(' 129.03');
+  await input.evaluate(field => field.setSelectionRange(4, 6));
+  await paste(input, '45');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.type('8');
+  assert.match(await input.inputValue(), /^•+$/);
+  await page.keyboard.press('Enter');
+  assert.deepEqual((await state(page)).filters, { q: '午餐 148.03' });
 });
 
 test('real synthetic /view + /accounts + /summary, disclosure, drills, privacy, dates and refresh', async t => {
