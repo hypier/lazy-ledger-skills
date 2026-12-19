@@ -530,6 +530,121 @@ test('partial period, hidden amounts and responsive layout with eight categories
   assert.deepEqual(await page.locator('.v5-bars i').evaluateAll(rows => rows.map(row => row.style.width)), Array(8).fill('40%'));
 });
 
+// Measure painted characters, including amounts split across text nodes or font sizes.
+async function checkLines(region, expected) {
+  const rows = await region.evaluate(root => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    const chars = [];
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      for (let i = 0; i < node.length; i++) {
+        range.setStart(node, i);
+        range.setEnd(node, i + 1);
+        const { left, right, top, height } = range.getBoundingClientRect();
+        chars.push({ left, right, y: top + height / 2 });
+      }
+    }
+    const box = root.getBoundingClientRect();
+    return Array.from(root.textContent.matchAll(/家庭净资产|当前账面(?: · \d+ 户期初未确认)?|[+−-]?¥[\d,]+\.\d{2}/g), match => {
+      const run = chars.slice(match.index, match.index + match[0].length);
+      const y = run.map(c => c.y);
+      return { text: match[0], spread: Math.max(...y) - Math.min(...y),
+        inside: run.every(c => c.left >= box.left - 1 && c.right <= box.right + 1 && c.right > c.left) };
+    });
+  });
+  for (const text of expected) assert.ok(rows.some(row => row.text === text), text);
+  for (const row of rows) {
+    assert.ok(row.spread <= 2, row.text + ' spans different lines (' + row.spread + 'px)');
+    assert.ok(row.inside, row.text + ' is outside the card');
+  }
+  assert.ok(await region.evaluate(el => el.scrollWidth <= el.clientWidth));
+}
+
+for (const width of [320, 390]) test('asset caption, privacy target and signed balance at ' + width + 'px', async t => {
+  const page = await makePage(t, width);
+  await page.clock.setFixedTime(new Date('2026-11-19T04:00:00Z'));
+  const accounts = await (await page.request.get(book.origin + '/api/accounts')).json();
+  accounts.unknown_openings = Array(5).fill('fixture');
+  accounts.totals = { assets: 19017.50, liabilities: 20.01, net_assets: 18997.49 };
+  await page.route('**/api/accounts', route => route.fulfill({ json: accounts }));
+  await page.goto(book.origin + '/app');
+  await ready(page);
+  const card = page.locator('.v5-summary');
+  const caption = card.locator('.v5-caption');
+  const note = '当前账面 · 5 户期初未确认';
+  await expect(caption.locator('small')).toHaveText(note);
+  for (const hidden of [false, true]) {
+    await capture(page, hidden ? 'assets-private' : 'assets');
+    await checkLines(card, ['家庭净资产', note, ...(hidden ? [] : ['¥18,997.49'])]);
+    const [title, eye, hint] = await Promise.all(['h2', '.v5-eye', 'small'].map(s => caption.locator(s).boundingBox()));
+    assert.ok(eye.width >= 36 && eye.height >= 36 && eye.x >= title.x + title.width);
+    assert.equal(eye.y + eye.height / 2, title.y + title.height / 2);
+    assert.ok(width === 320 ? hint.y >= eye.y + eye.height : hint.x >= eye.x + eye.width);
+    await button(page, hidden ? '显示金额' : '隐藏金额').tap();
+    await expect(card).toContainText(hidden ? '18,997.49' : '••••••');
+  }
+  accounts.unknown_openings = [];
+  accounts.totals = { assets: 123456789.01, liabilities: 246913578.02, net_assets: -123456789.01 };
+  const prior = await (await page.request.get(book.origin + '/api/view?month=2026-10')).json();
+  prior.totals = { income: 1234567.89, expense: 1500000, refund: 123456.78, net: -141975.33 };
+  prior.by_day = { '2026-10-12': prior.totals.expense };
+  prior.by_category = { 其他: prior.totals.expense };
+  await page.route('**/api/view?month=2026-10', route => route.fulfill({ json: prior }));
+  await button(page, '上个月').tap();
+  await expect(caption.locator('small')).toHaveText('当前账面');
+  await expect(card).toContainText('−¥123,456,789.01');
+  await capture(page, 'assets-history');
+  await checkLines(card, ['家庭净资产', '当前账面', '−¥123,456,789.01', '¥246,913,578.02', '¥123,456.78']);
+  assert.ok(await card.locator('.v5-figure').first().evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 24));
+  await button(page, '隐藏金额').press('Enter');
+  await expect(card.locator('.v5-figure')).toHaveCount(0);
+  assert.doesNotMatch(await card.ariaSnapshot(), /¥|123,456|246,913/);
+  await button(page, '家庭净资产').tap();
+  await expect(page.locator('#destination')).toHaveText('accounts');
+  assert.equal((await state(page)).month, '2026-10');
+});
+
+for (const width of [320, 390]) test('net details keep signed amounts intact at ' + width + 'px', async t => {
+  const page = await makePage(t, width);
+  await page.clock.setFixedTime(new Date('2026-12-19T04:00:00Z'));
+  const totals = { income: 142560.92, expense: 183567.46, refund: 1234.56, net: -39771.98 };
+  const rows = [['调拨', 35000.12], ['退款', totals.refund], ['家具', totals.expense], ['奖金', totals.income]]
+    .map(([merchant, amount], i) => ({ id: String(i), occurred_at: '2026-12-' + (14 - i), merchant, amount }));
+  await page.route('**/api/view?month=2026-12', route => route.fulfill({ json: {
+    month: '2026-12', currency: 'CNY', totals, raw_income: totals.income, by_income_member: { 未标注: totals.income },
+    transactions: { rows }, by_day: { '2026-12-12': totals.expense }, by_category: { 其他: totals.expense },
+    transfers: { count: 1, total: 35000.12, account: { name: '银行卡' }, inflow: 0, outflow: 35000.12, net: -35000.12 },
+    work: { count: 0, net: 0, inflow: 0, outflow: 0 },
+  } }));
+  await page.route('**/api/summary?month=2026-12&**', route => route.fulfill({ json: { totals } }));
+  await page.route('**/api/accounts', route => route.fulfill({ json: {
+    totals: { assets: 35000.12, liabilities: 74772.10, net_assets: totals.net }, unknown_openings: Array(5).fill('fixture'),
+  } }));
+  await page.goto(book.origin + '/app');
+  await monthPicker(page).selectOption('2026-12');
+  const cash = page.locator('.v5-cash');
+  await expect(cash).toContainText('−¥39,771.98');
+  await capture(page, 'expense');
+  await checkLines(cash, ['−¥39,771.98', '¥142,560.92', '¥183,567.46', '¥1,234.56']);
+  const details = button(page, '本月结余');
+  const dialog = page.getByRole('dialog');
+  await details.press('Enter');
+  await expect(button(page, '关闭')).toBeFocused();
+  await capture(page, 'expense-net');
+  await checkLines(dialog, ['-¥35,000.12', '¥0.00', '¥142,560.92', '¥183,567.46', '¥1,234.56']);
+  await page.keyboard.press('Escape');
+  await expect(details).toBeFocused();
+  await button(page, '隐藏金额').tap();
+  await details.tap();
+  await expect(dialog).toContainText('净转入 ••••');
+  await capture(page, 'expense-net-private');
+  assert.doesNotMatch(await dialog.innerHTML(), /¥|35,000|142,560|183,567|1,234/);
+  assert.doesNotMatch(await dialog.ariaSnapshot(), /¥|35,000|142,560|183,567|1,234/);
+  await button(page, '关闭').tap();
+  await expect(dialog).toHaveCount(0);
+});
+
 test('mobile tap inspection, long labels, expanded categories and header refresh', async t => {
   const page = await makePage(t, 390);
   const view = await (await page.request.get(book.origin + '/api/view?month=2026-11')).json();
