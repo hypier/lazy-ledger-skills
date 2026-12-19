@@ -18,7 +18,7 @@ await build({ absWorkingDir: root, entryPoints: ['src/main.jsx'], outfile: `${ou
   legalComments: 'inline', charset: 'utf8' });
 await build({ absWorkingDir: root, entryPoints: ['src/workbench.jsx'], outfile: `${out}/workbench.js`,
   bundle: true, minify: true, format: 'iife', platform: 'browser', target: ['es2020'],
-  loader: { '.openui': 'text' }, define: production, legalComments: 'inline', charset: 'utf8' });
+  define: production, legalComments: 'inline', charset: 'utf8' });
 await build({ absWorkingDir: root, entryPoints: ['src/workbench.css'], outfile: `${out}/workbench.css`,
   bundle: true, minify: true, target: ['es2020'], charset: 'utf8' });
 // A script element is the distribution container, so preserve its HTML boundary.

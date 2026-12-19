@@ -1,45 +1,21 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { chromium, expect } from '@playwright/test';
+import { startWorkbench } from './workbench-fixture.mjs';
 
-const root = fileURLToPath(new URL('../../../', import.meta.url));
-let folder, browser, server, origin;
+let folder, browser, close, origin;
 
 before(async () => {
-  folder = await mkdtemp(path.join(os.tmpdir(), 'ledger-workbench-'));
-  execFileSync('python3', [path.join(root, 'tests/workbench_fixture.py'), folder]);
-  server = spawn('python3', [
-    path.join(root, 'scripts/ledger_tool.py'), 'serve', '--ledger', path.join(folder, 'fixture.json'),
-    '--host', '127.0.0.1', '--port', '0',
-  ], { stdio: ['ignore', 'pipe', 'inherit'] });
-  const stdout = createInterface({ input: server.stdout });
-  try {
-    const line = await Promise.race([
-      once(stdout, 'line', { signal: AbortSignal.timeout(10000) }).then(([value]) => value),
-      once(server, 'exit').then(([code]) => { throw Error('Workbench server exited: ' + code); }),
-    ]);
-    origin = new URL(JSON.parse(line).url).origin;
-  } finally {
-    stdout.close();
-  }
+  ({ folder, origin, close } = await startWorkbench());
   browser = await chromium.launch({ channel: process.env.OPENUI_TEST_BROWSER || 'chrome', headless: true });
 });
 
 after(async () => {
   await browser?.close();
-  if (server && server.exitCode === null && server.signalCode === null) {
-    const exited = once(server, 'exit');
-    server.kill();
-    await exited;
-  }
-  if (folder) await rm(folder, { recursive: true, force: true });
+  await close?.();
 });
 
 const button = (page, name) => page.getByRole('button', { name, exact: true });
@@ -84,7 +60,7 @@ test('live workbench links charts to filtered transactions and keeps balance rec
   await expect(flow(page).locator('tbody tr')).toHaveCount(1);
   await row.getByText('查看来源', { exact: true }).click();
   await expect(row.getByText('微信 · wechat-fixture-01', { exact: true })).toBeVisible();
-  await button(page, '月度报表').click();
+  await button(page, '统计').click();
   await dimension(page, '按分类').click();
   await button(page, '查看餐饮流水').click();
   await expect(flow(page)).toBeVisible();
@@ -135,7 +111,7 @@ test('live workbench links charts to filtered transactions and keeps balance rec
   await expect(primaryAccounts.getByText('¥1,308.99', { exact: true })).toBeInViewport({ ratio: 1 });
   await expect(confirmedBalance).toBeInViewport({ ratio: 1 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-  await button(page, '对账').click();
+  await button(page, '体检').click();
   await expect(page.getByText(/2026-10-28/).first()).toBeVisible();
   assert.deepEqual(errors, []);
 });
@@ -145,7 +121,7 @@ test('monthly report compares the selected month and drills down by date, catego
   t.after(() => page.close());
   await openMonth(page, '2026-11');
   const report = async name => {
-    await button(page, '月度报表').click();
+    await button(page, '统计').click();
     if (name) await dimension(page, name).click();
   };
   const rows = flow(page).locator('tbody tr');
@@ -332,7 +308,7 @@ test('checkup explains equal-amount account conflicts and incomplete statement c
   t.after(() => page.close());
   const before = await ledger();
   await openMonth(page, '2026-10');
-  await button(page, '对账').click();
+  await button(page, '体检').click();
   await page.route('**/api/workbench/checkup?**', async route => {
     const response = await route.fetch();
     const report = await response.json();
@@ -355,7 +331,7 @@ test('temporary grouping distinguishes candidates from spending and reverses cha
   t.after(() => page.close());
   const before = await ledger();
   await openMonth(page, '2026-11');
-  await button(page, '对账').click();
+  await button(page, '体检').click();
   const group = page.getByRole('region', { name: '临时归集' });
   await button(group, '查看归集建议').click();
   await field(group, '归集内容').fill('十一月交通');
@@ -385,7 +361,7 @@ test('monthly check explains the recorded change, recalculates exclusions, and r
   t.after(() => page.close());
   const before = await ledger();
   await openMonth(page, '2026-11');
-  await button(page, '月度报表').click();
+  await button(page, '统计').click();
   const report = page.getByRole('region', { name: '月度支出体检' });
   await button(report, '查看支出变化').click();
   const summary = report.getByRole('status');
@@ -548,7 +524,7 @@ test('checking the ledger is read only and filtering one page never blocks openi
   t.after(() => page.close());
   const before = await ledger();
   await openMonth(page, '2026-11');
-  await button(page, '对账').click();
+  await button(page, '体检').click();
   const checkup = responseFor(page, 'GET', 'checkup');
   await button(page, '检查账目').click();
   assert.ok((await checkup).ok());

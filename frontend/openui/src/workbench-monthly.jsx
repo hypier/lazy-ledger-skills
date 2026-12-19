@@ -1,45 +1,25 @@
 import React, { useContext, useState } from 'react';
 import { CategoryLabel } from './category-icons.jsx';
-import { Icon } from './charts.jsx';
 import { displayMoney } from './money-display.mjs';
-import { WorkbenchContext } from './workbench-panels.jsx';
+import {
+  WorkbenchContext, CategoryReport, MonthlyReport, MonthlyBill, TransferReport, Summary, metrics, money, Section,
+} from './workbench-panels.jsx';
 
-const metrics = [
-  { id: 'income', label: '家庭收入' },
-  { id: 'expense', label: '支出' },
-  { id: 'refund', label: '退款' },
-];
 const palette = ['#35745d', '#ab593c', '#51738e', '#896d32', '#765581', '#48786c', '#a06c86', '#8c694d', '#5b7950', '#758394', '#8f785a', '#516c66'];
-const numberFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const percentFormat = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 });
-const money = (value, currency) => displayMoney(numberFormat.format(value), currency);
 
-function ReportSection({ title, action, children, className = '' }) {
-  return <section className={'wb-card wb-month-panel ' + className} aria-label={title}>
-    <div className="wb-section-head"><h2>{title}</h2>{action}</div>
-    {children}
-  </section>;
+function ReportSection({ className = '', ...props }) {
+  return <Section className={'wb-month-panel ' + className} {...props} />;
 }
 
-function MonthlyTotals({ report, currency, openRows }) {
-  const counts = Object.fromEntries(report.by_type.map(({ id, count }) => [id, count]));
+function MonthlyTotals({ report }) {
   return <section className="wb-month-summary" aria-label="本月收支摘要">
     <p className="wb-month-period">
       <strong>{report.month.slice(0, 4)} 年 {Number(report.month.slice(5))} 月</strong>
       <span>已记录 {report.count} 笔</span>
       {report.last_recorded && <span>当月记录至 {Number(report.last_recorded.slice(5, 7))} 月 {Number(report.last_recorded.slice(8))} 日</span>}
     </p>
-    <div className="wb-metrics">
-      {[...metrics, { id: 'net', label: '结余' }].map(({ id, label }) => <article key={id} className={'wb-metric wb-metric-' + id}>
-        <div><span>{label}</span><Icon name={id} /></div>
-        <strong>{money(report.totals[id], currency)}</strong>
-        {id === 'net' ? <small>家庭收入 ＋ 退款 − 支出</small>
-          : <div className="wb-month-metric-footer">
-            <small className="wb-month-count">{counts[id]} 笔</small>
-            <button className="wb-link" type="button" onClick={() => openRows({ basis: id })} aria-label={'查看本月' + label + '流水'}>查看流水 <span aria-hidden="true">↗</span></button>
-          </div>}
-      </article>)}
-    </div>
+    <Summary report={report} />
   </section>;
 }
 
@@ -260,17 +240,17 @@ const dimensions = [
   ['period', '账单与对比'],
 ];
 
-export function MonthlyDashboard({ categoryDetails, typeDetails, periodDetails }) {
+export function MonthlyDashboard() {
   const { data, drilldown, reportDimension, setReportDimension } = useContext(WorkbenchContext);
   const report = data.monthly_report;
   if (!report) return <ReportSection title="本月收支"><p className="wb-empty">账本暂无可汇总的月份。</p></ReportSection>;
   const props = { currency: data.currency, openRows: filters => drilldown(filters, report.month) };
   const panels = {
     date: <DailyChart key={report.month} report={report} {...props} />,
-    type: <><TypeBreakdown rows={report.by_type} {...props} />{typeDetails}</>,
-    category: <><ExpensePie categories={report.by_category} counts={report.by_category_counts} {...props} />{categoryDetails}</>,
+    type: <><TypeBreakdown rows={report.by_type} {...props} /><TransferReport /></>,
+    category: <><ExpensePie categories={report.by_category} counts={report.by_category_counts} {...props} /><CategoryReport kind="income" /><CategoryReport kind="expense" /></>,
     account: <AccountBreakdown rows={report.by_account} {...props} />,
-    period: periodDetails,
+    period: <><MonthlyBill /><MonthlyReport /></>,
   };
 
   function navigateTabs(event) {
@@ -288,7 +268,7 @@ export function MonthlyDashboard({ categoryDetails, typeDetails, periodDetails }
   }
 
   return <div className="wb-month-board">
-    <MonthlyTotals report={report} {...props} />
+    <MonthlyTotals report={report} />
     <div className="wb-month-tabs" role="tablist" aria-label="统计维度" onKeyDown={navigateTabs}>
       {dimensions.map(([id, label]) => <button key={id} id={'wb-month-tab-' + id} type="button"
         role="tab" aria-controls={'wb-month-panel-' + id} aria-selected={reportDimension === id}

@@ -1,39 +1,61 @@
 import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createLibrary, defineComponent, Renderer } from '@openuidev/react-lang';
-import { z } from 'zod/v4';
-import layout from './workbench.openui';
+import * as api from './workbench-api.mjs';
 import { MonthlyDashboard } from './workbench-monthly.jsx';
-import { MonthCheck, TemporaryGroup } from './workbench-insights.jsx';
+import { MonthCheck, TemporaryGroup, AssetSummary, Comparisons, LocalAnalysis } from './workbench-insights.jsx';
 import {
-  WorkbenchContext, AccountPage, Balances, Budgets, CategoryReport, ImportCoverage,
-  MemberIncome, MonthlyReport, MonthlyBill, Overview, ReconcilePage, Reports, ReviewQueue, Summary,
-  TransactionPage, TransferReport, TransferSummary, TransactionEditor, BudgetEditor, WorkSummary,
-  money, PendingEditor, PendingEntries,
+  WorkbenchContext, Balances, Budgets, ImportCoverage, MemberIncome, ReviewQueue, Summary,
+  TransactionPage, TransferSummary, TransactionEditor, BudgetEditor, WorkSummary, Checkup,
+  money, PendingEditor, PendingEntries, RecentRows, Tasks, Confirmation,
 } from './workbench-panels.jsx';
 
 const tabs = [
   ['overview', '总览', '总览'],
   ['transactions', '流水', '流水明细'],
-  ['reports', '月度报表', '月度报表'],
   ['accounts', '账户', '资金账户'],
-  ['reconcile', '对账', '账单与核对'],
+  ['reports', '统计', '月度报表'],
+  ['reconcile', '体检', '账目体检与核对'],
 ];
-const legacyTabs = { ledger: 'transactions', charts: 'reports', bill: 'reports', book: 'accounts' };
+const legacyTabs = { ledger: 'transactions', charts: 'reports', bill: 'reports', book: 'accounts', statistics: 'reports', checkup: 'reconcile' };
 const listFilters = { id: '', account: '', account_scope: '', category: '', type: '', source: '', method: '', query: '', basis: '', income_group: '', member: '', day: '' };
 
 function currentTab() {
   const hash = window.location.hash.slice(1);
-  return legacyTabs[hash] || tabs.find(([key]) => key === hash)?.[0] || 'overview';
+  return tabs.find(([key]) => key === (legacyTabs[hash] || hash))?.[0] || 'overview';
 }
 
-function Workbench({ pages, renderNode }) {
-  const { data, loading, error, month, chooseMonth, tab, navigate, edit, setEditor, refresh, status } = useContext(WorkbenchContext);
+function Page({ tab, data }) {
+  const snapshot = data.month + ':' + data.write_token;
+  switch (tab) {
+    case 'overview':
+      return <div className="wb-overview">
+        <Summary /><AssetSummary compact /><RecentRows /><Tasks />
+        <MemberIncome /><TransferSummary /><WorkSummary />
+      </div>;
+    case 'transactions':
+      return <TransactionPage />;
+    case 'accounts':
+      return <div className="wb-stack"><AssetSummary /><Balances /><Budgets /></div>;
+    case 'reports':
+      return <div className="wb-stack">
+        <MonthlyDashboard />
+        <Comparisons /><MonthCheck />
+        <div className="wb-overview"><MemberIncome /><Budgets /></div>
+        <LocalAnalysis key={snapshot} />
+      </div>;
+    case 'reconcile':
+      return <div className="wb-stack">
+        <Checkup key={snapshot} /><TemporaryGroup /><MonthCheck /><ReviewQueue /><ImportCoverage />
+      </div>;
+  }
+}
+
+function Workbench() {
+  const { data, loading, error, month, chooseMonth, tab, navigate, edit, setEditor, refresh, status, undo, currentRows } = useContext(WorkbenchContext);
   const active = tabs.findIndex(([key]) => key === tab);
   const reportPage = tab === 'reports';
-  const currentMonth = month || data?.month || 'all';
-  const selectedMonth = reportPage && currentMonth === 'all' ? data?.monthly_report?.month || 'all' : currentMonth;
-  const reportMatches = !reportPage || data?.monthly_report?.month === selectedMonth;
+  const selectedMonth = month || data?.month || 'all';
+  const matches = data?.month === selectedMonth && (tab !== 'overview' || currentRows);
   const monthOptions = [...new Set([...(data?.months || []), selectedMonth])].filter(value => value !== 'all');
   return <div className="wb-shell">
     <header className="wb-header">
@@ -52,64 +74,26 @@ function Workbench({ pages, renderNode }) {
       </nav>
     </header>
     <main className="wb-main">
-      <div className="wb-page-title"><h1>{tabs[active][2]}</h1>{data?.coverage.last && <span>流水截至 {data.coverage.last} <button type="button" aria-label="刷新账本" className="wb-refresh" onClick={refresh} disabled={loading}>↻</button></span>}</div>
+      <div className="wb-page-title"><h1>{tabs[active][2]}</h1>{data && <span>{data.coverage.last ? '流水截至 ' + data.coverage.last : '暂无流水'} <button type="button" aria-label="刷新账本" className="wb-refresh" onClick={refresh} disabled={loading}>↻</button></span>}</div>
       {loading && <p className="wb-status" role="status">正在载入账本…</p>}
-      {status && <p className="wb-status wb-success" role="status">{status}</p>}
+      {status && <p className="wb-status wb-success" role="status">{status}
+        {undo && <button type="button" className="wb-link" disabled={loading || !!error || !data.write_token || data.revision < undo.revision}
+          onClick={() => setEditor({ kind: 'undo', undo })}>撤销本次操作</button>}
+      </p>}
       {error && <p className="wb-status wb-error" role="alert">{error} <button type="button" className="wb-link" onClick={refresh}>重新载入</button></p>}
       <PendingEntries />
-      {data && reportMatches && renderNode(pages[active])}
+      {data && matches && <Page tab={tab} data={data} />}
     </main>
     {edit?.kind === 'budget' ? <BudgetEditor key={edit.row?.id || 'budget'} />
       : edit?.kind === 'resume' ? <PendingEditor key={edit.operation_id} />
+      : edit?.kind === 'delete' || edit?.kind === 'undo' ? <Confirmation />
       : edit && <TransactionEditor key={edit.row?.id || 'new'} />}
   </div>;
 }
 
-let components;
-const child = z.lazy(() => z.union(components.slice(1).map(component => component.ref)));
-
-function page(name, Component) {
-  return defineComponent({
-    name, description: name, props: z.object({ children: z.array(child) }),
-    component: ({ props, renderNode }) => <Component>{renderNode(props.children)}</Component>,
-  });
-}
-
-function section(name, Component) {
-  return defineComponent({ name, description: name, props: z.object({}), component: Component });
-}
-
-components = [
-    defineComponent({ name: 'Workbench', description: 'Fixed ledger navigation', props: z.object({ pages: z.array(child).length(5) }), component: ({ props, renderNode }) => <Workbench pages={props.pages} renderNode={renderNode} /> }),
-    page('Overview', Overview), section('TransactionPage', TransactionPage), page('Reports', Reports),
-    page('AccountPage', AccountPage), page('ReconcilePage', ReconcilePage),
-    section('Summary', Summary), section('MemberIncome', MemberIncome), section('TransferSummary', TransferSummary),
-    defineComponent({
-      name: 'MonthlyDashboard', description: 'Monthly report dimensions',
-      props: z.object({ categoryDetails: z.array(child), typeDetails: z.array(child), periodDetails: z.array(child) }),
-      component: ({ props, renderNode }) => <MonthlyDashboard categoryDetails={renderNode(props.categoryDetails)}
-        typeDetails={renderNode(props.typeDetails)} periodDetails={renderNode(props.periodDetails)} />,
-    }),
-    section('MonthlyReport', MonthlyReport), section('MonthlyBill', MonthlyBill), defineComponent({ name: 'CategoryReport', description: 'Income or expense categories', props: z.object({ kind: z.enum(['income', 'expense']) }), component: ({ props }) => <CategoryReport kind={props.kind} /> }),
-    section('TransferReport', TransferReport), section('Balances', Balances), section('Budgets', Budgets),
-    section('ImportCoverage', ImportCoverage), section('ReviewQueue', ReviewQueue), section('WorkSummary', WorkSummary),
-    section('MonthCheck', MonthCheck), section('TemporaryGroup', TemporaryGroup),
-];
-const library = createLibrary({ root: 'Workbench', components });
-
-async function api(path, options) {
-  const response = await fetch(path, options);
-  const payload = await response.json();
-  if (response.ok) return payload;
-  let message = payload.error || '操作失败，请重试。';
-  if (payload.error === 'stale_revision') message = '账本已更新，请重新核对后保存。';
-  if (payload.error === 'likely_duplicate') message = '发现相似流水，本次尚未保存。';
-  if (payload.error === 'Cannot analyze a future month') message = '请选择本月或已结束的月份。';
-  if (message.startsWith('Multiple amounts found')) message = '有多个金额，请用逗号分开每笔交易。';
-  throw Object.assign(new Error(message), { code: payload.error, candidates: payload.candidates });
-}
-
 function receiptMessage(receipt, kind, currency) {
+  if (kind === 'delete') return '流水已删除。';
+  if (kind === 'undo') return '本次操作已撤销。';
   if (kind === 'budget') return '预算已保存。';
   if (kind === 'edit') return '流水已更新。';
   if (receipt.replayed) return '已核实原记录，没有重复保存。';
@@ -137,15 +121,22 @@ function App() {
   const [error, setError] = useState('');
   const [edit, setEditor] = useState(null);
   const [status, setStatus] = useState('');
+  const [undo, setUndo] = useState(null);
   const loaded = useRef(null);
+  const submitting = useRef(false);
+  const showFilters = tab === 'transactions';
+  // A monthly report must use the same month for charts, members, budgets and comparisons.
+  const period = tab === 'reports' && month === 'all' ? data?.monthly_report.month || '' : month;
 
   const search = useMemo(() => {
-    const params = new URLSearchParams({ page: String(pageNumber) });
-    if (month) params.set('month', month);
+    const params = new URLSearchParams({ page: String(showFilters ? pageNumber : 1) });
+    if (period) params.set('month', period);
     if (transferAccount) params.set('transfer_account', transferAccount);
-    for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value);
+    if (showFilters) {
+      for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value);
+    }
     return params.toString();
-  }, [filters, month, pageNumber, transferAccount]);
+  }, [filters, period, pageNumber, transferAccount, showFilters]);
 
   useEffect(() => {
     const listener = () => setTab(currentTab());
@@ -159,15 +150,15 @@ function App() {
     setError('');
     const previous = loaded.current;
     const params = new URLSearchParams(search);
-    const headers = {};
-    if (previous?.token && previous.month === month && previous.version === version && previous.transferAccount === transferAccount) {
-      headers['X-Ledger-Version'] = previous.token;
+    let token;
+    if (previous?.token && previous.period === period && previous.version === version && previous.transferAccount === transferAccount) {
+      token = previous.token;
       params.set('rows_month', previous.resolvedMonth);
     }
-    api('/api/workbench?' + params, { signal: controller.signal, headers })
+    api.workbench(params, controller.signal, token)
       .then(result => {
         if (!controller.signal.aborted) {
-          loaded.current = { token: result.write_token, resolvedMonth: result.month, month, version, transferAccount };
+          loaded.current = { token: result.write_token, resolvedMonth: result.month, period, version, transferAccount, search };
           setData(current => result.rows_only ? { ...current, transactions: result.transactions } : result);
           setLoading(false);
         }
@@ -179,7 +170,7 @@ function App() {
         }
       });
     return () => controller.abort();
-  }, [search, version, month, transferAccount]);
+  }, [search, version, period, transferAccount]);
 
   useEffect(() => {
     if (keywordDraft === filters.query) return;
@@ -226,12 +217,18 @@ function App() {
     setPage(1);
   }
 
-  async function submit(path, method, payload) {
+  async function submit(payload) {
+    if (submitting.current) return;
+    submitting.current = true;
     try {
-      const receipt = await api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const receipt = await api.write(edit, payload);
       setEditor(null);
       const message = receiptMessage(receipt, edit.kind, data.currency);
       const history = receipt.history?.state;
+      setUndo(receipt.operation_id && Number.isInteger(receipt.revision) && !['undo', 'budget'].includes(edit.kind)
+        ? { operation_id: receipt.operation_id, revision: receipt.revision, message,
+            rows: receipt.added || (edit.row ? [edit.row] : []) }
+        : null);
       setStatus(message + (history === 'pending' ? ' 本地快照待重试，无需再次记账。' : history === 'queued' ? ' 本地快照已排队。' : ''));
       if (edit.kind === 'new' || (edit.kind === 'resume' && receipt.count)) {
         resetFilters();
@@ -242,14 +239,15 @@ function App() {
     } catch (err) {
       if (err.code === 'stale_revision') refresh();
       throw err;
+    } finally {
+      submitting.current = false;
     }
   }
 
-  const context = { data, loading, error, tab, month, navigate, chooseMonth, filters: { ...filters, query: keywordDraft }, chooseFilter, drilldown, resetFilters, setPage, setTransferAccount, reportDimension, setReportDimension,
-    edit, setEditor, status, refresh, submit, api };
+  const context = { data, loading, error, tab, month: period, navigate, chooseMonth, filters: { ...filters, query: keywordDraft }, chooseFilter, drilldown, resetFilters, setPage, setTransferAccount, reportDimension, setReportDimension,
+    edit, setEditor, status, refresh, submit, undo, currentRows: loaded.current?.search === search };
   return <WorkbenchContext.Provider value={context}>
-    <Renderer library={library} response={layout} isStreaming={false} publishObservability={false}
-      onError={errors => { if (errors.length) setError('界面载入失败，请重新打开账本。'); }} />
+    <Workbench />
   </WorkbenchContext.Provider>;
 }
 
