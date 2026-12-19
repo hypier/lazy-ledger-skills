@@ -1,154 +1,171 @@
-"""Exercise the extracted distributable, independently of checkout imports."""
+"""Exercise a temporary, extracted distribution without checkout imports or installation.
+
+Only fixed UI, guided writes, projections, report JSON and SQLite backup interchange
+are portable. Legacy profiles, plugins, proposals, Git history, schema extensions,
+generative HTML and migration tools are outside this runtime.
+"""
+import hashlib
 import json
 import os
+import select
 import shutil
 import subprocess
-import sys
-import tempfile
-import unittest
 import zipfile
-from pathlib import Path
+from http.client import HTTPConnection
+from urllib.parse import urlsplit
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-from package_skill import package, validate, ValidationError
+from sqlite_entry_case import ROOT, ScratchCase, purchase
+from package_skill import REQUIRED, ValidationError, package, validate
 
 
-class InstalledSkillTest(unittest.TestCase):
+class InstalledSkillTest(ScratchCase):
+    def source(self):
+        root = self.root / "arbitrary-checkout-name"
+        for rel in REQUIRED | {".skillignore"}:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, root / rel)
+        return root
+
+    def extract(self):
+        archive, included = package(ROOT, self.root / "dist")
+        self.assertIn("scripts/ledger_core/schema.sql", included)
+        self.assertIn("scripts/ledger_core/adapters/commands.py", included)
+        for retired in ("scripts/ledger_core/services/", "scripts/ledger_core/storage/",
+                        "scripts/ledger_core/extensions/", "scripts/ledger_core/adapters/runtime_cli.py",
+                        "scripts/ledger_audit.py", "scripts/bill_screenshot.py", "scripts/migrate"):
+            self.assertFalse(any(p.startswith(retired) for p in included), retired)
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(bundle.namelist(), ["lazy-ledger/" + p for p in included])
+            mode = bundle.getinfo("lazy-ledger/scripts/ledger").external_attr >> 16
+            self.assertTrue(mode & 0o111)
+            bundle.extractall(self.root / "extracted")
+        self.scripts = self.root / "extracted/lazy-ledger/scripts"
+        # Python's extractall does not apply UNIX permission bits.
+        (self.scripts / "ledger").chmod(mode & 0o777)
+        self.initialize()
+
+    def test_packaged_local_server_serves_only_fixed_workbench_assets(self):
+        self.extract()
+        with subprocess.Popen([self.scripts / "ledger", "serve", "--db", self.db, "--port", "0"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              cwd=self.root, env=self.env) as server:
+            try:
+                self.assertTrue(select.select([server.stdout], [], [], 10)[0], "local server startup timed out")
+                url = urlsplit(json.loads(server.stdout.readline())["url"])
+                self.assertEqual((url.scheme, url.hostname, url.path), ("http", "127.0.0.1", "/app"))
+                conn = HTTPConnection("127.0.0.1", url.port, timeout=5)
+                try:
+                    conn.request("GET", "/api/session")
+                    self.assertEqual(json.loads(conn.getresponse().read())["book_id"], "demo")
+                    conn.request("GET", "/app")
+                    page = conn.getresponse().read()
+                    root = self.scripts.parent / "assets/openui"
+                    for name, digest in json.loads((root / "build.json").read_bytes())["sha256"].items():
+                        path = "/app/" + name
+                        self.assertIn(path.encode(), page)
+                        conn.request("GET", path)
+                        self.assertEqual(hashlib.sha256(conn.getresponse().read()).hexdigest(), digest)
+                    conn.request("GET", "/app/renderer.js")
+                    self.assertEqual(conn.getresponse().status, 404)
+                finally:
+                    conn.close()
+            finally:
+                server.terminate()
+                server.wait(timeout=5)
+
     def test_packaged_skill_runs_without_html_for_core_workflows(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            archive, included = package(ROOT, folder / "dist")
-            self.assertNotIn("scripts/ledger_db.py", included)
-            self.assertNotIn("scripts/ledger_core/adapters/api.py", included)
-            self.assertIn("scripts/ledger_core/services/business.py", included)
-            self.assertIn("scripts/ledger_core/services/round3_reads.py", included)
-            self.assertIn("assets/openui/workbench.js", included)
-            self.assertFalse(any("sqlite" in item or item.startswith("frontend/") for item in included))
-            self.assertTrue(all(not item.startswith("assets/") or item.startswith("assets/openui/") for item in included))
-            self.assertFalse(any("-runtime/" in item or item.startswith("tests/") for item in included))
-            with zipfile.ZipFile(archive) as bundle:
-                bundle.extractall(folder / "installed")
-            installed = folder / "installed" / "lazy-ledger"
-            ledger = folder / "personal" / "book.json"
-            env = {k: v for k,v in os.environ.items() if k != "PYTHONPATH"}
-            api_check = subprocess.run([sys.executable, "-c", """
-import importlib.util
-import ledger_tool
-from ledger_core.storage.documents import DocumentStore
-from ledger_core.domain.money import format_money
-from ledger_core.services.interpretation import classify_event_detailed
-assert importlib.util.find_spec('ledger_db') is None
-assert importlib.util.find_spec('ledger_core.adapters.api') is None
-assert not hasattr(ledger_tool, 'load_ledger')
-assert not hasattr(ledger_tool, 'add_transaction')
-assert format_money(12.5) == '¥12.50'
-assert classify_event_detailed('工资到账100')['type'] == 'income'
-"""], cwd=installed / "scripts", env=env, text=True, capture_output=True)
-            self.assertEqual(api_check.returncode, 0, api_check.stderr)
-            def run(*args):
-                result = subprocess.run([sys.executable, str(installed / "scripts/ledger_tool.py"), *args, "--ledger", str(ledger)], cwd=folder,
-                                        env=env, text=True, capture_output=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                return result.stdout
-            run("init", "--git-mode", "off")
-            run("add", "--text", "午饭28", "--date", "2026-10-01")
-            # Optional legacy renderer is usable in the complete distribution.
-            report = folder / "snapshot.html"
-            run("bill", "render", "--month", "2026-10", "--output", str(report))
-            self.assertIn("<main>", report.read_text())
-            rich = folder / "interactive.html"
-            run("report", "build", "--start", "2026-10-01", "--end", "2026-10-31", "--format", "openui", "--output", str(rich))
-            self.assertIn("ledger-view", rich.read_text())
-            self.assertNotIn("交互资源不可用", rich.read_text())
-            frozen = json.loads(run("report", "build", "--start", "2026-10-01", "--end", "2026-10-31", "--format", "view-json", "--archive"))
-            spec = json.loads(run("report", "ui-spec"))
-            self.assertIn("Section", spec["library"]["components"])
-            source_ui = folder / "generated.openui"
-            source_ui.write_text('root = LedgerView([Section("用户问题", [Metric("totals.expense")], "green")])')
-            generated = folder / "generated.html"
-            run("report", "compose", "--id", frozen["report_id"], "--openui", str(source_ui), "--output", str(generated))
-            self.assertIn("ledger-view", generated.read_text())
-            run("record", "--text", "咖啡12", "--date", "2026-10-02")
-            rows = folder / "rows.tsv"
-            rows.write_text("occurred_at\ttype\tamount\tcategory\tmerchant\n2026-10-03\texpense\t5\t交通\t公交\n")
-            run("import-tsv", "--input", str(rows))
-            self.assertEqual(json.loads(run("context", "--task", "report"))["coverage"]["transactions"], 3)
-            run("habit", "set", "--phrase", "地铁", "--amount", "3")
-            run("schema", "register", "--name", "x_trip", "--type", "string", "--description", "行程")
-            saved = json.loads(run("bill", "save", "--month", "2026-10", "--body", "按已记录流水汇总。"))
-            self.assertNotIn("file", saved)
-            self.assertIn("按已记录流水汇总", run("bill", "show", "--month", "2026-10"))
-            self.assertEqual(json.loads(run("summary", "--month", "2026-10", "--json"))["totals"]["expense"], 45)
-            rows.write_text("occurred_at\ttype\tamount\tcategory\tmerchant\tsource_transaction_id\n2026-10-04\texpense\t7\t交通\t地铁\tref-4\n")
-            plan = folder / "import-plan.json"
-            plan.write_text(run("import", "prepare", "--input", str(rows), "--expected-count", "1", "--expected-total", "7"))
-            run("import", "commit", "--input", str(plan))
-            # The portable bundle is installed; permissions are still device-local.
-            source = folder / "converter"; source.mkdir()
-            output = {"version": 1, "candidates": [{"amount": 4, "occurred_at": "2026-10-05", "x_trip": "work"}]}
-            (source / "main.py").write_text("print(" + repr(json.dumps(output)) + ")\n")
-            manifest = source / "manifest.json"
-            manifest.write_text(json.dumps({"id": "example", "version": "1.0.0", "entrypoint": "main.py", "core_schema": [2],
-                "permissions": {"data": "input-only", "network": False, "writes": "scratch-only"}, "fixtures": [{"input": {}, "expected": output}]}))
-            run("extension", "register", "--manifest", str(manifest))
-            if sys.platform == "darwin":
-                run("extension", "validate", "--id", "example", "--version", "1.0.0")
-                run("extension", "enable", "--id", "example", "--version", "1.0.0")
-                payload = folder / "input.json"; payload.write_text("{}")
-                proposal = folder / "proposal.json"
-                proposal.write_text(run("extension", "run", "--id", "example", "--version", "1.0.0", "--input", str(payload)))
-                run("proposal", "commit", "--input", str(proposal))
-                migration = folder / "migration.json"
-                migration.write_text(json.dumps({"reason":"字段改名", "operations":[{"field":"x_trip", "rename":"x_project"}]}))
-                preview = folder / "migration-plan.json"; preview.write_text(run("metadata-migrate", "--input", str(migration)))
-                run("metadata-migrate", "--input", str(preview), "--apply")
-            archive = json.loads(run("report", "build", "--start", "2026-10-01", "--end", "2026-10-31", "--archive"))
-            expected = 56 if sys.platform == "darwin" else 52
-            self.assertEqual(json.loads(Path(archive["data"]).read_text())["metrics"]["totals"]["expense"], expected)
-            self.assertTrue(Path(archive["artifact"]).is_file())
-
-            # Each invocation starts a new process in the extracted package.
-            def record(operation, *flags):
-                context = json.loads(run("context", "--task", "record"))
-                return json.loads(run("record", "--json", "--operation-id", operation,
-                                      "--expected-revision", str(context["revision"]),
-                                      "--context-token", context["write_token"], *flags))
-
-            items = [{"type": "expense", "amount": 12, "category": "餐饮", "note": "早餐"},
-                     {"type": "expense", "amount": 36, "category": "交通", "note": "打车"},
-                     {"type": "expense", "amount": None, "category": "咖啡茶饮", "note": "咖啡"}]
-            first = record("morning", "--save-clear", "--original", "早餐12，打车36，咖啡忘了多少钱",
-                           "--items", json.dumps(items))
-            self.assertEqual(first["batch_totals"]["expense"], 48)
-            second = record("answer", "--resume-operation", "morning", "--answers", '[{"line":3,"amount":18}]',
-                            "--corrections", '[{"line":2,"amount":32}]')
-            self.assertEqual(second["batch_totals"]["expense"], 62)
-            before = ledger.read_bytes()
-            for command in ("checkup", "group", "month-check"):
-                self.assertTrue(json.loads(run(command))["read_only"])
-            self.assertEqual(ledger.read_bytes(), before)
-
-            def request(action, **params):
-                return json.loads(run("request", "--input", json.dumps(dict(action=action, **params))))
-
-            payload = dict(operation_id="packed", items=[
-                dict(date="2025-01-03", type="expense", account="acc_cash", amount=23, note="车票")])
-            receipt = request("record", **payload)
-            before = ledger.read_bytes()
-            self.assertTrue(request("record", **payload)["replayed"])
-            self.assertEqual(request("summary", period="2025-01")["totals"]["expense"], 23)
-            self.assertEqual(request("transactions", month="2025-01")["total"], 1)
-            self.assertEqual(request("checkup")["revision"], receipt["revision"])
-            self.assertEqual(ledger.read_bytes(), before)
+        self.extract()
+        self.record(purchase("28"), purchase("12", occurred_at="2032-11-02"))
+        self.save("rule", dict(match_key="Bus", fixed_cents=300, confirm=True))
+        parsed = self.parse()
+        request = self.confirmed(self.request("import", **parsed))
+        receipt = self.commit(request)
+        self.assertEqual(receipt["controls"]["expense_cents"], 500)
+        self.assertTrue(self.write(request)["replayed"])
+        self.assertEqual(self.query()["total"], 3)
+        (self.root / "reports").mkdir(mode=0o700)
+        report = self.cli("query", "--view", "summary", "--start", "2032-11-01", "--end", "2032-12-01",
+                          "--report", "summary.json")
+        self.assertEqual(report["data"]["totals"]["expense"], 4500)
+        self.assertEqual(json.loads((self.root / "reports/summary.json").read_text()), report)
+        self.assertEqual(self.query("transactions", "--end", "2032-11-01")["total"], 0)
+        self.assertEqual(self.sql("SELECT fixed_cents FROM merchant_rules"), [{"fixed_cents": 300}])
+        self.reject(self.request("record", purchase("1"), purchase(None)), "invalid_amount")
+        self.assertEqual(self.query()["total"], 3)
+        target = self.root / "restored.sqlite"
+        self.cli("restore", "--stdin", db=target, stdin=self.snapshot())
+        self.assertEqual(self.query(db=target), self.query())
+        self.assertTrue(self.write(request, db=target)["replayed"])
+        for old in ("proposal", "extension", "metadata-migrate", "schema", "history", "record",
+                    "bill", "report", "request", "context", "import-tsv", "checkup", "group", "month-check"):
+            with self.subTest(command=old):
+                self.cli(old, code=2)
+        self.assertEqual(self.query("summary"), report["data"])
 
     def test_packaging_rejects_filtered_required_runtime_resource(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "lazy-ledger"
-            root.mkdir()
-            shutil.copy2(ROOT / "SKILL.md", root / "SKILL.md")
-            shutil.copytree(ROOT / "scripts", root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
-            shutil.copytree(ROOT / "references", root / "references")
-            (root / ".skillignore").write_text((ROOT / ".skillignore").read_text() + "\nscripts/ledger_core/services/reports.py\n")
-            with self.assertRaisesRegex(ValidationError, "filtered"):
-                validate(root)
+        root = self.source()
+        for resource in ("scripts/ledger_core/schema.sql", "scripts/ledger_server.py",
+                         "scripts/ledger_core/adapters/commands.py", "assets/openui/workbench.*"):
+            with self.subTest(path=resource):
+                (root / ".skillignore").write_text("\n" + resource + "\n")
+                with self.assertRaisesRegex(ValidationError, "filtered"):
+                    validate(root)
+
+    def test_only_runtime_files_and_referenced_workbench_assets_are_portable(self):
+        root = self.source()
+        for rel in ("book.sqlite", "book.sqlite-wal", "book.db-shm", "reports/result.json",
+                    "data/profile.md", "references/local.md", "scripts/ledger_core/private.py",
+                    "scripts/ledger_core/adapters/runtime_cli.py", "scripts/ledger_audit.py",
+                    "scripts/migrate.py", "migration.zip", "migration/manifest.json", "backup.json",
+                    "assets/openui/renderer.js", "assets/openui/test.sqlite3"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("PRIVATE_SENTINEL")
+        archive, included = package(root, self.root / "dist")
+        self.assertEqual(set(included), REQUIRED)
+        with zipfile.ZipFile(archive) as bundle:
+            for path in bundle.namelist():
+                self.assertNotIn(b"PRIVATE_SENTINEL", bundle.read(path))
+            prefix = "lazy-ledger/assets/openui/"
+            manifest = json.loads(bundle.read(prefix + "build.json"))
+            self.assertEqual(set(manifest["sha256"]), {"workbench.js", "workbench.css"})
+            for name, digest in manifest["sha256"].items():
+                self.assertEqual(hashlib.sha256(bundle.read(prefix + name)).hexdigest(), digest)
+        with self.assertRaises(ValidationError):
+            package(root, self.root / "dist")
+
+    def test_missing_schema_and_linked_inputs_fail_before_packaging(self):
+        root = self.source()
+        alias = self.root / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+        with self.assertRaisesRegex(ValidationError, "link"):
+            validate(alias)
+        schema = root / "scripts/ledger_core/schema.sql"
+        outside = self.root / "other.sql"
+        schema.rename(outside)
+        with self.assertRaisesRegex(ValidationError, "schema.sql"):
+            validate(root)
+        schema.symlink_to(outside)
+        with self.assertRaisesRegex(ValidationError, "link"):
+            validate(root)
+        schema.unlink()
+        os.link(outside, schema)
+        with self.assertRaisesRegex(ValidationError, "unsafe"):
+            validate(root)
+        schema.unlink()
+        outside.rename(schema)
+        (root / "assets").rename(self.root / "assets")
+        (root / "assets").symlink_to(self.root / "assets", target_is_directory=True)
+        with self.assertRaisesRegex(ValidationError, "link"):
+            package(root, self.root / "dist")
+        self.assertFalse((self.root / "dist").exists())
+
+    def test_stale_workbench_and_nonportable_guidance_are_rejected(self):
+        root = self.source()
+        guide = root / "SKILL.md"
+        guide.write_text(guide.read_text() + "\n[old](references/private.md#section)")
+        with self.assertRaisesRegex(ValidationError, "missing references"):
+            validate(root)
+        shutil.copy2(ROOT / "SKILL.md", guide)
+        (root / "assets/openui/workbench.js").write_text("changed")
+        with self.assertRaisesRegex(ValidationError, "workbench.js"):
+            validate(root)

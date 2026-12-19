@@ -1,216 +1,118 @@
-"""Tests for the `scripts/ledger` wrapper and the lookup surface it exposes.
+"""The portable wrapper accepts explicit SQLite commands only.
 
-The wrapper injects `--ledger`, and that flag belongs to the innermost
-subparser. These tests exist mainly to keep that injection position correct:
-`account list --ledger X` works, `account --ledger X list` does not.
+Text parsing and ranking, history, screenshots, audit and browser launch aliases
+retired. Pagination and lookup are now typed rows/total and read-only SQL.
 """
-
-import json
 import os
-import subprocess
-import tempfile
-import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-WRAPPER = ROOT / "scripts" / "ledger"
+from sqlite_entry_case import ScratchCase, account, purchase
 
 
-def run_wrapper(*args, cwd=None, check=True):
-    result = subprocess.run(
-        [str(WRAPPER), *args],
-        cwd=cwd or str(ROOT),
-        text=True,
-        capture_output=True,
-    )
-    if check and result.returncode != 0:
-        raise AssertionError(
-            f"command failed: {result.args}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-        )
-    return result
-
-
-class WrapperTest(unittest.TestCase):
+class WrapperTest(ScratchCase):
     def test_wrapper_is_executable(self):
-        self.assertTrue(os.access(WRAPPER, os.X_OK), "scripts/ledger must be executable")
+        self.assertTrue(os.access(self.scripts / "ledger", os.X_OK))
 
-    def test_wrapper_injects_ledger_after_second_level_subcommand(self):
-        # Regression: --ledger must land after `list`, otherwise argparse
-        # rejects it as an invalid account subcommand.
-        with tempfile.TemporaryDirectory() as tmp:
-            run_wrapper("add", "--text", "地铁 5", cwd=tmp)
-            result = run_wrapper("account", "list", "--json", cwd=tmp)
-            payload = json.loads(result.stdout)
-            self.assertIn("accounts", payload)
-            # Default resolution is ./lazy-ledger.json relative to the caller.
-            self.assertTrue(Path(tmp, "data", "ledgers", "default", "ledger.json").exists())
+    def test_explicit_db_belongs_to_the_selected_command(self):
+        self.initialize()
+        self.save("account", account())
+        self.assertEqual(self.query("accounts")["rows"][0]["id"], "H")
+        self.cli("account", "list", "--json", code=2)
 
-    def test_wrapper_handles_habit_and_bill_subcommands(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run_wrapper("add", "--text", "星巴克 38", cwd=tmp)
-            memory = run_wrapper("habit", "memory", cwd=tmp)
-            self.assertTrue(json.loads(memory.stdout)["written"])
+    def test_habit_and_bill_subcommands_are_retired(self):
+        for command, option in (("habit", "memory"), ("bill", "show")):
+            self.cli(command, option, code=2)
+        self.assertFalse(self.db.exists())
 
-            bill = run_wrapper("bill", "show", "--month", "2026-08", "--json", cwd=tmp)
-            self.assertEqual(json.loads(bill.stdout)["month"], "2026-08")
+    def test_audit_does_not_forward_to_an_external_script(self):
+        self.cli("audit", "--json", code=2, db=False)
+        self.assertFalse(self.db.exists())
 
-    def test_wrapper_forwards_audit_to_audit_script(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run_wrapper("add", "--text", "地铁 5", cwd=tmp)
-            result = run_wrapper("audit", "--json", cwd=tmp)
-            payload = json.loads(result.stdout)
-            self.assertTrue(payload["ok"])
-            self.assertEqual(payload["transaction_count"], 1)
+    def test_screenshot_alias_is_retired(self):
+        self.cli("shot", "--help", code=2, db=False)
 
-    def test_wrapper_forwards_screenshot_without_injecting_ledger(self):
-        # bill_screenshot.py has no --ledger flag; injecting one would fail.
-        result = run_wrapper("shot", "--help")
-        self.assertIn("prepare", result.stdout)
+    def test_open_alias_cannot_launch_a_browser(self):
+        self.cli("open", "--help", code=2, db=False)
+        self.cli("serve", "--open", code=2)
 
-    def test_open_alias_forwards_to_serve_with_open_flag(self):
-        result = run_wrapper("open", "--help")
-        self.assertIn("serve", result.stdout)
-        self.assertIn("--open", result.stdout)
+    def test_cwd_provides_no_default(self):
+        nested = self.root / "scripts"
+        nested.mkdir()
+        self.cli("init", "--book-id", "demo", code=2, db=False, cwd=nested)
+        self.assertEqual(list(self.root.rglob("*")), [nested])
 
-    def test_wrapper_from_scripts_dir_uses_skill_root_data(self):
-        result = run_wrapper("which", cwd=str(ROOT / "scripts"))
-        ledger_line = next(line for line in result.stdout.splitlines() if line.startswith("ledger:"))
-        self.assertIn(str(ROOT / "data" / "ledgers" / "default" / "ledger.json"), ledger_line)
-        self.assertNotIn("/scripts/data/", ledger_line)
+    def test_environment_provides_no_default(self):
+        self.env["LAZY_LEDGER_FILE"] = str(self.db)
+        self.cli("init", "--book-id", "demo", code=2, db=False)
+        self.assertFalse(self.db.exists())
 
-    def test_wrapper_resolves_ledger_from_environment(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp, "named-ledger.json")
-            env = dict(os.environ, LAZY_LEDGER_FILE=str(target))
-            result = subprocess.run(
-                [str(WRAPPER), "add", "--text", "午饭 18"],
-                cwd=ROOT,
-                env=env,
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue(target.exists())
-
-    def test_explicit_ledger_flag_is_not_overridden(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            first = Path(tmp, "first.json")
-            second = Path(tmp, "second.json")
-            env = dict(os.environ, LAZY_LEDGER_FILE=str(first))
-            subprocess.run(
-                [str(WRAPPER), "add", "--text", "午饭 18", "--ledger", str(second)],
-                cwd=ROOT,
-                env=env,
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            self.assertTrue(second.exists())
-            self.assertFalse(first.exists())
+    def test_explicit_db_is_not_overridden(self):
+        other = self.root / "other.sqlite"
+        self.env["LAZY_LEDGER_FILE"] = str(other)
+        self.initialize()
+        self.cli("query", "--view", "summary", "--ledger", str(other), code=2)
+        self.assertTrue(self.db.exists())
+        self.assertFalse(other.exists())
 
 
-class ListTruncationTest(unittest.TestCase):
-    """`list`/`recent` must never truncate silently.
+class ListTruncationTest(ScratchCase):
+    def seed(self, count):
+        self.initialize()
+        self.record(*(purchase(str(i + 10), occurred_at=f"2032-11-{i + 1:02d}") for i in range(count)))
 
-    A silent default limit makes "that day has no transactions" look true when
-    the rows were simply cut off, which is exactly wrong for a ledger.
-    """
+    def test_default_has_no_silent_truncation(self):
+        self.seed(25)
+        page = self.query()
+        self.assertEqual((page["total"], len(page["rows"])), (25, 25))
 
-    def _seed(self, tmp, count):
-        # Explicit fields: parsing "商品0 10" would read the trailing 0 as the amount.
-        for i in range(count):
-            run_wrapper(
-                "add",
-                "--amount", str(10 + i),
-                "--merchant", f"商户{i}",
-                "--date", f"2026-08-{(i % 28) + 1:02d}",
-                cwd=tmp,
-            )
-
-    def test_json_reports_total_and_truncation(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, 25)
-            payload = json.loads(run_wrapper("list", "--json", cwd=tmp).stdout)
-            self.assertEqual(payload["total"], 25)
-            self.assertEqual(payload["count"], 20)  # default limit
-            self.assertTrue(payload["truncated"])
-            self.assertEqual(payload["limit"], 20)
-            self.assertEqual(len(payload["transactions"]), 20)
-
-    def test_json_truncated_is_false_when_limit_covers_everything(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, 5)
-            payload = json.loads(run_wrapper("list", "--json", cwd=tmp).stdout)
-            self.assertEqual(payload["total"], 5)
-            self.assertEqual(payload["count"], 5)
-            self.assertFalse(payload["truncated"])
+    def test_limit_covers_everything(self):
+        self.seed(5)
+        page = self.query("transactions", "--limit", "5")
+        self.assertEqual(page["total"], len(page["rows"]))
 
     def test_explicit_limit_is_reflected_in_total(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, 25)
-            payload = json.loads(run_wrapper("list", "--json", "--limit", "100", cwd=tmp).stdout)
-            self.assertEqual(payload["count"], 25)
-            self.assertFalse(payload["truncated"])
+        self.seed(25)
+        page = self.query("transactions", "--limit", "20")
+        self.assertEqual((page["total"], len(page["rows"])), (25, 20))
 
-    def test_period_is_reported_so_callers_know_the_scope(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, 3)
-            payload = json.loads(run_wrapper("list", "--json", "--start", "2026-08-01", cwd=tmp).stdout)
-            self.assertIn("period", payload)
+    def test_period_is_half_open(self):
+        self.seed(3)
+        page = self.query("transactions", "--start", "2032-11-02", "--end", "2032-11-03")
+        self.assertEqual([r["day"] for r in page["rows"]], ["2032-11-02"])
 
-    def test_text_output_warns_when_truncated(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, 8)
-            result = run_wrapper("list", "--limit", "2", cwd=tmp)
-            self.assertIn("匹配共 8 笔", result.stdout)
+    def test_reader_can_detect_more_pages(self):
+        self.seed(8)
+        pages = [self.query("transactions", "--limit", "2", "--offset", str(i)) for i in range(0, 8, 2)]
+        self.assertEqual({p["total"] for p in pages}, {8})
+        self.assertEqual(len({r["id"] for p in pages for r in p["rows"]}), 8)
 
-    def test_text_output_stays_quiet_when_complete(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, 3)
-            result = run_wrapper("list", "--limit", "50", cwd=tmp)
-            self.assertNotIn("匹配共", result.stdout)
+    def test_page_after_last_retains_total(self):
+        self.seed(3)
+        page = self.query("transactions", "--offset", "3")
+        self.assertEqual((page["total"], page["rows"]), (3, []))
 
-    def test_recent_inherits_the_same_reporting(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp, 10)
-            payload = json.loads(run_wrapper("recent", "--json", cwd=tmp).stdout)
-            self.assertEqual(payload["total"], 10)
-            self.assertEqual(payload["count"], 5)  # recent defaults to 5
-            self.assertTrue(payload["truncated"])
+    def test_recent_five_report_full_total(self):
+        self.seed(10)
+        page = self.query("transactions", "--limit", "5")
+        self.assertEqual(page["total"], 10)
+        self.assertEqual([r["day"] for r in page["rows"]], [f"2032-11-{i:02d}" for i in range(10, 5, -1)])
 
 
-class FindWithoutAmountTest(unittest.TestCase):
-    """`find --text` is a lookup: the merchant alone must be enough."""
-
-    def _seed(self, tmp):
-        run_wrapper("add", "--text", "2026-08-18 星巴克 38", cwd=tmp)
-        run_wrapper("add", "--text", "2026-08-19 地铁 5", cwd=tmp)
+class FindWithoutAmountTest(ScratchCase):
+    def setUp(self):
+        super().setUp()
+        self.initialize()
+        self.record(purchase(merchant="Cafe"), purchase("5", merchant="Metro", occurred_at="2032-11-02"))
 
     def test_find_matches_merchant_without_amount(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp)
-            result = run_wrapper("find", "--text", "星巴克", cwd=tmp)
-            payload = json.loads(result.stdout)
-            self.assertIsNone(payload["proposal"]["amount"])
-            merchants = [c["merchant"] for c in payload["candidates"]]
-            self.assertEqual(merchants, ["星巴克"])
+        self.assertEqual(self.sql("SELECT merchant FROM transactions WHERE merchant='Cafe'"), [{"merchant": "Cafe"}])
 
-    def test_find_scores_amount_and_date_when_present(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._seed(tmp)
-            result = run_wrapper("find", "--text", "2026-08-18 星巴克 38", cwd=tmp)
-            payload = json.loads(result.stdout)
-            top = payload["candidates"][0]
-            self.assertEqual(top["merchant"], "星巴克")
-            # amount 2 + date 2 + merchant 2 + category 1
-            self.assertEqual(top["score"], 7)
+    def test_find_combines_amount_and_date(self):
+        self.assertEqual(self.sql("SELECT merchant FROM transactions WHERE cents=317 AND day='2032-11-01'"),
+                         [{"merchant": "Cafe"}])
+        self.sql("DELETE FROM transactions", code=2)
+        self.assertEqual(self.query()["total"], 2)
 
-    def test_add_still_requires_an_amount(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            result = run_wrapper("add", "--text", "星巴克", cwd=tmp, check=False)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Amount is required", result.stdout + result.stderr)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_record_still_requires_an_amount(self):
+        item = purchase(merchant="Missing")
+        del item["amount"]
+        self.reject(self.request("record", item), "invalid_amount")

@@ -1,177 +1,100 @@
-"""Regression coverage for the short local record path, without any installed book."""
-import contextlib
-import io
+"""Local recording uses book/revision, operations and portable backup bytes.
+
+No split JSON history, profile prose, background Git queue or automatic recovery
+is exposed by this CLI. A restore always targets an unused scratch database.
+"""
 import json
-import shutil
 import sys
-import tempfile
-import unittest
-from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import ledger_tool
-from ledger_core.adapters.runtime_cli import context
-from ledger_core.services import history, profile
-from ledger_core.storage import change_history, repository, transaction
+from sqlite_entry_case import LedgerCase, account, purchase
 
 
-class DailyRecordTest(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.book = Path(tmp.name) / "sample.json"
-        self.run_cli("init", "--git-mode", "off")
-        self.run_cli("history", "split-local")
+class DailyRecordTest(LedgerCase):
+    def test_record_and_undo_do_not_load_history_or_ui(self):
+        self.save("account", account("A"), account("B"))
+        req = self.request("record", purchase("38", account_id="A"), purchase("36", account_id="B"))
+        with patch.dict(sys.modules, {"ledger_server": None, "ledger_core.services.history": None}):
+            confirmed = self.confirmed(req)
+            receipt = self.commit(confirmed)
+            self.assertEqual([r["cents"] for r in receipt["rows"]], [3800, 3600])
+            self.assertEqual(receipt["balance_delta"], {"A": -3800, "B": -3600})
+            self.assertTrue(self.write(confirmed)["replayed"])
+        self.assertEqual(self.query()["total"], 2)
+        self.save("undo", target_op_id=req["op_id"])
+        self.assertEqual(self.query()["total"], 0)
 
-    def run_cli(self, *args):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            ledger_tool.main([*args, "--ledger", str(self.book)])
-        return json.loads(out.getvalue()) if out.getvalue().startswith("{") else out.getvalue()
+    def test_wrong_context_invalid_item_and_corrupt_backup_leave_ledger_intact(self):
+        before = self.snapshot()
+        for item in (purchase(None), purchase(extra=True), purchase(True), purchase(kind="transfer"),
+                     purchase(confidence=float("nan"))):
+            self.reject(self.request("record", purchase("10"), item))
+        self.reject(self.request("record", purchase(), book_id="different"))
+        self.cli("restore", "--stdin", db=self.root / "new.db", stdin=before[:-10], code=2)
+        self.assertEqual(before, self.snapshot())
 
-    def items(self, ctx, rows, operation="first", *extra):
-        return self.run_cli("record", "--items", json.dumps(rows), "--original", "两杯咖啡38，昨晚8点打车36",
-                            "--expected-revision", str(ctx["revision"]), "--context-token", ctx["write_token"],
-                            "--operation-id", operation, "--json", *extra)
-
-    def test_split_current_path_does_not_decode_history_or_load_ui(self):
-        before = repository.load(self.book)
-        rows = [{"amount": 38, "type": "expense", "account": "acc_cash", "note": "两杯咖啡"},
-                {"amount": 36, "type": "expense", "account": "acc_bank", "category": "交通"}]
-        with patch.object(change_history, "hydrate", side_effect=AssertionError("unnecessary expansion")):
-            ctx = context(self.book, "record")
-            self.assertNotIn("presentation", ctx["capabilities"])
-            receipt = self.items(ctx, rows)
-            self.assertEqual([r["amount"] for r in receipt["added"]], [38, 36])
-            self.assertEqual({a["id"] for a in receipt["balances"]}, {"acc_cash", "acc_bank"})
-            self.assertTrue(self.items(ctx, rows)["replayed"])
-        after = repository.load(self.book)
-        self.assertEqual(after["changes"][:-1], before["changes"])
-        self.assertEqual(len(after["transactions"]), 2)
-        self.assertEqual(after["changes"][-1]["id"], "first")
-        self.assertEqual(after["revision"], before["revision"] + 1)
-        self.run_cli("proposal", "undo", "--operation", "first", "--apply")
-        self.assertFalse(repository.load(self.book)["transactions"])
-
-    def test_wrong_context_invalid_item_and_corrupt_history_leave_ledger_intact(self):
-        ctx = context(self.book, "record")
-        saved = self.book.read_bytes()
-        single = {"amount": 38, "type": "expense"}
-        for bad in [[], [single, {"type": "income"}], [dict(single, extra=True)],
-                    [dict(single, amount=True)], [dict(single, type="transfer")],
-                    [dict(single, type="transfer", method="cash", to_account="acc_bank")],
-                    [dict(single, confidence=float("nan"))], [dict(single, category="收入")]]:
-            with self.assertRaises(SystemExit):
-                self.items(ctx, bad)
-        doc = profile.profile_path(self.book)
-        doc.write_text(doc.read_text() + "\nChanged\n")
-        with self.assertRaisesRegex(SystemExit, "context"):
-            self.items(ctx, [single])
-        before = repository.load(self.book, current_only=True)
-        shard = json.loads(saved)["changes"]["files"][0]
-        (change_history.directory(self.book) / (shard + ".json")).write_text("{}")
-        with self.assertRaisesRegex(ValueError, "Corrupt"):
-            repository.save(self.book, before)
-        self.assertEqual(self.book.read_bytes(), saved)
-
-    def test_record_context_is_path_bound_and_includes_only_active_rules_and_notes(self):
-        doc = profile.profile_path(self.book)
-        rules = profile.empty_profile()
-        rules["habits"] = [{"phrase": "茶", "amount": 5, "amount_locked": False},
-                           {"phrase": "饮料", "category": "餐饮"}, {"phrase": "水", "enabled": False}]
-        doc.write_text(profile.render(rules) + "保留此说明\n## 已替代历史（仅供追溯）\n旧做法")
-        ctx = context(self.book, "record")
-        self.assertIn("保留此说明", ctx["profile_notes"])
-        self.assertNotIn("旧做法", ctx["profile_notes"])
-        self.assertEqual(ctx["profile"]["habits"], [rules["habits"][1]])
-        copy = self.book.parent / "copy.json"
-        shutil.copy(self.book, copy)
-        shutil.copytree(profile.runtime_dir(self.book), profile.runtime_dir(copy))
-        self.assertNotEqual(ctx["write_token"], context(copy, "record")["write_token"])
-        doc.write_text(doc.read_text() + "新说明")
-        self.assertNotEqual(ctx["write_token"], context(self.book, "record")["write_token"])
+    def test_active_rules_are_local_to_the_book_and_change_revision(self):
+        old = self.confirmed(self.request("record", purchase()))
+        self.save("rule", dict(match_key="Tea", category="Drink", confirm=True),
+                  dict(match_key="Water", enabled=False, confirm=True))
+        statement = "SELECT match_key FROM merchant_rules WHERE enabled=1"
+        self.assertEqual(self.sql(statement), [{"match_key": "Tea"}])
+        other = self.root / "other.db"
+        self.cli("init", "--book-id", "other", db=other)
+        self.assertEqual(self.sql(statement, db=other), [])
+        self.reject(old, "stale_revision")
 
     def test_structured_batch_preserves_original_evidence_and_does_not_reparse_notes(self):
-        ctx = context(self.book, "record")
-        rows = [{"type": "expense", "amount": 38, "note": "两杯咖啡38，昨晚8点打车36"},
-                {"type": "transfer", "amount": 36, "account": "acc_bank", "to_account": "acc_credit"}]
-        with self.assertRaises(SystemExit):
-            self.items(ctx, rows, "multi", "--allow-duplicate")
-        result = self.items(ctx, rows, "multi")
-        self.assertEqual(result["after"]["expense"], 38)
-        saved = change_history.read(self.book)
-        self.assertEqual(saved["changes"][-1]["evidence"]["input"]["original"], rows[0]["note"])
-        self.assertEqual(result["added"][1]["field_evidence"]["account_id"]["input"],
-                         {"operation_id": "multi", "item": 2})
+        rows = self.record(purchase("14", note="refund 200", source="voice"),
+                           purchase("36", note="transfer 5", source="manual"))
+        self.assertEqual([(r["note"], r["source"], r["kind"], r["cents"]) for r in rows],
+                         [("refund 200", "voice", "expense", 1400), ("transfer 5", "manual", "expense", 3600)])
 
-    def test_reconfigure_lost_repository_recovers_only_queued_versions(self):
-        self.run_cli("history", "configure", "--mode", "local")
-        with patch.object(history, "start_worker"):
-            self.items(context(self.book, "record"), [{"amount": 14, "type": "expense"}], "one", "--background-history")
-        queued = change_history.read(self.book)
-        history.location(self.book).rename(self.book.parent / "separate-history")
-        with self.assertRaisesRegex(ValueError, "missing"):
-            history.drain(self.book)
-        self.assertTrue(history.pending(self.book))
-        self.run_cli("history", "configure", "--mode", "local")
-        self.assertFalse(history.pending(self.book))
-        self.assertEqual(json.loads(history.git(self.book, "show", "HEAD^:ledger.json").stdout), queued)
-        self.assertEqual(repository.load(self.book)["transactions"], queued["transactions"])
+    def test_restore_recovers_only_the_selected_snapshot(self):
+        self.record(purchase("14"))
+        data = self.snapshot()
+        self.record(purchase("20"))
+        target = self.root / "recovered.db"
+        self.cli("restore", "--stdin", db=target, stdin=data)
+        self.assertEqual(self.query("summary", db=target)["totals"]["expense"], 1400)
+        self.assertEqual(self.query("summary")["totals"]["expense"], 3400)
 
-    def test_duplicate_confirmation_is_scoped_to_one_text_row(self):
-        before = self.book.read_bytes()
-        with self.assertRaisesRegex(SystemExit, "single item"):
-            self.run_cli("record", "--text", "午饭28，打车36", "--allow-duplicate", "--json")
-        self.assertEqual(before, self.book.read_bytes())
+    def test_duplicate_confirmation_is_scoped_to_one_row(self):
+        original, = self.record(purchase())
+        distinct = purchase(distinct_from=[original["id"]])
+        self.reject(self.request("record", purchase(), allow_duplicate=True))
+        self.reject(self.request("record", distinct, purchase()), "likely_duplicate")
+        self.record(distinct)
+        self.assertEqual(self.query()["total"], 2)
 
-    def test_corrupt_pending_snapshot_never_replaces_history(self):
-        self.run_cli("history", "configure", "--mode", "local")
-        head = history.git(self.book, "rev-parse", "HEAD").stdout
-        with patch.object(history, "start_worker"):
-            self.items(context(self.book, "record"), [{"type": "expense", "amount": 12}], "one", "--background-history")
-        file, = transaction.snapshot_dir(self.book).glob("*.json")
-        file.write_text("{}")
-        with self.assertRaisesRegex(ValueError, "Corrupt pending snapshot"):
-            history.drain(self.book)
-        self.assertEqual(head, history.git(self.book, "rev-parse", "HEAD").stdout)
-        self.assertTrue(history.pending(self.book))
-        self.assertEqual(len(repository.load(self.book)["transactions"]), 1)
+    def test_corrupt_snapshot_never_replaces_history(self):
+        self.record(purchase())
+        original = self.snapshot()
+        corrupt = json.loads(original)
+        corrupt["tables"]["operations"][0]["op_id"] = "tamper"
+        self.cli("restore", "--stdin", stdin=corrupt, code=2)
+        target = self.root / "new.db"
+        self.cli("restore", "--stdin", stdin=corrupt, db=target, code=2)
+        self.assertFalse(target.exists())
+        self.assertEqual(self.snapshot(), original)
 
-    def test_pending_snapshots_are_exact_ordered_and_retryable(self):
-        self.run_cli("history", "configure", "--mode", "local")
-        first_head = history.git(self.book, "rev-parse", "HEAD").stdout.strip()
-        with patch.object(history, "start_worker", side_effect=OSError("offline")):
-            for i in range(2):
-                ctx = context(self.book, "record")
-                result = self.items(ctx, [{"amount": 10 + i, "type": "expense"}], f"daily-{i}", "--background-history")
-                self.assertEqual(result["history"]["state"], "pending")
-                self.assertEqual(len(repository.load(self.book)["transactions"]), i + 1)
-                if not i:
-                    first = change_history.read(self.book)
-                    doc = profile.profile_path(self.book)
-                    original = doc.read_text()
-                    doc.write_text(original + "\nnew preference\n")
-        with patch.object(history, "git", side_effect=OSError("no disk")):
-            with self.assertRaises(OSError):
-                history.drain(self.book)
-        self.run_cli("history", "save")
-        self.assertEqual(history.git(self.book, "rev-parse", "HEAD~2").stdout.strip(), first_head)
-        self.assertEqual(json.loads(history.git(self.book, "show", "HEAD^:ledger.json").stdout), first)
-        self.assertEqual(history.git(self.book, "show", "HEAD^:user-profile.md").stdout, original)
-        self.assertEqual(json.loads(history.git(self.book, "show", "HEAD:ledger.json").stdout), change_history.read(self.book))
-        self.assertFalse(history.pending(self.book))
+    def test_snapshots_are_exact_ordered_and_retryable(self):
+        for n in range(1, 4):
+            req = self.confirmed(self.request("record", purchase(str(n))))
+            self.commit(req)
+            data = self.snapshot()
+            self.assertTrue(self.write(req)["replayed"])
+            self.assertEqual(data, self.snapshot())
+            self.assertEqual([op["revision"] for op in json.loads(data)["tables"]["operations"]],
+                             list(range(1, n + 1)))
 
     def test_recover_interrupted_snapshot_and_reject_wrong_book_token(self):
-        self.run_cli("history", "configure", "--mode", "local")
-        ctx = context(self.book, "record")
-        rows = [{"amount": 38, "type": "expense"}]
-        with self.assertRaisesRegex(SystemExit, "context"):
-            self.items({**ctx, "write_token": "wrong"}, rows)
-        with patch.object(transaction, "write_text_secure", side_effect=OSError("interruption")):
-            with self.assertRaises(SystemExit):
-                self.items(ctx, rows, "recover", "--background-history")
-        self.assertEqual(len(repository.load(self.book)["transactions"]), 1)
-        self.assertTrue(history.pending(self.book))
-        history.drain(self.book)
-        self.assertEqual(json.loads(history.git(self.book, "show", "HEAD:ledger.json").stdout), change_history.read(self.book))
+        request = self.confirmed(self.request("record", purchase()))
+        self.reject(dict(request, book_id="other"))
+        self.commit(request)
+        target = self.root / "new.db"
+        data = self.snapshot()
+        self.cli("restore", "--stdin", stdin=data[:20], db=target, code=2)
+        self.cli("restore", "--stdin", stdin=data, db=target)
+        self.assertTrue(self.write(request, db=target)["replayed"])
+        self.assertEqual(self.query(db=target)["total"], 1)
