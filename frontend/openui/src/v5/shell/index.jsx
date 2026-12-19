@@ -15,6 +15,13 @@ const pages = {
   review: ['待核对', '待核对', 'review'],
 };
 const navigation = ['overview', 'entries', 'accounts', 'budget', 'stats', 'more'];
+const usesScope = page => page === 'review' || page === 'checkup';
+function scopedFilters(filters, all) {
+  const next = { ...filters };
+  if (all) next.scope = 'all';
+  else delete next.scope;
+  return next;
+}
 const aliases = {
   transactions: 'entries', ledger: 'entries', book: 'accounts', reports: 'stats',
   charts: 'stats', bill: 'stats', statistics: 'stats', reconcile: 'checkup',
@@ -73,8 +80,13 @@ export function useShellRoute(initialMonth = today().slice(0, 7)) {
     // Include that memory in each visit so back never restores a later search.
     const entryFilters = { ...(last.page === 'entries' ? last.filters : last.entryFilters) };
     if (last.month !== active) delete entryFilters.day;
-    const next = filters ?? (page === 'entries' ? entryFilters : last.page === page ? last.filters : {});
-    return { page, month: active, filters: { ...next }, entryFilters,
+    const previous = page === 'entries' ? entryFilters : last.page === page ? last.filters : {};
+    // Checkup and review retain the source month even when their scope spans all months.
+    const inheritScope = !month && usesScope(last.page) && last.filters.scope === 'all';
+    const next = usesScope(page) && !filters
+      ? scopedFilters(previous, month === 'all' || inheritScope)
+      : { ...(filters ?? previous) };
+    return { page, month: active, filters: next, entryFilters,
       singleMonth: active === 'all' ? last.singleMonth || last.month : active };
   }
   useEffect(() => {
@@ -102,7 +114,8 @@ export function useShellRoute(initialMonth = today().slice(0, 7)) {
     remember(destination(page, options), true);
   }
   return {
-    page: route.page, month: route.month, filters: route.filters, navigate,
+    page: route.page, month: route.month, singleMonth: route.singleMonth || initialMonth,
+    filters: route.filters, navigate,
     onMonthChange: month => navigate(current.current.page, { month }),
   };
 }
@@ -136,13 +149,12 @@ function Privacy({ privateMode, onPrivacyChange }) {
   </button>;
 }
 
-function MonthPicker({ page, month, months = [], onMonthChange }) {
+function MonthPicker({ page, month, months = [], all, onMonthChange }) {
   const current = today().slice(0, 7);
   const selected = validMonth(month) ? month : current;
   const latest = [current, selected, ...months.filter(validMonth)].sort().at(-1);
   const options = [...new Set([selected, ...months, ...Array.from({ length: 12 }, (_, i) => shift(current, -i))])]
     .filter(validMonth).sort().reverse();
-  const all = month === 'all';
   const label = value => value.slice(0, 4) + ' 年 ' + Number(value.slice(-2)) + ' 月';
   const { elapsed } = period(selected);
   return <div className="v5-dates">
@@ -152,7 +164,8 @@ function MonthPicker({ page, month, months = [], onMonthChange }) {
         onClick={() => onMonthChange(shift(selected, -1))}><Icon name="prev" /></button>
       <label><Icon name="calendar" /><span aria-live="polite">{all ? '全部月份' : label(selected)}</span>
         <select aria-label="月份" value={all ? 'all' : selected} onChange={event => onMonthChange(event.target.value)}>
-          {(page === 'entries' || all) && <option value="all">全部月份</option>}
+          {page === 'overview' && <option value="all">全部月份汇总（前往流水）</option>}
+          {(page === 'entries' || usesScope(page)) && <option value="all">全部月份</option>}
           {options.map(value => <option value={value} key={value}>{label(value)}</option>)}
         </select>
       </label>
@@ -179,15 +192,69 @@ function Dialog({ title, close, children }) {
   </dialog>;
 }
 
+// Keep the private draft in this dialog. Mask the committed input value too,
+// since visually masking it alone leaves the query in accessibility snapshots.
+function SearchForm({ privateMode, initialQuery = '', onSearch }) {
+  const hint = useId();
+  const input = useRef(null);
+  const draft = useRef(privateMode ? '' : initialQuery);
+  useLayoutEffect(() => {
+    input.current.value = privateMode ? '•'.repeat(draft.current.length) : draft.current;
+  }, [privateMode]);
+
+  function edit(event) {
+    const field = event.currentTarget;
+    // Rewriting an active IME composition cancels it. The native password field
+    // protects preedit text until compositionend commits it as a single edit.
+    if (event.nativeEvent.isComposing) return;
+    if (!privateMode) {
+      draft.current = field.value;
+      return;
+    }
+    // After a native edit the unchanged prefix and suffix are bullets. Mirror
+    // their UTF-16 offsets so insertion, selection replacement and deletion work.
+    const { value, selectionStart: caret } = field;
+    const prefix = value.slice(0, caret);
+    const data = event.nativeEvent.data;
+    const added = data && prefix.endsWith(data) ? data : prefix.replace(/^•+/, '');
+    const old = draft.current;
+    const suffixLength = value.length - caret;
+    draft.current = old.slice(0, caret - added.length) + added + old.slice(old.length - suffixLength);
+    field.value = '•'.repeat(draft.current.length);
+    field.setSelectionRange(caret, caret);
+  }
+  function submit(event) {
+    event.preventDefault();
+    event.currentTarget.closest('dialog').close();
+    onSearch(draft.current.trim());
+  }
+  return <form role="search" method="dialog" autoComplete="off" onSubmit={submit}>
+    <label>关键词<input ref={input} type={privateMode ? 'password' : 'search'} name="keyword" autoComplete="off"
+      onInput={edit} onCompositionEnd={edit}
+      spellCheck={false} autoCorrect="off" autoCapitalize="none" enterKeyHint="search"
+      placeholder="搜索商户、分类或备注" aria-describedby={privateMode ? hint : undefined} /></label>
+    {privateMode && <p id={hint}>已隐藏输入内容，按回车或点搜索查询。</p>}
+    <button type="submit" className="v5-primary">搜索</button>
+  </form>;
+}
+
 const ShellContext = createContext({});
-export function Shell({ page, title, month, filters, navigate, onMonthChange, onRecord, privateMode,
+export function Shell({ page, title, month, singleMonth, filters, navigate, onMonthChange, onRecord, privateMode,
   onPrivacyChange, children, data, months = data?.months, onRefresh }) {
   const [search, setSearch] = useState(false);
   const [reload, setReload] = useState(0);
   const [knownMonths, setKnownMonths] = useState([]);
   const main = useRef(null);
   const previous = useRef(page);
-  const active = page === 'monthly' ? 'stats' : ['review', 'checkup'].includes(page) ? 'more' : page;
+  const active = page === 'monthly' ? 'stats' : usesScope(page) ? 'more' : page;
+  const all = month === 'all' || (usesScope(page) && filters?.scope === 'all');
+  function chooseMonth(value) {
+    if (page === 'overview' && value === 'all') {
+      navigate('entries', { month: 'all', filters: {} });
+    } else if (usesScope(page) && (all || value === 'all')) {
+      navigate(page, { month: value === 'all' ? month : value, filters: scopedFilters(filters, value === 'all') });
+    } else onMonthChange(value);
+  }
   function refresh() {
     if (onRefresh) onRefresh();
     else setReload(value => value + 1);
@@ -213,12 +280,9 @@ export function Shell({ page, title, month, filters, navigate, onMonthChange, on
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
   }, []);
-  function submitSearch(event) {
-    event.preventDefault();
-    const q = event.currentTarget.elements.keyword.value.trim();
-    event.currentTarget.closest('dialog').close();
+  function submitSearch(q) {
     setSearch(false);
-    navigate('entries', { month, filters: q ? { q } : {} });
+    navigate('entries', { month: all ? 'all' : month, filters: q ? { q } : {} });
     main.current.focus();
   }
   return <div className="ll-v5">
@@ -258,16 +322,13 @@ export function Shell({ page, title, month, filters, navigate, onMonthChange, on
       <div className="v5-title v5-line">
         <div><h1>{title || pages[normalizeRoute(page)][1]}</h1>
           {page !== 'overview' && <Privacy privateMode={privateMode} onPrivacyChange={onPrivacyChange} />}</div>
-        <MonthPicker {...{ page, month, onMonthChange }} months={months ?? knownMonths} />
+        <MonthPicker page={page} all={all} month={month === 'all' ? singleMonth : month}
+          onMonthChange={chooseMonth} months={months ?? knownMonths} />
       </div>
       <ShellContext.Provider key={reload} value={{ data, reload, onRefresh, setKnownMonths }}>{children}</ShellContext.Provider>
     </main>
     {search && <Dialog title="搜索流水" close={() => setSearch(false)}>
-      <form role="search" onSubmit={submitSearch}>
-        <label>关键词<input type="search" name="keyword" autoComplete="off" placeholder="搜索商户、分类或备注"
-          defaultValue={!privateMode && page === 'entries' ? filters?.q : ''} /></label>
-        <button type="submit" className="v5-primary">搜索</button>
-      </form>
+      <SearchForm privateMode={privateMode} initialQuery={page === 'entries' ? filters?.q : ''} onSearch={submitSearch} />
     </Dialog>}
   </div>;
 }
