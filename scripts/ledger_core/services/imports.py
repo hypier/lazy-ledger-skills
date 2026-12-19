@@ -7,31 +7,17 @@ from datetime import datetime
 from pathlib import Path
 from ..domain.money import decimal_amount, money_sum
 from ..domain.sources import (CandidateIndex, distinct_sources, merchant_similarity,
-                              reference_value, source_ids, transfer_hint)
+                              reference_value, source_ids)
 from ..domain.vocabulary import VALID_METHODS
+from ..statement import ALIASES, cell, classify
 from ..storage import repository
 from ..storage.documents import atomic_write_json
 from .profile import runtime_dir
 from . import proposals
 
-ALIASES = {
-    "date": ("occurred_at", "交易时间", "交易创建时间", "付款时间", "交易日期", "消费日期"),
-    "amount": ("amount", "金额(元)", "金额（元）", "金额", "交易金额", "支出金额", "收入金额", "入账金额"),
-    "direction": ("type", "收/支", "收支", "资金流向", "交易性质"),
-    "merchant": ("merchant", "交易对方", "对方户名", "商户"),
-    "note": ("note", "商品", "商品名称", "商品说明", "摘要", "备注", "交易说明"),
-    "status": ("当前状态", "交易状态", "status"),
-    "id": ("交易单号", "交易订单号", "交易号", "流水号", "source_transaction_id"),
-    "method": ("支付方式", "收/付款方式", "付款方式", "method"),
-}
-
 
 def digest_bytes(value):
     return hashlib.sha256(value).hexdigest()
-
-
-def cell(row, name):
-    return next((str(row[k]).strip().strip("\t") for k in ALIASES[name] if row.get(k) not in (None, "")), "")
 
 
 def source_key(source):
@@ -93,22 +79,7 @@ def parse_file(filename, *, provider=None, currency="CNY"):
             if amount <= 0:
                 raise ValueError("Amount must be positive; use direction for sign")
             status = cell(row, "status")
-            kind = {"消费": "expense", "还款": "transfer", "支出": "expense", "收入": "income", "退款": "refund", "expense": "expense", "income": "income", "refund": "refund", "transfer": "transfer"}.get(direction)
-            refund_original = kind == "expense" and "退款" in status
-            if "退款成功" in status and kind != "expense":
-                kind = "refund"
-            excluded = any(word in status for word in ("交易关闭", "已关闭", "交易失败", "已撤销", "交易取消", "已取消"))
-            successes = {"支付成功", "交易成功", "退款成功", "对方已收钱", "已存入零钱", "转账成功", "收款成功", "已转账", "已收款", "还款成功", "提现已到账", "成功", "success", "completed"}
-            pending = not excluded and (kind is None or refund_original or bool(status and status not in successes))
-            # A debit/credit is a statement direction. It need not represent
-            # household consumption/earnings. Reconcile control totals against
-            # the original direction even when the event is a transfer.
-            source_type = kind
-            if kind in {"income", "expense"} and transfer_hint(
-                " ".join((cell(row, "note"), cell(row, "merchant"), row.get("交易类型") or ""))
-            ):
-                kind = "transfer"
-            destination = kind == "transfer" and (source_type == "income" or direction == "还款")
+            kind, source_type, destination, excluded, pending = classify(row, direction, status)
             candidate = {"type": kind or "expense", "amount": float(amount), "currency": row.get("currency") or currency,
                          "occurred_at": occurred, "merchant": cell(row, "merchant"), "note": cell(row, "note"),
                          "category": row.get("category") or {"income": "收入", "transfer": "转账"}.get(kind, "其他"),
