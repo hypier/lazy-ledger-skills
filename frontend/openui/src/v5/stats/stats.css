@@ -188,6 +188,7 @@
   & .ls-scroll { overflow-x: auto; }
   & .ls-scroll table { min-width: 690px; }
   & table { border-collapse: collapse; width: 100%; font-size: .94em; }
+  & td { white-space: nowrap; }
   & td, & th { padding: 8px 4px; text-align: right; border-bottom: 1px solid var(--ls-line); font-weight: 500; }
   & tr > :first-child { text-align: left; padding-left: 0; }
   & tr > :last-child { padding-right: 0; }
@@ -207,7 +208,8 @@
   }
   & .ls-records li { border-bottom: 1px solid var(--ls-line); }
   & .ls-records li > button:first-child { padding: 12px 0; flex: 1; }
-  & .ls-records li > button span:last-child { text-align: right; font-weight: 550; }
+  & .ls-record-amount { min-width: min-content; text-align: right; font-weight: 550; }
+  & .ls-record-amount span { white-space: nowrap; }
   & dialog {
     padding: 0;
     margin: auto;
@@ -256,8 +258,7 @@
     & .ls-accounts [role="row"] { gap: 8px; font-size: 14px; }
     & .ls-records li { font-size: 14px; }
     & .ls-dialog { padding: 16px; }
-    & table { font-size: 14px; table-layout: fixed; }
-    & .ls-columns table th:first-child { width: max(20%, 4.4em); }
+    & table { font-size: 14px; }
     & th, & td { padding: 6px 2px; }
     & .ls-note, & .ls-actions { font-size: 14px; }
   }
