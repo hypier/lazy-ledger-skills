@@ -9,8 +9,8 @@ if __package__ in (None, ""):
 
 from tools.v2_audit import expected, compare
 from tools.v2_baseline import ROOT, baseline
-from tools.v2_source import (Rejected, Source, canonical, cents, checked_input, day, explicit, flag,
-                             read_package, require, text)
+from tools.v2_native import read_source
+from tools.v2_source import Rejected, canonical, cents, checked_input, day, explicit, flag, require, text
 
 
 def allocation(tx, name, kind, amount, member=None, parent=None, recognized=None):
@@ -223,10 +223,9 @@ def convert(s):
     return tables, dict(s.receipt, counts={k: len(v) for k, v in tables.items()})
 
 
-def prepare(package, sha256, scratch):
+def prepare(package, sha256, scratch, *, manifest=None, manifest_sha256=None):
     with checked_input(), baseline(scratch) as old:
-        pkg = read_package(package, sha256)
-        source = Source(pkg, sha256, old)
+        source = read_source(package, sha256, old, manifest=manifest, manifest_sha256=manifest_sha256)
         want = expected(source, old)
         tables, receipt = convert(source)
         receipt["basis"] = want["receipt"]["basis"]
@@ -234,9 +233,10 @@ def prepare(package, sha256, scratch):
         return tables, receipt
 
 
-def migrate(package, sha256, destination):
+def migrate(package, sha256, destination, *, manifest=None, manifest_sha256=None):
     destination = explicit(destination, new=True)
-    tables, receipt = prepare(package, sha256, destination.parent)
+    tables, receipt = prepare(package, sha256, destination.parent, manifest=manifest,
+                              manifest_sha256=manifest_sha256)
     from ledger_core import write
     revision = write.load_initial(destination, tables, receipt=receipt)
     require(type(revision) is int and revision == 1, "init_revision", "control_mismatch")
@@ -244,17 +244,40 @@ def migrate(package, sha256, destination):
             "corrections": len(receipt["corrections"])}
 
 
+class OfflineParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, canonical(dict(ok=False, code="invalid_request", check="arguments")) + "\n")
+
+
 def cli(action, check=False):
-    parser = argparse.ArgumentParser(description="Offline v2 acceptance and recovery checks." if check else __doc__)
-    parser.add_argument("--package", required=True)
+    parser = OfflineParser(allow_abbrev=False, description="Offline v2 acceptance checks." if check else __doc__)
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--package", help="Sealed synthetic fixture only")
+    src.add_argument("--ledger", help="Original v2 JSON with sibling v2 runtime directory")
+    parser.add_argument("--manifest", help="Native snapshot and confirmations")
+    parser.add_argument("--manifest-sha256")
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--database", required=True)
-    if check:
-        parser.add_argument("--scratch", required=True)
+    parser.add_argument("--database", required=check)
+    parser.add_argument("--scratch", required=check)
+    if not check:
+        parser.add_argument("--preflight", action="store_true", help="Verify inputs and compare in memory only")
     args = parser.parse_args()
     sys.path.insert(0, str(ROOT / "scripts"))
     try:
-        result = action(args.package, args.sha256, args.database, *([args.scratch] if check else []))
+        require((args.ledger is not None and args.manifest and args.manifest_sha256)
+                or (args.package is not None and args.manifest is None and args.manifest_sha256 is None),
+                "native_manifest_required")
+        options = dict(manifest=args.manifest, manifest_sha256=args.manifest_sha256)
+        if not check and args.preflight:
+            require(args.ledger and args.scratch and not args.database, "arguments")
+            root = Path(args.scratch)
+            require(root.is_absolute() and root.is_dir() and root.resolve() == root, "scratch", "unsafe_path")
+            _, receipt = prepare(args.ledger, args.sha256, root, **options)
+            result = dict(ok=True, preflight=True, coverage=receipt["coverage"], counts=receipt["counts"])
+        else:
+            require(args.database and (check or not args.scratch), "arguments")
+            result = action(args.ledger or args.package, args.sha256, args.database,
+                            *([args.scratch] if check else []), **options)
     except Rejected as exc:
         print(canonical(dict(ok=False, code=exc.args[0], **exc.args[1])))
         return 1

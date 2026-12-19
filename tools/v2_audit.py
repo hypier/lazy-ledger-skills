@@ -227,6 +227,45 @@ def money(n):
     return cents(str(n), signed=True)
 
 
+def native_baseline(book, profile, old):
+    """Recompute the original closing positions before applying ANY confirmation.
+
+    No Source object, mapped member/account IDs or candidate rows are inputs.
+    Keep original measures separate from the projection after approved changes.
+    """
+    metrics, basis, funds = old[:3]
+    from ledger_core.storage.repository import Ledger
+    from ledger_core.services.evidence import latest_observations
+
+    original = Ledger(book)
+    original.profile = profile
+    rows = original["transactions"]
+    balances = metrics.account_balances(original)
+    last = max((metrics.tx_day(r) for r in rows), default=None)
+    monthly = defaultdict(list)
+    for row in rows:
+        monthly[metrics.tx_day(row)[:7]].append(row)
+    for budget in book["budgets"]:
+        if budget.get("month"):
+            monthly.setdefault(budget["month"], [])
+    months = {}
+    for month, group in monthly.items():
+        summary = basis.apply(metrics.summarize(group), group, profile)
+        equal(summary["invalid_count"], 0, "original_rows")
+        budgets = metrics.budget_progress(original, group, {"month": month})
+        months[month] = dict(count=len(group), totals={k: money(v) for k, v in summary["totals"].items()},
+                             income_members={k: money(v) for k, v in summary["by_income_member"].items()},
+                             budgets=[[b["category"], money(b["limit"]), money(b["spent"])] for b in budgets])
+    work = funds.project(original, as_of=last, accounts=balances)
+    seen = latest_observations(original, include_unavailable=True)
+    return dict(rows=len(rows), months=months,
+                accounts={a["id"]: money(a["balance"]) for a in balances},
+                pending=money(work["pending"]), available=money(work["available"]),
+                custody=[[p["incoming_id"], p["split_id"], money(p["settled"]), money(p["pending"])]
+                         for p in work["custody"]],
+                observed={k: [v["date"], money(v["amount"]), v["scope_confirmed"]] for k, v in seen.items()})
+
+
 def frozen_checks(s, old, reports, periods):
     """Run v2 as of each cutoff. Netted settlement links emulate confirmed later returns only at cutoff."""
     metrics, basis, funds, *_ = old

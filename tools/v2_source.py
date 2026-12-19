@@ -1,4 +1,4 @@
-"""Read one sealed synthetic JSON envelope. No current ledger or configuration discovery."""
+"""Validate v2 source evidence, including the original synthetic test envelope. No current ledger or configuration discovery."""
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
@@ -40,7 +40,8 @@ def checked_input():
         yield
     except Rejected:
         raise
-    except (KeyError, IndexError, TypeError, ValueError, ArithmeticError, AttributeError, RecursionError):
+    except (KeyError, IndexError, TypeError, ValueError, ArithmeticError, AttributeError, RecursionError,
+            OSError, SystemExit):
         raise Rejected("legacy_input") from None
 
 
@@ -79,6 +80,10 @@ def timestamp(value, tz):
     require(match, "time")
     if len(value) == 10:
         return day(value), None, -2
+    # Python 3.9 fromisoformat accepts only 3 or 6 digits. Keep the source
+    # precision below even when the parser requires trailing zeroes.
+    if match[1]:
+        value = value[:match.start(1)] + match[1].ljust(6, "0") + value[match.end(1):]
     when = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if when.tzinfo is None:
         when = when.replace(tzinfo=tz)
@@ -134,27 +139,41 @@ def explicit(path, *, new=False):
     return path
 
 
+def read_verified(path, sha256, check):
+    try:
+        path = explicit(path)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "file", "unsafe_path")
+            raw = stream.read()
+    except OSError:
+        raise Rejected(check + "_unavailable") from None
+    require(hashlib.sha256(raw).hexdigest() == sha256, check + "_digest", "control_mismatch")
+    return raw
+
+
 def read_package(path, sha256):
-    path = explicit(path)
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
-        raw = stream.read()
-    require(hashlib.sha256(raw).hexdigest() == sha256, "package_digest", "control_mismatch")
-    pkg = decode(raw)
+    pkg = decode(read_verified(path, sha256, "package"))
+    require("ledger_id" not in pkg, "native_manifest_required")
     require(set(pkg) == {"format", "book_id", "tz", "ledger", "profile", "runtime", "history", "confirmed"}
             and pkg["format"] == FORMAT, "format")
-    book = pkg["ledger"]
-    require(text(pkg["book_id"]) != text(book["ledger_id"]) and type(book["schema_version"]) is int
+    validate_book(pkg["ledger"], pkg["book_id"], pkg["history"])
+    return pkg
+
+
+def validate_book(book, book_id, history, *, native=False):
+    require(text(book_id) != text(book["ledger_id"]) and type(book["schema_version"]) is int
             and book["schema_version"] == 2 and type(book["store_version"]) is int
             and book["store"] == "lazy-ledger-docs" and book["store_version"] == 1
             and type(book["revision"]) is int and book["revision"] >= 0
             and re.fullmatch("[A-Z]{3}", book["currency"]), "identity")
     for key in ("accounts", "transactions", "categories", "budgets", "habits", "bills", "review_queue"):
         require(isinstance(book[key], list), "collection")
-    require(isinstance(book.get("imports", []), list) and isinstance(book["operations"], dict)
+    operations = book.get("operations", {}) if native else book["operations"]
+    require(isinstance(book.get("imports", []), list) and isinstance(operations, dict)
             and all(isinstance(v, dict) and isinstance(v["result"], dict)
-                    and DIGEST.fullmatch(v["request_hash"]) for v in book["operations"].values()), "operations")
-    history = pkg["history"]
-    changes = book["changes"]
+                    and DIGEST.fullmatch(v["request_hash"]) for v in operations.values()), "operations")
+    changes = book.get("changes", []) if native else book["changes"]
     if isinstance(changes, dict):
         require(isinstance(history, dict) and changes["storage"] == "sha256-json-v1"
                 and isinstance(changes["files"], list) and len(changes["files"]) == len(history)
@@ -165,7 +184,6 @@ def read_package(path, sha256):
     else:
         require(isinstance(changes, list) and all(isinstance(v, dict) for v in changes)
                 and history == {}, "history")
-    return pkg
 
 
 def refs(row, domains):
@@ -174,14 +192,14 @@ def refs(row, domains):
         if value is None or str(value).strip().lower() in {"", "-", "--", "/", "无", "n/a", "null", "none"}:
             return None
         require(isinstance(value, str), "reference", "invalid_reference")
-        if provider in ("bank", "credit", "normalized", "csv"):
+        if provider in ("bank", "credit"):
             # Resolve against the original source ID, before merging a statement
             # line into a platform purchase. The payment account is not an issuer.
             confirmed = domains.get(row["id"], {}).get(provider)
             require(isinstance(confirmed, str) and confirmed.strip() == confirmed and confirmed
-                    and "/" not in confirmed and issuer in (None, confirmed), "issuer", "invalid_reference")
+                    and re.fullmatch(r"[^/\s]+", confirmed) and issuer in (None, confirmed), "issuer", "invalid_reference")
             provider += "/" + text(confirmed)
-        if provider == "derived":
+        if provider in ("derived", "normalized", "csv"):
             return None  # weak locator remains in the archive, never a unique key
         return provider, text(value.strip())
 
@@ -222,7 +240,7 @@ def controls(entries, owners, rows):
             require(kind in TYPES and state in ("existing", "new", "linked", "excluded")
                     and type(number) is int and number > 0 and number not in lines, "disposition")
             owner = owners.get(("row/" + entry["file_hash"], str(number)))
-            if item.get("source_id"):
+            if item.get("source_id") and provider not in ("normalized", "csv", "derived"):
                 candidates = index[provider, item["source_id"]]
                 if owner is None and len(candidates) == 1:
                     owner, = candidates
@@ -322,7 +340,7 @@ class Source:
             self.alias[key] = text(target)
         self.owners = {}
         for index, original in enumerate(b["transactions"], 1):
-            r = dict(original)
+            r = self.source_row(original, index)
             key = text(r["id"])
             require(key not in self.rows and r["type"] in TYPES and r.get("currency", b["currency"]) == b["currency"]
                     and r["source"] in ("text", "image", "voice", "manual", "import"), "transaction", row=index)
@@ -410,7 +428,10 @@ class Source:
         ids = {k: self.losses.get(self.resolve(k), self.resolve(k)) for k in self.rows.keys() | self.alias.keys()}
         self.receipt = dict(source_ledger_id=b["ledger_id"], source_revision=b["revision"], package_sha256=sha256,
                             id_map=ids, corrections=self.changes,
-                            imports=controls(b.get("imports", []), self.owners, self.rows))
+                            imports=controls(pkg.get("statements", b.get("imports", [])), self.owners, self.rows))
+
+    def source_row(self, original, index):
+        return dict(original)
 
     def change(self, kind, key, before, after):
         self.changes[kind + ":" + key] = [before, after]

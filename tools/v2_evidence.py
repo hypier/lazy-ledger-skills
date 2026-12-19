@@ -1,0 +1,200 @@
+"""Source-side statement controls. Only called inside the pinned v2 context."""
+from collections import Counter
+import re
+
+from tools.v2_source import DIGEST, OBSERVED, Rejected, cents, day, read_verified, require, timestamp
+
+
+def numeric_cell(value):
+    return cents(re.sub(r"[¥￥,\s]", "", str(value)), signed=True)
+
+
+def original_amount(raw):
+    from ledger_core.services.imports import cell
+
+    if "支出金额" in raw or "收入金额" in raw:
+        debit, credit = (numeric_cell(raw.get(k) or "0") for k in ("支出金额", "收入金额"))
+        require(debit >= 0 and credit >= 0 and (debit > 0) != (credit > 0), "statement_amount")
+        return debit + credit
+    value = cell(raw, "amount")
+    return numeric_cell(value) if value else None
+
+
+def source_rows(book):
+    """A file position has one original owner, even before any confirmed mergers."""
+    index = {}
+    for i, row in enumerate(book["transactions"], 1):
+        for item in row.get("sources", []):
+            if not item.get("file_hash") and item.get("row") is None:
+                continue
+            key = item.get("file_hash"), item.get("row")
+            require(isinstance(key[0], str) and DIGEST.fullmatch(key[0]) and type(key[1]) is int and key[1] > 0,
+                    "row_reference", "invalid_reference", row=i)
+            require(key not in index, "row_owner", "control_mismatch", row=i)
+            index[key] = (row, item)
+    return index
+
+
+def parsed_lines(path, entry, currency):
+    """Use the original parser on hash-bound bytes. It must not open a supplied filename."""
+    from ledger_core.services.imports import parse_file
+    digest = entry["file_hash"]
+    raw = read_verified(path / "statements" / digest, digest, "statement")
+    parsed = parse_file(raw, provider=entry["provider"], currency=currency)
+    require(not parsed["errors"] and parsed["declared_count"] in (None, entry["count"])
+            and len(parsed["rows"]) == entry["count"], "statement_count", "control_mismatch")
+    result = {}
+    totals = Counter()
+    for item in parsed["rows"]:
+        require(item["state"] in ("ready", "excluded"), "statement_review")
+        candidate = item["candidate"]
+        require(candidate["currency"] == currency, "statement_currency")
+        if item["state"] != "excluded":
+            totals[item["source_type"]] += cents(str(candidate["amount"]))
+        result[item["line"]] = item
+    require(all(totals[k] == cents(str(v), signed=True) for k, v in parsed["declared_totals"].items()),
+            "statement_total", "control_mismatch")
+    return result
+
+
+def direction(raw):
+    from ledger_core.services.imports import cell
+    if "支出金额" in raw or "收入金额" in raw:
+        original_amount(raw)
+        return "expense" if numeric_cell(raw.get("支出金额") or "0") else "income"
+    if "退款成功" in cell(raw, "status") and cell(raw, "direction") not in ("支出", "消费", "expense"):
+        return "refund"
+    return {"消费": "expense", "支出": "expense", "收入": "income", "退款": "refund", "还款": "transfer",
+            "expense": "expense", "income": "income", "refund": "refund", "transfer": "transfer"}.get(
+                cell(raw, "direction"))
+
+
+def reconcile(entry, index, parsed, decisions):
+    """Reconstruct missing fields only from the same line, never infer disposition from count."""
+    from ledger_core.services.imports import cell
+    digest, provider = entry["file_hash"], entry["provider"]
+    require(not ("reconciliation" in entry and "dispositions" in entry), "duplicate_dispositions")
+    rows = entry.get("reconciliation", entry.get("dispositions"))
+    if rows is None:
+        require(decisions is not None and all({"line", "state"} <= r.keys() <= {"line", "state", "id"}
+                                               for r in decisions), "statement_dispositions")
+        rows = decisions
+    else:
+        require(decisions is None, "duplicate_dispositions")
+    require(isinstance(rows, list) and rows and len(rows) == entry["count"], "statement_dispositions")
+    result = []
+    for item in rows:
+        require("line" in item and "state" in item, "statement_dispositions")
+        line = item["line"]
+        row, evidence = index.get((digest, line), (None, {}))
+        raw = evidence.get("raw", {})
+        facts = {}
+        if parsed is not None:
+            require(line in parsed, "statement_line")
+            original = parsed[line]
+            candidate = original["candidate"]
+            file_row, = candidate["sources"]
+            require((original["state"] == "excluded") == (item["state"] == "excluded")
+                    and (not raw or raw == file_row["raw"]), "statement_origin", "control_mismatch")
+            facts.update(amount=str(candidate["amount"]), source_type=original["source_type"],
+                         type=candidate["type"], source_id=file_row["transaction_id"])
+            raw = file_row["raw"]
+        if row:
+            require(item.get("id", row["id"]) == row["id"] and evidence["provider"] == provider,
+                    "statement_owner", "control_mismatch")
+            require(evidence.get("transaction_id") == facts.get("source_id", evidence.get("transaction_id")),
+                    "statement_reference", "control_mismatch")
+            facts["source_id"] = evidence.get("transaction_id")
+        if raw:
+            cancelled = any(word in cell(raw, "status") for word in
+                            ("交易关闭", "已关闭", "交易失败", "已撤销", "交易取消", "已取消"))
+            require(not cancelled or item["state"] == "excluded", "statement_status", "control_mismatch")
+            amount = original_amount(raw)
+            if amount is not None:
+                facts["amount"] = f"{amount // 100}.{amount % 100:02d}"
+            kind = direction(raw)
+            if kind:
+                facts["source_type"] = kind
+            date = cell(raw, "date").replace("/", "-")
+            if date:
+                facts["day"] = day(date[:10])
+        for field in item.keys() & facts.keys():
+            value, old = item[field], facts[field]
+            require((cents(value) == cents(old) if field == "amount" else value == old),
+                    "statement_origin", "control_mismatch")
+        record = dict(facts, **item)
+        require({"amount", "type", "source_type", "day", "source_id"} <= record.keys(), "statement_evidence")
+        if record["state"] != "excluded":
+            require(row is not None or (provider not in ("normalized", "csv") and
+                    record["state"] == "existing" and record["source_id"]), "row_owner", "control_mismatch")
+        else:
+            require(not record.get("id") and row is None, "excluded_row", "control_mismatch")
+        result.append(record)
+    return dict(entry, reconciliation=result)
+
+
+def statements(book, facts, snapshot, root):
+    index = source_rows(book)
+    supplied = snapshot.get("statement_sha256", [])
+    entries = [e for e in book.get("imports", []) if e.get("provider") not in OBSERVED]
+    hashes = {e.get("file_hash") for e in entries}
+    decisions = facts.get("statements", {})
+    require(isinstance(supplied, list) and len(set(supplied)) == len(supplied)
+            and set(supplied) | decisions.keys() <= hashes, "statement_target")
+    controls, errors = [], Counter()
+    for entry in entries:
+        try:
+            require({"file_hash", "provider", "count", "coverage", "source_total"} <= entry.keys()
+                    and DIGEST.fullmatch(entry["file_hash"]), "statement_controls")
+            digest = entry["file_hash"]
+            parsed = parsed_lines(root, entry, book["currency"]) if digest in supplied else None
+            controls.append(reconcile(entry, index, parsed, decisions.get(digest)))
+        except Rejected as exc:
+            errors[exc.args[1]["check"]] += 1
+    coverage = dict(batches=len(entries), complete=len(controls), located_rows=len(index),
+                    original_files=len(supplied), transactions=len(book["transactions"]))
+    return controls, coverage, errors
+
+
+def raw_evidence(row, tz):
+    """Return only original event times and explicit internal refund links.
+
+    A bank posting may occur later. It cannot establish the payment instant.
+    """
+    from ledger_core.services.imports import cell
+    from ledger_core.domain.sources import reference_value
+    times, parents = {}, set()
+    platform = row.get("payment_channel") in ("wechat", "alipay") or any(
+        item["provider"] in ("wechat", "alipay") for item in row.get("sources", []))
+    for item in row.get("sources", []):
+        raw = item.get("raw", {})
+        if not raw:
+            continue
+        provider = item["provider"]
+        identity = reference_value(cell(raw, "id") or raw.get("transaction_id"))
+        require(not identity or identity == item.get("transaction_id"), "source_id", "invalid_reference")
+        require(raw.get("provider", provider) == provider and
+                (not raw.get("currency") or raw["currency"] == row.get("currency")), "source_provider")
+        for field in ("account_id", "to_account_id"):
+            require(not raw.get(field) or raw[field] == row.get(field), "source_account", "control_mismatch")
+        amount = original_amount(raw)
+        if amount is not None:
+            require(amount == cents(row["amount"]), "statement_amount", "control_mismatch")
+        if row["type"] == "refund":
+            parents.update(parent for parent in (raw.get("related_transaction_id"), raw.get("original_id")) if parent)
+        value = cell(raw, "date").replace("/", "-")
+        if not value or (platform and provider in ("credit", "bank")):
+            continue
+        if amount is None:
+            continue
+        require(all(not zone or zone == tz.key for zone in (raw.get("source_tz"), item.get("source_tz"),
+                                                           row.get("source_tz"))), "source_timezone")
+        if raw.get("date_only") not in (None, ""):
+            flag = str(raw["date_only"]).lower()
+            require(flag in ("true", "false", "1", "0") and (flag in ("true", "1")) == (len(value) == 10),
+                    "time_precision")
+        result = timestamp(value, tz)
+        times[result] = value
+    require(len(times) <= 1, "source_time_conflict")
+    require(len(parents) <= 1, "refund_conflict")
+    return next(iter(times.values()), None), next(iter(parents), None)

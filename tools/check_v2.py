@@ -10,13 +10,14 @@ if __package__ in (None, ""):
 
 from tools.v2_audit import compare, equal, expected, indexed
 from tools.v2_baseline import baseline
-from tools.v2_source import Source, canonical, checked_input, decode, explicit, read_package, require
+from tools.v2_native import read_source
+from tools.v2_source import canonical, checked_input, decode, explicit, require
 
 
-def oracle(package, sha256, scratch):
+def oracle(package, sha256, scratch, *, manifest=None, manifest_sha256=None):
     with checked_input(), baseline(scratch) as old:
-        pkg = read_package(package, sha256)
-        return expected(Source(pkg, sha256, old), old)
+        source = read_source(package, sha256, old, manifest=manifest, manifest_sha256=manifest_sha256)
+        return expected(source, old)
 
 
 def check_page(data, offset, total):
@@ -175,7 +176,7 @@ def inspect(database, want):
         return result, tables
 
 
-def verify(package, sha256, database, scratch):
+def verify(package, sha256, database, scratch, *, manifest=None, manifest_sha256=None):
     from ledger_core import db, backup
     from tools.migrate_v2 import migrate
 
@@ -184,10 +185,11 @@ def verify(package, sha256, database, scratch):
     database = explicit(database)
     with tempfile.TemporaryDirectory(dir=scratch) as tmp:
         root = Path(tmp)
-        want = oracle(package, sha256, root)
+        native = dict(manifest=manifest, manifest_sha256=manifest_sha256)
+        want = oracle(package, sha256, root, **native)
         result, tables = inspect(database, want)
         second = root / "second.db"
-        migrate(package, sha256, second)
+        migrate(package, sha256, second, **native)
         equal(inspect(second, want)[1], tables, "second_migration")
 
         def export(path, dest):
