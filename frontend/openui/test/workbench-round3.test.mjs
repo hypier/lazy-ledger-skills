@@ -385,3 +385,102 @@ test('a private paste from an all-scope review filters all months, normal Chines
   await expect(month(page)).toHaveValue('2026-10');
   await expect(page.getByRole('searchbox', { name: '搜索', exact: true })).toHaveValue('午餐商户');
 });
+
+for (const width of [390, 1536]) for (const hidden of [false, true]) {
+  const mode = hidden ? 'private' : 'normal';
+  test('packaged evidence, grouping and review in ' + mode + ' mode at ' + width + 'px', async t => {
+    const book = await startWorkbench({ empty: true });
+    t.after(book.close);
+    const page = await newPage(t, width, book);
+    const view = await (await page.request.get(book.origin + '/api/view')).json();
+    // Grouping searches text, while evidence also matches the numeric amount.
+    const items = [
+      { date: '2026-11-20', merchant: '合成采购', amount: 1210.25, category: '外食', note: '含税 1210.25' },
+      { date: '2026-11-11', merchant: '点心三十六元', amount: 36, category: '外食', note: '同行测试' },
+      { date: '2026-11-12', merchant: '早餐２８．４５元', amount: 28.45, category: '外食', note: '同行测试' },
+      { date: '2026-11-13', merchant: '退货十八元', amount: 18, category: '服饰', type: 'refund', note: '同行测试' },
+    ];
+    const seed = await page.request.post(book.origin + '/api/record', { data: {
+      expected_revision: view.revision, context_token: view.write_token, operation_id: 'more-private', items,
+    } });
+    assert.equal(seed.status(), 200);
+    const before = await readFile(book.file, 'utf8');
+    const leaks = [];
+    async function check(element, name, visible) {
+      const text = await element.innerText();
+      const snapshot = await element.ariaSnapshot();
+      if (hidden) {
+        const sensitive = /1,?210\.25|三十六|２８．４５|十八|36\.00|28\.45|18\.00/;
+        if (sensitive.test(text)) leaks.push(name + ' screen');
+        if (sensitive.test(snapshot)) leaks.push(name + ' accessibility');
+        await capture(page, name);
+      } else {
+        for (const merchant of visible) {
+          assert.ok(text.includes(merchant), name + ' screen');
+          assert.ok(snapshot.includes(merchant), name + ' accessibility');
+        }
+      }
+    }
+
+    async function search(route, tool, query, expected) {
+      const evidence = tool === '证据追溯';
+      const name = route + (evidence ? '-evidence' : '-group');
+      await button(page, tool).click();
+      const dialog = page.getByRole('dialog', { name: tool });
+      const input = dialog.getByLabel(evidence ? '查找证据' : '归集内容');
+      async function checkInput(stage) {
+        const value = await input.inputValue();
+        if (hidden && /\d/.test(value)) leaks.push(name + stage + ' input');
+        if (!hidden) {
+          assert.equal(value, query);
+          assert.ok((await input.ariaSnapshot()).includes(query));
+        }
+        await check(dialog, name + stage, stage === '-before' ? [] : expected);
+      }
+      if (query === '1210.25') {
+        await input.pressSequentially(query);
+        await checkInput('-before');
+      } else await input.fill(query);
+      const pending = page.waitForResponse(r => evidence
+        ? r.url().startsWith(book.origin + '/api/view?') && !!new URL(r.url()).searchParams.get('query')
+        : r.url() === book.origin + '/api/group');
+      await button(dialog, evidence ? '查找' : '归集').click();
+      const result = await pending;
+      assert.equal(result.status(), 200);
+      const params = evidence ? Object.fromEntries(new URL(result.url()).searchParams) : result.request().postDataJSON();
+      assert.equal(params.query, query);
+      assert.equal(params.month, evidence ? 'all' : '2026-11');
+      const body = await result.json();
+      const matches = evidence ? body.transactions.rows : body.candidates;
+      assert.deepEqual(matches.map(row => row.merchant).sort(), [...expected].sort());
+      await expect(dialog).toContainText((evidence ? '全部月份 · ' : '待确认 ') + expected.length + ' 笔');
+      await expect(dialog.getByRole('listitem')).toHaveCount(expected.length);
+      await checkInput('-after');
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+    }
+
+    await page.goto(book.origin + '/app#more');
+    if (hidden) await button(page, '隐藏金额').click();
+    for (const route of ['more', 'reconcile']) {
+      if (route === 'reconcile') await button(page, '账目体检').click();
+      await expect(page).toHaveURL(book.origin + '/app#' + route);
+      await expect(button(page, hidden ? '显示金额' : '隐藏金额')).toBeVisible();
+      for (const tool of ['证据追溯', '临时归集']) {
+        await search(route, tool, '1210.25', ['合成采购']);
+        if (route === 'more') await search('merchant', tool, '同行测试', items.slice(1).map(row => row.merchant));
+      }
+    }
+    await button(page, '待核对').click();
+    const review = region(page, '待核对');
+    const refund = review.getByRole('listitem').filter({ hasText: '退款待匹配' });
+    await expect(refund).toBeVisible();
+    await check(review, 'refund-queue', ['退货十八元']);
+    await button(refund, '核对详情').click();
+    const details = page.getByRole('dialog', { name: '证据追溯' });
+    await expect(details).toContainText('2026-11-13');
+    await check(details, 'refund-details', ['退货十八元']);
+    assert.equal(await readFile(book.file, 'utf8'), before);
+    assert.deepEqual(leaks, []);
+  });
+}
