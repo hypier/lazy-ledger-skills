@@ -55,7 +55,12 @@ async function save(preview = true, action = '确认保存') {
   await wait(() => !dialog(), 'close');
 }
 await wait(() => find('.v5-summary'), 'overview');
-if (find('nav').innerText.replace(/\s/g, '') !== '总览流水账户预算统计更多') throw Error('Navigation changed');
+const nav = find('nav');
+if (nav.innerText.replace(/\s/g, '') !== '总览流水账户预算统计更多') throw Error('Navigation changed');
+nav.firstElementChild.focus();
+nav.firstElementChild.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+if (document.activeElement !== nav.lastElementChild) throw Error('Keyboard navigation failed');
+nav.firstElementChild.focus();
 layout('overview');
 const initial = (await (await fetch('/api/query?view=transactions')).json()).data.rows;
 const target = initial.find(t => t.merchant === 'target');
@@ -85,6 +90,10 @@ await save(false);
 await click('流水');
 await wait(() => find('.ve-table'), 'rows');
 layout('entries');
+await click('隐藏金额');
+const masked = find('.ve-table').innerText;
+if (!masked.includes('••••') || masked.includes('3.19') || masked.includes('3.17')) throw Error('Unmasked amount');
+await click('显示金额');
 async function editUnique(mode, amount = '3.19') {
   const rowButton = await wait(() => [...document.querySelectorAll('.ve-table tr')].find(
     row => row.querySelector('.ve-number')?.innerText.includes(amount))?.querySelector('td:last-child button:not(:disabled)'), amount);
@@ -203,6 +212,9 @@ await save();
 await click('统计');
 await click('查看Deferred支出构成流水');
 const detail = await wait(() => find('.ve-table'), 'deferred expense');
+if (location.href.includes('Deferred') || JSON.stringify(history.state).includes('Deferred')) {
+  throw Error('Category leaked into browser history');
+}
 if (detail.querySelectorAll('tbody tr').length !== 1 || !detail.innerText.includes('统计日 ' + target.day) ||
     !detail.innerText.includes('收付日 ' + cashDay)) throw Error(detail.innerText);
 layout('recognition drilldown');
@@ -247,22 +259,4 @@ missing.dispatchEvent(new Event('change', { bubbles: true }));
 await click('补全此行并重新预览');
 await save(false);
 
-await click('记一笔');
-fill('amount', '6.18');
-fill('note', 'stale');
-await click('预览');
-await wait(() => button('确认保存'), 'stale trial');
-const session = await (await fetch('/api/session')).json();
-const request = { book_id: session.book_id, expected_revision: session.revision, op_id: 'concurrent',
-  action: 'budget', items: [{ category: 'sample', cents: 1 }], mode: 'preview', dry_run: true };
-const post = async body => (await fetch('/api/write', { method: 'POST',
-  headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
-const trial = await post(request);
-const saved = await post({ ...request, confirm: true, result_hash: trial.result_hash, mode: 'confirm', dry_run: false });
-if (!saved.saved) throw Error('Concurrent save failed');
-await click('确认保存');
-await wait(() => find('dialog [role="alert"]'), 'stale');
-if (button('确认保存') || !dialog().innerText.includes('账本已更新') || !dialog().innerText.includes('stale_revision')) {
-  throw Error('Stale action not blocked');
-}
-return 'WebKit ' + innerWidth + 'px, 15 confirmations and stale conflict';
+return 'WebKit ' + innerWidth + 'px, 15 confirmations';

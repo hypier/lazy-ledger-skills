@@ -14,7 +14,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts"), str(ROOT / "tests")]
 import test_sqlite_migration_fixture as f
 from ledger_core import db, match, query, write
 from tools import check_v2, migrate_v2
-from tools.v2_source import Rejected, canonical
+from tools.v2_source import Rejected
 from tools.v2_audit import compare
 
 
@@ -41,11 +41,11 @@ class TestMigration(unittest.TestCase):
     def expected(self, pkg):
         return check_v2.oracle(*self.seal(pkg), self.root)
 
-    def roundtrip(self, pkg):
+    def migrate_and_check(self, pkg):
         source, digest = self.seal(pkg)
-        destination = self.root / f"roundtrip-{self.serial}.db"
+        destination = self.root / f"migration-{self.serial}.db"
         migrate_v2.migrate(source, digest, destination)
-        self.assertTrue(check_v2.verify(source, digest, destination, self.root)["roundtrip"])
+        check_v2.inspect(destination, check_v2.oracle(source, digest, self.root))
 
     def reject(self, pkg):
         with self.assertRaises(Rejected):
@@ -78,7 +78,13 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(want["statements"]["final"]["owned"], 9974)
 
     def test_dependencies_refs_archive_rules(self):
-        tables, receipt = self.prepare(f.package())
+        package = f.package()
+        package["ledger"]["habits"].append(dict(source="observed", phrase="午饭", amount="20"))
+        package["ledger"]["vendor_metadata"] = {"retained": True}
+        source, digest = self.seal(package)
+        original = source.read_bytes()
+        tables, receipt = migrate_v2.prepare(source, digest, self.root)
+        self.assertEqual(source.read_bytes(), original)
         cash = {t["id"]: t for t in tables["transactions"]}
         self.assertEqual(len(cash), 14)
         self.assertEqual(cash["sale"]["precision"], 3)
@@ -201,7 +207,7 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(reports["end", "2032-10-31"]["observations"][group][1], 8000)
         self.assertEqual(reports["end", "2032-11-30"]["observations"][group][1], 12700)
         self.assertEqual(reports["final"]["observations"][group][1], 12700)
-        self.roundtrip(pkg)
+        self.migrate_and_check(pkg)
 
     def test_no_activity_carries_custody_until_refund(self):
         pkg = f.external()
@@ -213,7 +219,7 @@ class TestMigration(unittest.TestCase):
                           ("2032-11-30", "2032-12-31", "2033-01-31", "2033-02-28")],
                          [30000, 30000, 40000, 0])
         self.assertEqual(reports["month", "2032-12-01"]["counts"], {})
-        self.roundtrip(pkg)
+        self.migrate_and_check(pkg)
 
     def test_external_refund_before_reuse(self):
         pkg = f.external()
@@ -228,7 +234,7 @@ class TestMigration(unittest.TestCase):
         self.reject(pkg)
         pkg["confirmed"]["rows"]["refund"]["day_order"] = 1
         pkg["confirmed"]["rows"]["return"]["day_order"] = 2
-        self.roundtrip(pkg)
+        self.migrate_and_check(pkg)
         pkg["confirmed"]["rows"]["return"]["day_order"] = 1
         self.reject(pkg)
         row(pkg, "return")["occurred_at"] = "2032-11-29"
@@ -248,7 +254,7 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(totals["counts"], {"custody": 1, "pay": 1, "return": 1, "pay_refund": 1})
         self.assertEqual((totals["parts"], totals["links"], totals["settled_count"]), (2, 5, 2))
         self.assertEqual(report["all"]["totals"], dict(income=0, expense=1000, refund=500, net=-500))
-        self.roundtrip(pkg)
+        self.migrate_and_check(pkg)
 
     def test_adjustment_remainder_negative_and_full_settlement_ignored(self):
         pkg = f.package()
@@ -259,7 +265,7 @@ class TestMigration(unittest.TestCase):
         row(pkg, "pay").update(amount=2)
         tables, _ = self.prepare(pkg)
         self.assertEqual([p["kind"] for p in tables["allocations"] if p["tx_id"] == "pay"], ["pay"])
-        self.roundtrip(pkg)
+        self.migrate_and_check(pkg)
 
     def test_invalid_sources_and_unresolved_facts(self):
         for label, change in [
@@ -364,14 +370,18 @@ class TestMigration(unittest.TestCase):
                         ('["group",["H","K"]]', "2032-11-30"))
                     self.assertEqual(observed, [dict(revision=1, seq=2, cents=12500),
                                                 dict(revision=1, seq=0, cents=12300)])
-            self.assertTrue(check_v2.verify(package, digest, db, self.root)["roundtrip"])
+            want = check_v2.oracle(package, digest, self.root)
+            _, tables = check_v2.inspect(db, want)
+            repeat = self.root / f"repeat{i}.sqlite"
+            migrate_v2.migrate(package, digest, repeat)
+            self.assertEqual(check_v2.inspect(repeat, want)[1], tables)
             with self.assertRaisesRegex(Rejected, "unsafe_path"):
                 migrate_v2.migrate(package, digest, db)
             self.assertEqual(original, package.read_bytes())
             with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute("UPDATE transactions SET cents=cents+1 WHERE id='pay'")
             with self.assertRaisesRegex(Rejected, "control_mismatch"):
-                check_v2.verify(package, digest, db, self.root)
+                check_v2.inspect(db, want)
 
 
     def test_page_and_month_contract(self):
@@ -379,7 +389,7 @@ class TestMigration(unittest.TestCase):
         pkg["ledger"]["transactions"].extend(f.tx(f"page-{i}", "expense", "0.01", "11-15") for i in range(389))
         path, digest = self.seal(pkg)
         migrate_v2.migrate(path, digest, self.db)
-        self.assertTrue(check_v2.verify(path, digest, self.db, self.root)["roundtrip"])
+        check_v2.inspect(self.db, check_v2.oracle(path, digest, self.root))
         with closing(db.connect(self.db, readonly=True)) as conn:
             all_rows = check_v2.view(query.query, conn, "transactions")["rows"]
             pages = [query.query(conn, dict(view="transactions", limit=200, offset=n))["data"]["rows"]
@@ -399,6 +409,7 @@ class TestMigration(unittest.TestCase):
 
     def test_missing_row_and_scope_change(self):
         package, digest = self.seal(f.package())
+        want = check_v2.oracle(package, digest, self.root)
         for i, change in enumerate((
             """DELETE FROM allocations WHERE tx_id='unknown'; DELETE FROM transactions WHERE id='unknown';""",
             """UPDATE balance_observations SET scope_key='["account",["K"]]' WHERE seq=2;""",
@@ -408,7 +419,7 @@ class TestMigration(unittest.TestCase):
             with closing(db.connect(path)) as conn:
                 conn.executescript(change)
             with self.assertRaisesRegex(Rejected, "control_mismatch"):
-                check_v2.verify(package, digest, path, self.root)
+                check_v2.inspect(path, want)
 
     def commit(self, conn, op, action, **kwargs):
         req = dict(book_id="demo", op_id=op, expected_revision=db.revision(conn), action=action, **kwargs)
@@ -420,7 +431,7 @@ class TestMigration(unittest.TestCase):
         self.assertTrue(write.write(confirmed, False, conn=conn)["replayed"])
         return result
 
-    def test_reimport_after_migration_and_delete_restore(self):
+    def test_reimport_after_migration_and_delete_undo(self):
         migrate_v2.migrate(*self.seal(f.package()), self.db)
         with closing(db.connect(self.db)) as conn:
             for target in ("init", "old"):
@@ -433,7 +444,7 @@ class TestMigration(unittest.TestCase):
             before = snapshot()
             self.commit(conn, "delete-old", "delete", tx_id="unknown")
             self.assertEqual(before["totals"]["expense"] - snapshot()["totals"]["expense"], 2)
-            self.commit(conn, "restore-old", "undo", target_op_id="delete-old")
+            self.commit(conn, "undo-delete", "undo", target_op_id="delete-old")
             self.assertEqual(snapshot(), before)
             for provider, options, csv in (
                 ("wechat", {}, "交易时间,交易单号,商户单号,收/支,金额\n2032-11-03T09:21:05.125+08:00,0001,0001,支出,3.17\n"),

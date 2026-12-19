@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -114,9 +114,11 @@ class ScratchCase(unittest.TestCase):
         return {k: result[k] for k in ("items", "file_hash", "controls")}
 
     def snapshot(self):
-        (self.root / "backups").mkdir(mode=0o700, exist_ok=True)
-        name = self.cli("backup")["backup"]
-        return (self.root / "backups" / name).read_bytes()
+        """Compare the contents of a scratch book before and after a request."""
+        from ledger_core import db
+        with closing(db.connect(self.db, readonly=True)) as conn:
+            return {table: list(conn.execute(f"SELECT * FROM {table} ORDER BY {','.join(keys)}"))
+                    for table, keys in db.KEYS.items()}
 
 
 class LedgerCase(ScratchCase):

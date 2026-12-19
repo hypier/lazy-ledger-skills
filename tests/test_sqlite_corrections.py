@@ -40,7 +40,6 @@ class Corrections(LedgerCase):
         self.undo("second")
         row, = self.undo("first")["rows"]
         self.assertEqual((row["cents"], row["note"]), (1000, "retain"))
-        self.roundtrip()
 
     def test_undo_amount_rechecks_duplicates_but_unrelated_fields_stay_independent(self):
         item = sample(amount="10", refs=[], merchant="shop")
@@ -107,7 +106,6 @@ class Corrections(LedgerCase):
                 self.assertEqual(self.undo(op)["rows"], [row])
         self.assertEqual(self.undo("assign")["rows"], [original])
         self.assertEqual([r["remaining"] for r in self.view("budget")["rows"]], [5000, -3000])
-        self.roundtrip()
 
     def test_correct_internal_transfer_keeps_both_legs_and_evidence(self):
         item = sample(kind="transfer", amount="500", to_account_id="K")
@@ -128,7 +126,6 @@ class Corrections(LedgerCase):
         receipt, = self.save("received", items=[work])["rows"]
         invalid = self.preview("change-work", "edit", [dict(tx_id=receipt["id"], amount="6")])
         self.assertEqual(self.code(invalid), "invalid_allocation")
-        self.roundtrip()
 
     def test_settlement_swap_checks_final_links_and_is_reversible(self):
         incoming = movement("in", "income", "11-01",
@@ -159,7 +156,6 @@ class Corrections(LedgerCase):
         self.assertEqual([r["custody_open"] for r in self.view("work_funds")["rows"]], [2000, 4000])
         self.assertEqual(self.undo("swap")["rows"], [paid])
         self.assertEqual([r["custody_open"] for r in self.view("work_funds")["rows"]], [4000, 2000])
-        self.roundtrip()
 
     def test_budget_undo_checks_successors_and_returns_the_full_inverted_update(self):
         budget = dict(month="", category="food", cents=20000)
@@ -172,7 +168,6 @@ class Corrections(LedgerCase):
         change, = self.undo("decrease")["config_changes"]
         self.assertEqual(change, dict(table="budgets", key=["", "food"], before=budget,
                                       after=dict(budget, cents=30000)))
-        self.roundtrip()
 
     def test_undo_restores_deleted_configuration_and_previews_default_change(self):
         rule, = self.save("rule", "rule", [dict(match_key="cafe", category="food", confirm=True)])["rows"]
@@ -186,7 +181,6 @@ class Corrections(LedgerCase):
         self.assertEqual(changes["meta"]["before"]["default_account_id"], "S")
         self.assertEqual(changes["meta"]["after"]["default_account_id"], "H")
         self.assertEqual(self.undo("new-default")["config_changes"], preview["config_changes"])
-        self.roundtrip()
 
     def test_config_undo_reports_full_before_after_in_preview_commit_and_replay(self):
         budget = dict(month="", category="food", cents=20000)
@@ -211,4 +205,3 @@ class Corrections(LedgerCase):
                 self.assertTrue(replay["replayed"])
                 self.assertEqual(saved["config_changes"], [change])
                 self.assertEqual(replay["config_changes"], [change])
-        self.roundtrip()

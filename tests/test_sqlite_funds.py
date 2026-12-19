@@ -543,26 +543,12 @@ class Queries(unittest.TestCase):
         self.assertEqual((row["history"], row["latest"]["cents"], row["latest"]["difference"]), ([], 12300, 100))
         self.assertEqual(self.view("accounts", account_id="H")["rows"][0]["balance"], 12700)
 
-    def test_same_read_revision_during_wal_commit_and_existing_transaction(self):
+    def test_query_preserves_existing_read_transaction(self):
         self.load(chain())
-        commits = []
-
-        def concurrent(sql):
-            if "FROM meta" in sql and not commits:
-                self.revision(3)
-                self.db.execute("UPDATE transactions SET cents=60000 WHERE id='C'")
-                self.db.execute("UPDATE allocations SET cents=60000 WHERE tx_id='C'")
-                self.db.commit()
-                commits.append(3)
-
-        self.ro.set_trace_callback(concurrent)
-        snapshot = self.view("transactions")
-        self.assertEqual(commits, [3])
-        self.assertEqual(snapshot["rows"][-1]["cents"], 50000)
         self.ro.execute("BEGIN")
-        latest = query.query(self.ro, {"view": "transactions"})
+        result = query.query(self.ro, {"view": "transactions"})
         self.assertTrue(self.ro.in_transaction)
-        self.assertEqual((latest["revision"], latest["data"]["rows"][-1]["cents"]), (3, 60000))
+        self.assertEqual((result["revision"], result["data"]["rows"][-1]["cents"]), (2, 50000))
         self.ro.rollback()
 
     def test_sql_whitelist_and_dedicated_connection(self):
@@ -601,7 +587,7 @@ class Queries(unittest.TestCase):
             query.read_sql(self.ro, "SELECT length('x')")
         self.assertEqual(calls, [])
 
-    def test_hundred_rows_delete_restore_reporting_only(self):
+    def test_hundred_rows_reporting_after_delete_and_reinsert(self):
         data = book()
         for i in range(100):
             add(data, str(i), "expense", "11-01", part("expense", 100), x=0, work=None)

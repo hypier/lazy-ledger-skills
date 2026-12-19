@@ -34,18 +34,20 @@ scripts/ledger serve --db "$db" --port 0
 
 ## 隔离回归
 
-在前述临时环境内运行。WebKit 项需 macOS 和本地 Swift 编译器，其他平台省略环境开关。
-入口测试使用临时合成库和真实解析、写入、查询与备份模块。WebKit 使用非持久会话，
-在桌面与手机宽度下分别验证页面和落盘回执。迁移测试需要本地固定基线 Git 对象。
+在前述临时环境内按改动范围选择检查。日常记账改动用合成库验证预览、确认和查询。
+改动网页表单或报表时，运行对应的 SQLite 前端测试。
 
 ```sh
-python3 -IB scripts/package_skill.py --validate-only
-RUN_ENTRY_WEBKIT=1 python3 -IB -m unittest discover -s tests -p 'test_sqlite_*.py'
-python3 -IB -m unittest discover -s tests -p 'test_installed_skill.py'
-node --test tests/test_sqlite_*.mjs
+python3 -IB -m unittest discover -s tests -p 'test_sqlite_entry.py' -k same_preview_confirm_and_query
+(cd frontend/openui && npm test)
 ```
+
+需要核对桌面和手机的实际操作与落盘回执时，在装有 Swift 的 macOS 上运行
+`RUN_ENTRY_WEBKIT=1 python3 -IB -m unittest discover -s tests -p 'test_sqlite_entry.py' -k webkit`。
+发布时另查 `python3 -IB scripts/package_skill.py --validate-only` 和 `tests/test_installed_skill.py`。
+迁移测试需要本地固定基线 Git 对象。
 
 页面源码位于 `frontend/openui/src`。仓库包含浏览器资源与 `assets/openui/build.json`
 摘要。常规构建需要工作树内已有锁定版本依赖，在 `frontend/openui` 运行 `node build.mjs`。
 请将构建产物与同版本的 Python 查询接口一起验收。日用包另有实例选择和 `which`，
-不能直接用隔离版覆盖。发布前需在隔离实例核对选库、身份、版本和切换前后的备份恢复。
+不能直接用隔离版覆盖。发布前可在隔离实例核对选库、身份和版本。

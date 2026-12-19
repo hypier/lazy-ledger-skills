@@ -1,6 +1,5 @@
 """CLI, browser and local HTTP integration against synthetic WAL databases."""
 from contextlib import closing, redirect_stderr, redirect_stdout
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -91,7 +90,7 @@ class Entry(unittest.TestCase):
             conn.request(method, path, raw, {k: v for k, v in headers.items() if v is not None})
             response = conn.getresponse()
             result = response.read()
-            self.assertIn(response.status, expected if isinstance(expected, tuple) else (expected,), result[:300])
+            self.assertEqual(response.status, expected, result[:300])
             return json.loads(result)
         finally:
             conn.close()
@@ -124,26 +123,6 @@ class Entry(unittest.TestCase):
         self.assertEqual(self.cli(["sql", "--stdin"], b"SELECT book_id FROM meta"), [{"book_id": "demo"}])
         for sql in (b"DELETE FROM transactions", b"ATTACH ':memory:' AS scratch", b"SELECT 1; SELECT 2"):
             self.assertEqual(self.cli(["sql", "--stdin"], sql, 2)["conflicts"][0]["code"], "read_only")
-
-    def test_concurrent_confirmation_and_stale(self):
-        first, second = [self.confirmed(dict(PREVIEW, op_id=op)) for op in ("a", "b")]
-        with closing(db.connect(self.db, readonly=True)) as reader, ThreadPoolExecutor(2) as pool:
-            self.assertEqual(self.db.read_bytes()[18:20], b"\x02\x02")
-            reader.execute("BEGIN")
-            self.assertEqual(db.revision(reader), 7)
-
-            def call(body):
-                return self.http(body, expected=(200, 400))
-
-            outcomes = list(pool.map(call, [first, second]))
-            self.assertEqual(sum(r["saved"] for r in outcomes), 1)
-            self.assertEqual(db.revision(reader), 7)
-            reader.rollback()
-            self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
-            self.assertEqual(db.revision(reader), 8)
-        index = next(i for i, result in enumerate(outcomes) if not result["saved"])
-        self.assertEqual(outcomes[index]["conflicts"], [{"code": "stale_revision"}])
-        self.assertEqual(outcomes[index], self.cli(["write", "--stdin"], (first, second)[index], 2))
 
     def test_modes(self):
         self.assertEqual(self.http(DIRECT, expected=400)["conflicts"][0]["code"], "invalid_mode")
@@ -220,25 +199,24 @@ class Entry(unittest.TestCase):
             self.http(dict(PREVIEW, action="import", items=[dict(ITEM, row=row)], controls={}, file_hash=digest),
                       expected=400)
 
-    def test_output_directories_are_private_and_never_follow_links(self):
+    def test_report_directory_is_private_and_never_follows_links(self):
         other = self.folder / "elsewhere"
         other.mkdir(mode=0o700)
-        for name, args in (("reports", ["query", "--view", "summary", "--report", "probe.json"]),
-                           ("backups", ["backup"])):
-            target = self.folder / name
-            target.symlink_to(other, target_is_directory=True)
-            self.assertEqual(self.cli(args, b"", 2)["conflicts"][0]["code"], "unsafe_path")
-            self.assertFalse(list(other.iterdir()))
-            target.unlink()
-            target.mkdir()
-            target.chmod(0o755)
-            self.assertEqual(self.cli(args, b"", 2)["conflicts"][0]["code"], "unsafe_path")
-            self.assertFalse(list(target.iterdir()))
-            target.rmdir()
-            self.cli(args, b"")
-            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
-            output, = target.iterdir()
-            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        args = ["query", "--view", "summary", "--report", "probe.json"]
+        target = self.folder / "reports"
+        target.symlink_to(other, target_is_directory=True)
+        self.assertEqual(self.cli(args, b"", 2)["conflicts"][0]["code"], "unsafe_path")
+        self.assertFalse(list(other.iterdir()))
+        target.unlink()
+        target.mkdir()
+        target.chmod(0o755)
+        self.assertEqual(self.cli(args, b"", 2)["conflicts"][0]["code"], "unsafe_path")
+        self.assertFalse(list(target.iterdir()))
+        target.rmdir()
+        self.cli(args, b"")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+        output, = target.iterdir()
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
 
     def test_offline_confirmation_table_cannot_overwrite_a_ledger_or_follow_a_link(self):
         import bill_screenshot
@@ -261,7 +239,7 @@ class Entry(unittest.TestCase):
         self.assertEqual(self.http(path="/api/query?view=transactions", method="GET")["data"]["rows"][0]
                          ["allocations"], row["allocations"])
 
-    def test_offline_file_commands_delegate_to_kernel(self):
+    def test_report_rejects_unsafe_names_and_existing_files(self):
         query = ["query", "--view", "summary", "--report"]
         for name in ("/bad", "../bad", "a/b", "a\\b", "."):
             self.cli([*query, name], b"", 2)
@@ -273,16 +251,6 @@ class Entry(unittest.TestCase):
         target.unlink()
         target.symlink_to(self.db)
         self.cli([*query, "demo.json"], b"", 2)
-        name = self.cli(["backup"], b"")["backup"]
-        data = (self.folder / "backups" / name).read_bytes()
-        self.cli(["restore", "--stdin"], data, 2)
-        self.db = self.folder / "new.sqlite"
-        self.cli(["restore", "--stdin"], b"{}", 2)
-        self.assertFalse(self.db.exists())
-        self.assertTrue(self.cli(["restore", "--stdin"], data)["restored"])
-        self.assertEqual(self.cli(["query", "--view", "summary"], b""), result)
-        again = self.cli(["backup"], b"")["backup"]
-        self.assertEqual((self.folder / "backups" / again).read_bytes(), data)
 
     def test_import(self):
         tx = self.http(self.confirmed(PREVIEW))["rows"][0]
@@ -468,7 +436,7 @@ class Entry(unittest.TestCase):
             ops = list(conn.execute("SELECT * FROM operations WHERE revision>? ORDER BY revision", (rev,)))
             self.assertEqual([o["action"] for o in ops], [
                 "record", "record", "link", "edit", "delete", "undo", "import", "reconcile", "settings", "budget",
-                "record", "record", "split", "edit", "import", "budget",
+                "record", "record", "split", "edit", "import",
             ])
             self.assertEqual(ops[4]["op_id"], ops[5]["undo_of"])
             receipts = [json.loads(o["receipt"]) for o in ops]

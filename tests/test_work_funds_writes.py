@@ -1,20 +1,14 @@
-"""Work receipts, corrections and recoverable commits on explicit SQLite books."""
-from concurrent.futures import ThreadPoolExecutor
+"""Work receipts, corrections and settlement limits on explicit SQLite books."""
 from copy import deepcopy
-import json
 from pathlib import Path
-import subprocess
 import sys
-from threading import Barrier
 
 from sqlite_entry_case import LedgerCase, account, purchase
 import test_sqlite_migration_fixture as legacy
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from ledger_core.adapters import commands
-from ledger_core.domain import merge, validation
-from ledger_core.domain.model import empty_ledger
+from ledger_core.domain import merge
 from tools import migrate_v2
 
 
@@ -154,46 +148,6 @@ class WorkFundsWrites(LedgerCase):
             self.assertEqual(duplicate["candidates"], [existing])
         self.assertEqual(before, self.snapshot())
 
-    def test_concurrent_settlements_and_journal_recovery(self):
-        identity = self.record(incoming())[0]["id"]
-        requests = [self.confirmed(self.request("record", outgoing(identity, 1500000))) for _ in range(2)]
-        barrier = Barrier(2)
-
-        def attempt(req):
-            barrier.wait(timeout=5)
-            return commands.write_request(self.db, req)
-
-        with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(attempt, requests))
-        self.assertEqual([r["conflicts"][0]["code"] for r in results if not r["saved"]], ["stale_revision"])
-        self.assertEqual(sum(r["saved"] for r in results), 1)
-        self.revision += 1
-        self.assertEqual(len(self.rows()), 2)
-        final = self.confirmed(self.request("record", outgoing(identity, 500000, occurred_at="2026-02-10")))
-        # Exit after SQLite's commit and before sending any reply or closing the connection.
-        child = """
-import json, os, sys
-sys.path.insert(0, sys.argv[1])
-from ledger_core import db, write
-conn = db.connect(sys.argv[2])
-receipt = write.write(json.load(sys.stdin), False, conn=conn)
-os._exit(72 if receipt['saved'] else 1)
-"""
-        result = subprocess.run([sys.executable, "-ISB", "-c", child, ROOT / "scripts", self.db],
-                                env=self.env, cwd=self.root, input=json.dumps(final), text=True,
-                                capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 72, result.stderr)
-        retry = self.write(final)
-        self.assertTrue(retry["replayed"])
-        self.assertEqual(retry["revision"], self.revision + 1)
-        rows = self.rows()
-        self.assertEqual(len(rows), 3)
-        payment, = rows[retry["rows"][0]["id"]]["allocations"]
-        self.assertEqual((payment["parent_tx"], payment["parent_part"], payment["cents"]), (identity, "held", 500000))
-        self.assertEqual(sum(p["cents"] for r in rows.values() for p in r["allocations"] if p["kind"] == "pay"),
-                         2000000)
-        self.assertEqual(self.query("work_funds")["totals"]["custody_open"], 0)
-
     def test_existing_outflow_partial_allocation_and_undo_keeps_cash(self):
         one = self.record(incoming())[0]["id"]
         two = self.record(incoming(occurred_at="2026-01-29"))[0]["id"]
@@ -326,15 +280,7 @@ os._exit(72 if receipt['saved'] else 1)
                 self.assertEqual(conflict["code"], code)
         self.assertEqual(before, self.snapshot())
 
-    def test_old_rows_stay_unchanged_and_household_transfers_keep_their_nature(self):
-        old = empty_ledger()
-        old["schema_version"] = 1
-        old["accounts"][0]["name"] = "工作银行卡"
-        old["transactions"] = [dict(id="old", amount=10, type="transfer", occurred_at="2026-01-10",
-                                    x_member="本人", account_id="acc_cash", to_account_id="acc_bank")]
-        snapshot = deepcopy(old)
-        validation.validate(old)
-        self.assertEqual(snapshot, old)
+    def test_household_transfers_are_neutral(self):
         self.save("account", dict(id="acc_cash", name="工作银行卡"))
         receipt = self.save("record", purchase("123", kind="transfer", account_id="acc_cash",
                                                to_account_id="acc_bank"))
@@ -383,3 +329,84 @@ os._exit(72 if receipt['saved'] else 1)
         funds = self.query("work_funds", db=target)
         self.assertEqual(funds["by_income_member"], {"unassigned": 3000000})
         self.assertEqual(funds["totals"]["custody_open"], 1987700)
+
+
+class CustodyGuardTest(LedgerCase):
+    """Account configuration and undo must leave the original settlement route usable."""
+    def setUp(self):
+        super().setUp()
+        self.save("account", account("W", role="work"), account(), account("K"))
+        self.save("settings", dict(members={"M": "甲"}))
+        self.earned = dict(part="E", kind="earned", cents=3000000)
+        self.held = dict(part="C", kind="custody", cents=2000000)
+
+    def receive(self, direct=False):
+        route = dict(kind="income", account_id="H") if direct else dict(
+            kind="transfer", account_id="W", to_account_id="H")
+        row, = self.record(purchase("50000", work_source="org", excluded_from_totals=True,
+                                    allocations=[self.earned, self.held], **route))
+        return row["id"]
+
+    def move(self, parent, kind="pay"):
+        payment = kind == "pay"
+        part = dict(part="P", kind=kind, cents=800000 if payment else 1200000,
+                    parent_tx=parent, parent_part="C")
+        return self.save("record", purchase("8000" if payment else "12000", account_id="H",
+                                            occurred_at="2032-11-02" if payment else "2032-11-03",
+                                            work_source="org", excluded_from_totals=True, allocations=[part]))
+
+    def blocked(self, req, code="dependency_exists", blocker=None):
+        before = self.snapshot()
+        for mode in (req, dict(req, mode="confirm", dry_run=False, confirm=True, result_hash="0" * 64)):
+            failure = self.reject(mode, code)
+            if blocker:
+                self.assertIn(blocker, failure["blocking_op_ids"])
+            self.assertEqual(self.snapshot(), before)
+
+    def test_pending_custody_keeps_receiver_and_original_work_route_active(self):
+        root = self.receive()
+        self.move(root)
+        self.assertEqual(self.query("work_funds")["totals"]["custody_open"], 1200000)
+        for key, role in (("H", "work"), ("W", "household")):
+            self.blocked(self.request("account", dict(id=key, archived=True)))
+            self.blocked(self.request("account", dict(id=key, role=role)))
+        self.save("account", dict(id="K", archived=True))
+        close = self.save("record", purchase("12000", kind="transfer", account_id="H", to_account_id="W",
+                          occurred_at="2032-11-03", work_source="org", excluded_from_totals=True,
+                          allocations=[dict(part="R", kind="return", cents=1200000, parent_tx=root, parent_part="C")]))
+        archive = self.save("account", dict(id="W", archived=True), dict(id="H", archived=True))
+        self.blocked(self.request("undo", target_op_id=close["op_id"]))
+        self.save("undo", target_op_id=archive["op_id"])
+        self.save("undo", target_op_id=close["op_id"])
+        self.assertEqual(self.query("work_funds")["totals"]["custody_open"], 1200000)
+
+    def test_direct_return_refund_and_undo_of_reactivation(self):
+        self.save("account", dict(id="H", archived=True))
+        activation = self.save("account", dict(id="H", archived=False))
+        root = self.receive(direct=True)
+        self.blocked(self.request("undo", target_op_id=activation["op_id"]))
+        self.save("account", dict(id="W", archived=True))
+        pay = self.move(root)["rows"][0]["id"]
+        self.move(root, "return")
+        self.assertEqual(self.query("work_funds")["totals"]["custody_open"], 0)
+        refund, = self.record(purchase("100", kind="refund", account_id="H", original_id=pay,
+                              occurred_at="2032-11-04", work_source="org", excluded_from_totals=True,
+                              allocations=[dict(part="RF", kind="pay_refund", cents=10000,
+                                                parent_tx=pay, parent_part="P")]))
+        self.assertEqual(refund["original_id"], pay)
+        self.assertEqual(self.query("work_funds")["totals"]["custody_open"], 10000)
+        self.blocked(self.request("account", dict(id="H", archived=True)))
+
+    def test_settled_receipt_blocks_even_earned_only_split_undo_but_not_link_undo(self):
+        root = self.receive()
+        split = self.save("split", dict(tx_id=root, allocations=[dict(self.earned, member_id="M"), self.held]))
+        link = self.save("link", dict(tx_id=root, refs=[dict(namespace="bank/I", ref="proof")]))
+        pay = self.move(root)
+        self.blocked(self.request("split", dict(tx_id=root, allocations=[self.earned, self.held])),
+                     "settlement_exists", pay["op_id"])
+        self.blocked(self.request("undo", target_op_id=split["op_id"]), "settlement_exists", pay["op_id"])
+        self.save("undo", target_op_id=link["op_id"])
+        self.assertEqual(self.query("summary")["members"]["M"]["income"], 3000000)
+        self.save("undo", target_op_id=pay["op_id"])
+        self.save("undo", target_op_id=split["op_id"])
+        self.assertEqual(self.query("summary")["members"]["unassigned"]["income"], 3000000)

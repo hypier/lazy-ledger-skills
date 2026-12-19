@@ -2,7 +2,7 @@
 from copy import deepcopy
 
 from test_sqlite_core import LedgerCase
-from ledger_core import backup, db, write
+from ledger_core import db, write
 from ledger_core.adapters.commands import parse_request
 
 
@@ -12,16 +12,6 @@ WX = "交易时间,交易对方,商品,收/支,金额(元),支付方式,当前�
 
 
 class ImportReview(LedgerCase):
-    def reopen_backup(self):
-        revision = db.revision(self.conn)
-        path = self.root / f"restored-{revision}.db"
-        source = backup.backup(self.conn, self.backups)
-        self.conn.close()
-        self.assertEqual(backup.restore(source, path), revision)
-        self.path = path
-        self.conn = db.connect(path)
-        self.addCleanup(self.conn.close)
-
     def parse(self, text, provider="bank", account="H", issuer="I"):
         options = dict(account_id=account) if account else {}
         if provider in ("bank", "credit"):
@@ -79,7 +69,6 @@ class ImportReview(LedgerCase):
         other = self.parse(BANK + "2032-01-01,同名转出,100,,003,H,K\n")
         for n, (a, b) in enumerate(((out, inc), (inc, out))):
             first = self.save(f"first{n}", "import", **a)["rows"][0]["id"]
-            self.reopen_backup()
             trial = self.preview("second", "import", **b)
             self.assertEqual(self.code(trial), "likely_duplicate")
             self.assertEqual(trial["conflicts"][0]["candidates"], [first])
@@ -90,7 +79,6 @@ class ImportReview(LedgerCase):
             self.assertFalse(any(receipt["balance_delta"].values()))
             refs = receipt["rows"][0]["refs"]
             self.assertEqual(sorted(r["ref"] for r in refs if r["namespace"] == "bank/I"), ["001", "002"])
-            self.reopen_backup()
             for packet in (out, inc):
                 replay = self.preview("again", "import", **packet)
                 self.assertEqual(replay["dispositions"][0]["status"], "existing")
@@ -103,7 +91,6 @@ class ImportReview(LedgerCase):
             self.undo(f"pair{n}")
             self.assertEqual(self.code(self.preview("unpaired", "import", **b)), "likely_duplicate")
             self.undo(f"first{n}")
-        self.roundtrip()
 
     def test_opposite_sides_can_be_marked_distinct_in_one_batch(self):
         packet = self.parse(BANK + "2032-01-01,同名转出,100,,001,H,K\n"
@@ -121,7 +108,6 @@ class ImportReview(LedgerCase):
         credit = self.save("credit", "import", **inc)
         self.assertEqual(credit["transfer_sides"], [["bank/I", "001", "income"]])
         self.assertFalse(any(credit["balance_delta"].values()))
-        self.reopen_backup()
         self.assertEqual(self.preview("separate", "import", **other)["dispositions"][0]["status"], "new")
         self.undo("credit")
         self.assertEqual(self.code(self.preview("unpaired", "import", **other)), "likely_duplicate")
@@ -151,7 +137,6 @@ class ImportReview(LedgerCase):
         self.assertEqual(saved["stats_delta"]["expense"], 600)
         self.assertEqual([r["merchant"] for r in saved["rows"]], ["甲店", "乙店"])
         self.assertEqual([r["refs"] for r in saved["locators"]], [["001"], ["001"]])
-        self.reopen_backup()
         replay = self.save("same", "import", **packet)
         self.assertEqual([r["status"] for r in replay["dispositions"]], ["existing", "existing"])
         self.assertEqual(self.view("transactions")["total"], 2)
@@ -173,7 +158,6 @@ class ImportReview(LedgerCase):
         packet = self.parse(raw, "wechat")
         self.initial(dict(historical_deletions=[dict(deleted_id="old", provider="wechat", transaction_id="W01",
                                                       file_hash=packet["file_hash"], row=2)]))
-        self.reopen_backup()
         for p in (packet, self.parse(raw + "\n", "wechat")):
             r = self.preview("old", "import", **p)
             self.assertEqual(self.code(r), "deleted_match")
@@ -196,7 +180,6 @@ class ImportReview(LedgerCase):
         self.initial(dict(coverage=dict(historical_deletions=2),
                           historical_deletions=[dict(deleted_id="old", provider="wechat", transaction_id="W01",
                                                      file_hash="a"*64, row=2)]))
-        self.reopen_backup()
         purchase = dict(kind="expense", occurred_at="2032-02-03", amount="9", account_id="H")
         manual = self.direct("manual", items=[purchase])
         self.assertNotIn("historical_deletions_unverified", manual)

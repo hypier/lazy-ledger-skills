@@ -1,7 +1,7 @@
 """Exercise a temporary, extracted distribution without checkout imports or installation.
 
-Only fixed UI, guided writes, projections, report JSON and SQLite backup interchange
-are portable. Legacy profiles, plugins, proposals, Git history, schema extensions,
+Exercise the fixed UI, guided writes, projections and JSON reports.
+Legacy profiles, plugins, proposals, Git history, schema extensions,
 generative HTML and migration tools are outside this runtime.
 """
 import hashlib
@@ -97,12 +97,6 @@ class InstalledSkillTest(ScratchCase):
         self.assertEqual(self.sql("SELECT fixed_cents FROM merchant_rules"), [{"fixed_cents": 300}])
         self.reject(self.request("record", purchase("1"), purchase(None)), "invalid_amount")
         self.assertEqual(self.query()["total"], 3)
-        target = self.root / "restored.sqlite"
-        self.assertFalse((self.root / "backups").exists())
-        name = self.cli("backup")["backup"]
-        self.cli("restore", "--stdin", db=target, stdin=(self.root / "backups" / name).read_bytes())
-        self.assertEqual(self.query(db=target), self.query())
-        self.assertTrue(self.write(request, db=target)["replayed"])
         for old in ("proposal", "extension", "metadata-migrate", "schema", "history", "record",
                     "bill", "report", "request", "context", "import-tsv", "checkup", "group", "month-check"):
             with self.subTest(command=old):

@@ -1,25 +1,12 @@
-"""Cross-check imported evidence against the independent review and audit paths."""
-import datetime
+"""Verify cash direction, statement evidence and identity across repeated imports."""
 import json
-import unittest
 
 from sqlite_entry_case import LedgerCase, account, purchase as expense
-from ledger_audit import audit
-from ledger_insight import find_duplicate_suspected
 from ledger_core import match
-from ledger_core.domain.metrics import summarize
-from ledger_core.domain.model import empty_ledger
-from ledger_core.services import analysis, findings
-from ledger_core.services.inspections import build_review_queue, doctor_report
 
 
 BANK = "交易日期,摘要,支出金额,收入金额,余额,流水号\n"
 WECHAT = "交易时间,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号\n"
-
-
-def purchase(identity, **extra):
-    return {"id": identity, "type": "expense", "amount": 28, "merchant": "饭馆",
-            "category": "餐饮", "occurred_at": "2026-10-01", **extra}
 
 
 class ReconciliationTest(LedgerCase):
@@ -92,7 +79,7 @@ class ReconciliationTest(LedgerCase):
         self.assertEqual(receipt["balance_delta"], {"B": -2300})
         self.assertEqual(self.query("summary")["totals"]["expense"], 2300)
 
-    def test_distinct_wechat_orders_agree_across_all_checks(self):
+    def test_distinct_wechat_orders_survive_reimport(self):
         data = self.statement(WECHAT.strip() + ",category\n"
                               "2026-10-01 12:00:00,饭馆,午饭,支出,28,零钱,支付成功,wx1,餐饮\n"
                               "2026-10-01 12:01:00,饭馆,午饭,支出,28,零钱,支付成功,wx2,餐饮\n", "wechat", "W")
@@ -101,23 +88,8 @@ class ReconciliationTest(LedgerCase):
         self.assertEqual([d["status"] for d in again["dispositions"]], ["existing", "existing"])
         self.assertEqual(self.query("summary")["count"], 2)
         self.assertEqual(self.query("summary")["totals"]["expense"], 5600)
-        # Keep the independent evidence checks on the actual imported orders.
-        ledger = empty_ledger()
-        batch, = self.sql("SELECT committed_us FROM operations WHERE action='import' ORDER BY revision LIMIT 1")
-        created = datetime.datetime.fromtimestamp(batch["committed_us"] / 1e6, datetime.timezone.utc).isoformat()
-        book, = self.sql("SELECT currency FROM meta")
-        for saved in self.query()["rows"]:
-            wx, = [r for r in saved["refs"] if r["namespace"] == "wechat"]
-            ledger["transactions"].append(dict(id=saved["id"], type=saved["kind"], amount=saved["cents"] / 100,
-                                               occurred_at=saved["day"], merchant=saved["merchant"],
-                                               created_at=created, updated_at=created, currency=book["currency"],
-                                               source=saved["source"], category=saved["category"],
-                                               wechat_transaction_id=wx["ref"]))
-        self.assertCountEqual([r["wechat_transaction_id"] for r in ledger["transactions"]], ["wx1", "wx2"])
-        self.assertTrue(audit(ledger)["ok"])
-        self.assertTrue(doctor_report(ledger)["ok"], doctor_report(ledger))
-        self.assertFalse(find_duplicate_suspected(ledger["transactions"], datetime.date(2026, 10, 2)))
-        self.assertNotIn("duplicate_suspected", {r["code"] for r in build_review_queue(ledger)})
+        self.assertCountEqual([ref["ref"] for row in self.query()["rows"] for ref in row["refs"]
+                               if ref["namespace"] == "wechat"], ["wx1", "wx2"])
 
     def test_explicit_link_fills_missing_account_without_overwriting_conflicts(self):
         wx = WECHAT + "2026-10-01,饭馆,午饭,支出,28,,支付成功,wx1\n"
@@ -205,67 +177,45 @@ class ReconciliationTest(LedgerCase):
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.query()["total"], 2)
 
+    def test_bank_ambiguous_signed_row_and_unconfirmed_image_do_not_write(self):
+        raw = "交易日期,支出金额,收入金额\n2026-10-01,12,100\n".encode()
+        issue = self.cli("parse", "--provider", "bank", "--issuer", "I", "--format", "csv", "--stdin",
+                         stdin=raw, code=2)
+        self.assertEqual(issue["conflicts"], [{"code": "invalid_amount", "row": 2}])
+        source = self.root / "image.tsv"
+        source.write_text("occurred_at\tamount\ttype\tsource\n2026-10-01\t12\texpense\timage\n")
+        issue = self.cli("parse", "--provider", "normalized", "--format", "tsv", "--stdin",
+                         stdin=source.read_bytes(), code=2)
+        self.assertEqual(issue["conflicts"], [{"code": "confirmation_required", "row": 2}])
+        confirmed = match.parse_statement(source, provider="normalized", options=dict(confirmed_image=True))
+        preview = self.write(self.request("import", **confirmed))
+        self.assertEqual(preview["rows"][0]["cents"], 1200)
+        self.assertEqual(self.query()["rows"], [])
 
-class EvidenceTest(unittest.TestCase):
-    def test_reading_all_refund_findings_does_not_modify_prior_decisions(self):
-        ledger = empty_ledger()
-        ledger["transactions"] = [purchase(str(i), type="refund") for i in range(11)]
-        ledger["review_queue"] = [{"key": "gone", "status": "open"}]
-        self.assertEqual(len(analysis.unmatched_refunds(ledger["transactions"], ledger["transactions"])), 8)
-        issues = build_review_queue(ledger)
-        self.assertEqual(sum(i["code"] == "unmatched_refund" for i in issues), 11)
-        self.assertEqual(ledger["review_queue"], [{"key": "gone", "status": "open"}])
+    def test_legacy_entry_replays_without_duplicate_or_losing_evidence(self):
+        raw = ("occurred_at\tamount\ttype\tnote\texcluded_from_totals\n"
+               "2026-10-01\t12\texpense\tkeep\ttrue\n").encode()
+        plan = self.parse(raw)
+        self.assertEqual(plan["items"][0]["excluded_from_totals"], 1)
+        plan["items"][0]["allocations"] = [dict(part="1", kind="neutral", cents=1200)]
+        self.assertEqual(self.save("import", **plan)["dispositions"][0]["status"], "new")
+        self.assertEqual(self.save("import", **plan)["dispositions"][0]["status"], "existing")
+        row, = self.query()["rows"]
+        self.assertEqual((row["excluded_from_totals"], row["note"]), (1, "keep"))
+        self.assertEqual(row["refs"], [dict(namespace="row/" + plan["file_hash"], ref="2")])
+        self.assertEqual(self.query("summary")["totals"]["expense"], 0)
 
-    def test_automatic_refund_links_still_require_one_candidate_within_tolerance(self):
-        for values, matched in [([100], True), ([100, 100], False), ([96], True), ([95], False), ([106], False)]:
-            expenses = [purchase(str(i), amount=value) for i, value in enumerate(values)]
-            refund = purchase("refund", type="refund", amount=100)
-            with self.subTest(values=values):
-                self.assertEqual(bool(analysis.unmatched_refunds(expenses, [refund])), not matched)
-                self.assertEqual(bool(analysis.link_unmatched_refunds({}, expenses, [refund])), matched)
-                self.assertEqual(refund.get("related_transaction_id"), "0" if matched else None)
-
-    def test_legacy_and_nested_refs_agree_even_when_financial_values_conflict(self):
-        ledger = empty_ledger()
-        ledger["transactions"] = [
-            purchase("a", alipay_transaction_id="p1"),
-            purchase("b", amount=50, sources=[{"provider": "alipay", "transaction_id": "p1"}]),
-        ]
-        self.assertEqual(audit(ledger)["duplicate_source_reference_count"], 1)
-        self.assertIn("likely_duplicate", {i["code"] for i in doctor_report(ledger)["issues"]})
-        self.assertIn("source_conflict", {i["code"] for i in build_review_queue(ledger)})
-
-    def test_different_providers_cannot_disprove_a_duplicate(self):
-        ledger = empty_ledger()
-        ledger["transactions"] = [purchase("a", bank_statement_ref="b1"), purchase("b", credit_statement_ref="c1")]
-        self.assertEqual(audit(ledger)["cross_source_candidate_count"], 1)
-        self.assertIn("likely_duplicate", {i["code"] for i in doctor_report(ledger)["issues"]})
-
-    def test_only_matching_confirmed_categories_quiet_old_scores(self):
-        ledger = empty_ledger()
-        for evidence, should_warn in [
-            ({"kind": "user", "value": "餐饮"}, False),
-            ({"kind": "user", "value": "其他"}, True),
-            ({"kind": "correction", "value": "餐饮", "evidence": {"user_confirmed": True}}, False),
-            ({"kind": "correction", "value": "餐饮", "evidence": {"reason": "automatic"}}, True),
-        ]:
-            with self.subTest(evidence=evidence):
-                ledger["transactions"] = [purchase("a", confidence=0.6, field_evidence={"category": evidence})]
-                self.assertEqual("low_confidence" in {i["code"] for i in build_review_queue(ledger)}, should_warn)
-                self.assertEqual(bool(summarize(ledger["transactions"])["needs_review"]), should_warn)
-
-    def test_summary_respects_a_deliberate_other_category(self):
-        confirmed = purchase("a", category="其他", field_evidence={"category": {"kind": "user", "value": "其他"}})
-        unknown = purchase("b", category="其他")
-        self.assertEqual([r["id"] for r in summarize([confirmed, unknown])["needs_review"]], ["b"])
-
-    def test_existing_transfer_warning_respects_resolution_and_reopens_on_new_evidence(self):
-        ledger = empty_ledger()
-        ledger["transactions"] = [purchase("a", note="信用卡还款")]
-        item = next(i for i in build_review_queue(ledger) if i["code"] == "credit_repayment")
-        ledger["review_queue"] = [findings.transition(item, "dismissed")]
-        self.assertFalse(build_review_queue(ledger))
-        ledger["transactions"][0]["amount"] = 150
-        self.assertIn("credit_repayment", {i["code"] for i in build_review_queue(ledger)})
-        ledger["transactions"][0]["excluded_from_totals"] = True
-        self.assertFalse(build_review_queue(ledger))
+    def test_refunded_order_needs_review_and_refund_is_not_income(self):
+        raw = WECHAT + "2026-10-01 12:00:00,商店,商品,支出,28,零钱,退款成功,wx1\n"
+        error = self.statement(raw, "wechat", code=2)
+        self.assertEqual(error["conflicts"], [{"code": "confirmation_required", "row": 2}])
+        self.assertEqual(self.query()["rows"], [])
+        raw = ("支付宝交易记录\n交易号,交易创建时间,交易对方,商品名称,金额（元）,收/支,交易状态\n"
+               "a1,2026-10-01 12:00:00,商店,退货,12,收入,退款成功\n")
+        plan = self.statement(raw, "alipay")
+        self.save("import", **plan)
+        row, = self.query()["rows"]
+        self.assertEqual(row["kind"], "refund")
+        self.assertIn(dict(namespace="alipay", ref="a1"), row["refs"])
+        self.assertIn(dict(namespace="row/" + plan["file_hash"], ref="3"), row["refs"])
+        self.assertEqual(self.query("summary")["totals"]["income"], 0)

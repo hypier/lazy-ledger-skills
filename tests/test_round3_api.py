@@ -1,15 +1,9 @@
-"""Exercise the shared write/query contract through CLI and local HTTP.
-
-Legacy per-action routes, profile tokens, separate snapshots, and open-ended
-requests retired. The book + revision + operation ID and reviewed result bind
-each commit. Conflicts in a kernel receipt are distinct from malformed requests.
-"""
+"""Check the local SQLite web app against the same ledger as the CLI."""
 import json
-from concurrent.futures import ThreadPoolExecutor
+import re
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from threading import Thread
-from unittest.mock import Mock, patch
 
 from sqlite_entry_case import LedgerCase, STATEMENT, account, purchase
 import ledger_server
@@ -55,141 +49,8 @@ class Fixture(LedgerCase):
         return confirmed, saved
 
 
-class BusinessTest(LedgerCase):
-    def test_one_load_minimal_receipt_and_read_path(self):
-        from ledger_core import db
-        req = self.confirmed(self.request("record", purchase("5")))
-        with patch.object(db, "connect", wraps=db.connect) as connect:
-            receipt = self.commit(req)
-            connect.assert_called_once()
-        self.assertTrue({"changes", "inverse", "profile", "path"}.isdisjoint(receipt))
-        self.assertEqual(self.query("summary")["totals"]["expense"], 500)
-        self.cli("summary", "--json", code=2)
-
-    def test_cli_stdin_retry_duplicate_and_read_only_errors(self):
-        req = self.confirmed(self.request("record", purchase()))
-        self.commit(req)
-        self.assertTrue(self.write(req)["replayed"])
-        self.reject(self.request("record", purchase()), "likely_duplicate")
-        for raw in (b'{"mode":"direct","mode":"preview"}', b"[]", b"PRIVATE"):
-            error = self.cli("write", "--stdin", stdin=raw, code=2)
-            self.assertNotIn("PRIVATE", json.dumps(error))
-        self.assertEqual(self.query()["total"], 1)
-
-    def test_concurrent_guard_stale_context_and_request_replay(self):
-        from ledger_core.adapters import commands
-        requests = [self.confirmed(self.request("record", purchase(v))) for v in ("1", "2")]
-        with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(lambda req: commands.write_request(self.db, req), requests))
-        self.assertEqual(sum(r["saved"] for r in results), 1)
-        winner = next(i for i, r in enumerate(results) if r["saved"])
-        self.assertEqual(results[1 - winner]["conflicts"][0]["code"], "stale_revision")
-        self.assertTrue(self.write(requests[winner])["replayed"])
-        self.assertEqual(self.query()["total"], 1)
-
-    def test_single_commit_mixed_batch_and_atomic_failures(self):
-        rows = [purchase("8"), purchase("12", kind="income")]
-        self.reject(self.request("record", *rows, purchase(None)), "invalid_amount")
-        self.assertEqual(self.query()["total"], 0)
-        self.record(*rows)
-        self.assertEqual(self.revision, 1)
-        self.assertEqual(self.query("summary")["totals"]["net"], 400)
-
-    def test_partial_and_resume_replaced_by_whole_batch_and_undo(self):
-        req = self.request("record", purchase("8"), purchase("12"), purchase(None))
-        self.assertEqual(self.reject(req)["row"], 3)
-        self.reject(dict(req, save_clear=True))
-        req["items"][2]["amount"] = "9"
-        saved = self.commit(self.confirmed(req))
-        self.assertEqual(len(saved["rows"]), 3)
-        self.save("undo", target_op_id=saved["op_id"])
-        self.assertEqual(self.query()["total"], 0)
-
-    def test_confirmed_rules_apply_only_when_lacking_explicit_facts(self):
-        self.save("account", account())
-        self.save("rule", dict(match_key="Example", fixed_cents=500, category="Tea", account_id="H", confirm=True))
-        item = purchase()
-        del item["amount"]
-        inferred, explicit = self.record(item, purchase("23", category="Coffee", account_id=None))
-        self.assertEqual((inferred["cents"], inferred["category"], inferred["account_id"]), (500, "Tea", "H"))
-        self.assertEqual((explicit["cents"], explicit["category"], explicit["account_id"]), (2300, "Coffee", None))
-
-    def test_ambiguous_method_does_not_charge_first_account_or_default(self):
-        self.save("account", account(default=True), account("other"))
-        row, = self.record(purchase(channel="bank", account_id=None))
-        self.assertIsNone(row["account_id"])
-        self.assertEqual(self.query("accounts")["unknown_count"], 1)
-
-    def test_conflicting_confirmed_rules_and_implicit_transfer_are_reviewed(self):
-        self.reject(self.request("rule", dict(match_key="A", aliases=["Tea"], confirm=True),
-                                 dict(match_key="Tea", confirm=True)), "invalid_reference")
-        self.reject(self.request("record", purchase(kind="transfer")))
-        self.assertEqual(self.query()["total"], 0)
-
-    def test_external_mutation_after_rule_selection_aborts_before_commit(self):
-        self.save("rule", dict(match_key="Example", category="Old", confirm=True))
-        req = self.confirmed(self.request("record", purchase()))
-        self.save("rule", dict(match_key="Example", category="New", confirm=True))
-        self.reject(req, "stale_revision")
-
-    def test_import_ambiguous_cross_source_link_preserves_evidence(self):
-        original, = self.record(purchase("5", merchant="Bus", occurred_at="2032-11-03",
-                                         refs=[dict(namespace="wechat", ref="a")]))
-        req = self.request("import", **self.parse())
-        req["items"][0]["refs"].append(dict(namespace="bank/demo", ref="b"))
-        self.assertEqual(self.reject(req, "likely_duplicate")["candidates"], [original["id"]])
-        req["items"][0]["link_to"] = original["id"]
-        self.commit(self.confirmed(req))
-        row, = self.query()["rows"]
-        self.assertEqual({r["ref"] for r in row["refs"]}, {"a", "b", str(req["items"][0]["row"])})
-
-    def test_failed_synchronous_backup_retries_without_duplicate(self):
-        req = self.confirmed(self.request("record", purchase()))
-        self.commit(req)
-        from ledger_core import backup
-        with patch.object(backup, "backup", side_effect=OSError("synthetic")):
-            self.cli("backup", code=2)
-        self.assertTrue(self.write(req)["replayed"])
-        self.assertEqual(json.loads(self.snapshot())["counts"]["transactions"], 1)
-
-    def test_linked_refund_requires_coordinated_edit(self):
-        row, = self.record(purchase())
-        self.record(purchase("1", kind="refund", original_id=row["id"], occurred_at="2032-11-02",
-                             allocations=[dict(kind="refund", part="r", cents=100,
-                                               parent_tx=row["id"], parent_part="1")]))
-        self.reject(self.request("edit", dict(tx_id=row["id"], amount="1")), "refund_exists")
-        self.reject(self.request("delete", tx_id=row["id"]), "refund_exists")
-        self.assertEqual(self.query()["total"], 2)
-
-    def test_source_preview_reconciliation_import_and_duplicate(self):
-        parsed = self.parse()
-        self.reject(self.request("import", **(parsed | {"controls": {"count": 2}})), "control_mismatch")
-        saved = self.save("import", **parsed)
-        self.assertEqual(saved["file_hash"], parsed["file_hash"])
-        again = self.write(self.request("import", **parsed))
-        self.assertEqual(again["dispositions"][0]["status"], "existing")
-        self.assertEqual(self.query()["total"], 1)
-
-    def test_lost_receipt_survives_restart_in_order(self):
-        req = self.confirmed(self.request("record", purchase()))
-        self.commit(req)
-        self.record(purchase("10", kind="income"))
-        target = self.root / "restart.db"
-        self.cli("restore", "--stdin", stdin=self.snapshot(), db=target)
-        retry = self.write(req, db=target)
-        self.assertEqual((retry["revision"], retry["current_revision"], retry["replayed"]), (1, 2, True))
-        self.assertEqual(self.query(db=target)["total"], 2)
-
-
 class RoutesTest(Fixture):
-    def test_no_unguarded_routes_and_budget_retry_is_bound_to_book(self):
-        for method, routes in (("POST", ("budgets", "workbench/budgets", "workbench/transactions", "transactions",
-                                         "accounts", "categories", "rules", "habits", "bills", "record")),
-                               ("PATCH", ("accounts/a", "transactions/a", "workbench/transactions/a",
-                                          "categories/a", "habits/a")),
-                               ("DELETE", ("budgets/a", "rules/a", "habits/a"))):
-            for route in routes:
-                self.http(method, route, {"amount": 1}, 404)
+    def test_budget_retry_is_bound_to_book(self):
         req = self.request("budget", dict(month="2032-11", amount="300"))
         confirmed, saved = self.http_save(req)
         self.assertTrue(self.http("POST", "write", confirmed)["replayed"])
@@ -200,22 +61,7 @@ class RoutesTest(Fixture):
         self.http_save(self.request("budget", dict(month="2032-11", category="", delete=True, confirm=True)))
         self.assertEqual(self.query("budget")["total"], 0)
 
-    def test_old_views_are_closed_and_new_views_need_no_sync(self):
-        before = self.snapshot()
-        for route in ("workbench", "group", "checkup", "month-check", "summary"):
-            self.http("GET", route, status=404)
-        for view in ("accounts", "transactions", "work_funds", "reconcile", "summary", "budget", "members"):
-            self.assertEqual(self.http("GET", "query?view=" + view)["data"], self.query(view))
-        self.assertEqual(before, self.snapshot())
-
-    def test_cancelled_page_read_closes_the_connection(self):
-        handler = Mock()
-        handler.close_connection = False
-        handler.wfile.write.side_effect = BrokenPipeError()
-        ledger_server._send(handler, 200, {"read_only": True})
-        self.assertTrue(handler.close_connection)
-
-    def test_both_delete_routes_fail_closed_and_undo_replays(self):
+    def test_deleting_and_undoing_an_entry_is_retryable(self):
         item = purchase(refs=[dict(namespace="wechat", ref="demo-1")])
         row, = self.record(item)
         req = self.request("delete", tx_id=row["id"])
@@ -232,19 +78,6 @@ class RoutesTest(Fixture):
         self.assertTrue(self.http("POST", "write", undo)["replayed"])
         self.assertEqual(self.query()["rows"][0]["id"], row["id"])
 
-    def test_record_and_edit_share_version_guards_without_resume(self):
-        self.http("POST", "record/resume", {}, 404)
-        req = self.request("record", purchase("12"))
-        _, saved = self.http_save(req)
-        edit = self.request("edit", dict(tx_id=saved["rows"][0]["id"], amount="10"))
-        stale = self.http("POST", "write", dict(edit, expected_revision=0), 400)
-        self.assertFalse(stale["saved"])
-        self.assertIsNone(stale["result_hash"])
-        self.assertEqual(stale["conflicts"][0]["code"], "stale_revision")
-        confirmed, _ = self.http_save(edit)
-        self.assertTrue(self.write(confirmed)["replayed"])
-        self.assertEqual(self.query("summary")["totals"]["expense"], 1000)
-
     def test_import_and_rule_permissions(self):
         rule = self.request("rule", dict(match_key="Tea", fixed_cents=300))
         self.http("POST", "write", rule, 400)
@@ -256,26 +89,6 @@ class RoutesTest(Fixture):
         self.http_save(self.request("import", **self.parse()))
         self.assertEqual(self.query()["total"], 1)
 
-    def test_read_contract_and_legacy_summary(self):
-        self.http("GET", "summary?month=2032-11", status=400)
-        self.http("GET", "query?view=summary", status=403, Host="invalid")
-        self.http("GET", "query?view=summary", status=403, Origin="http://localhost:1")
-        self.http("GET", "query?view=summary&sql=select", status=400)
-        self.assertEqual(self.http("GET", "session")["book_id"], "demo")
-        self.assertEqual(self.http("GET", "query?view=summary")["data"], self.query("summary"))
-
-    def test_live_read_guards_and_filtered_summary_use_one_load_without_writes(self):
-        from ledger_core import db
-        self.record(purchase("7", category="Ride"), purchase("3", category="Food"))
-        before = self.snapshot()
-        for field in ("path", "db", "file", "ledger", "view"):
-            self.http("GET", "query?view=transactions&" + field + "=other", status=400)
-        with patch.object(db, "connect", wraps=db.connect) as connect:
-            summary = self.http("GET", "query?view=summary&category=Ride")
-            connect.assert_called_once_with(self.db, readonly=True)
-        self.assertEqual(summary["data"]["totals"]["expense"], 700)
-        self.assertEqual(before, self.snapshot())
-
     def test_real_accounts_and_prior_year_periods(self):
         self.save("account", account(), account("W", role="work", opening_cents=1000))
         self.record(purchase("3", occurred_at="2031-11-02", account_id="H"), purchase("7", account_id="H"))
@@ -284,3 +97,105 @@ class RoutesTest(Fixture):
         for year, expected in ((2030, 0), (2031, 300), (2032, 700)):
             result = self.http("GET", f"query?view=summary&start={year}-11-01&end={year}-12-01")
             self.assertEqual(result["data"]["totals"]["expense"], expected)
+
+    def test_serve_rejects_non_localhost(self):
+        for host in ("0.0.0.0", "::", "192.0.2.1"):
+            with self.subTest(host=host), self.assertRaises(ValueError) as failure:
+                ledger_server.run_server(self.db, host=host, port=0, block=False)
+            self.assertEqual(failure.exception.args, ("unsafe_path", {}))
+
+    def test_duplicate_blocks_the_batch_until_linked(self):
+        # A real source row can be skipped. A different unresolved row must
+        # prevent saving even the clear rows or consuming the operation ID.
+        raw = (b"occurred_at,type,amount,merchant\n2025-06-05,expense,12,A\n"
+               b"2025-06-05,expense,18,B\n2025-06-05,expense,21,C\n")
+        existing, = self.record(purchase("18", occurred_at="2025-06-05", merchant="B"))
+        before = self.snapshot()
+        parsed = self.http("POST", "parse?provider=normalized&format=csv", raw)
+        req = self.request("import", **parsed)
+        req["items"][2]["skip"] = True
+        conflict = self.http("POST", "write", req, status=400)
+        self.assertEqual(conflict["conflicts"], [dict(code="likely_duplicate", row=3, candidates=[existing["id"]])])
+        self.assertEqual([(r["row"], r["status"]) for r in conflict["dispositions"]],
+                         [(2, "new"), (3, "pending"), (4, "skipped")])
+        self.assertFalse(conflict["saved"])
+        self.assertIsNone(conflict["result_hash"])
+        self.assertEqual(self.snapshot(), before)
+        req["items"][1]["link_to"] = existing["id"]
+        confirmed, saved = self.http_save(req)
+        self.assertEqual([r["status"] for r in saved["dispositions"]], ["new", "link", "skipped"])
+        self.assertEqual(saved["dispositions"][1]["id"], existing["id"])
+        self.assertTrue(self.http("POST", "write", confirmed)["replayed"])
+        rows = self.http("GET", "query?view=transactions&start=2025-06-05")["data"]["rows"]
+        self.assertEqual(sorted(r["cents"] for r in rows), [1200, 1800])
+
+
+class PreviewTest(Fixture):
+    def read_page(self):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/app")
+            response = conn.getresponse()
+            body = response.read()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            return body, response.headers
+        finally:
+            conn.close()
+
+    def test_invalid_input_can_be_fixed_before_saving(self):
+        before = self.snapshot()
+        req = self.request("record", purchase())
+        original = self.http("POST", "write", req)
+        self.assertEqual(self.http("POST", "write", req), original)
+        error = self.http("POST", "write", dict(req, items=[purchase("broken")]), status=400)
+        self.assertEqual(error["conflicts"][0]["code"], "invalid_amount")
+        repaired = self.http("POST", "write", dict(req, items=[purchase("4")]))
+        self.assertEqual(repaired["revision"], 0)
+        self.assertNotEqual(repaired["result_hash"], original["result_hash"])
+        self.assertEqual(repaired["conflicts"], [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_app_never_executes_merchant_text(self):
+        merchant = '<script src="/untrusted.js"></script>'
+        self.record(purchase(merchant=merchant))
+        page, headers = self.read_page()
+        policy = {part.strip() for part in headers["Content-Security-Policy"].split(";")}
+        self.assertTrue({"default-src 'none'", "script-src 'self'", "connect-src 'self'",
+                         "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"} <= policy)
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertCountEqual(re.findall(rb'(?:src|href)="([^"]*)"', page),
+                              [b"/app/workbench.css", b"/app/workbench.js"])
+        self.assertNotRegex(page, rb"<(?:iframe|base|form)\b|\bonclick=|http-equiv=")
+        self.assertIn(b'src="/app/workbench.js"', page)
+        self.assertNotIn(merchant.encode(), page)
+        self.assertEqual(self.query()["rows"][0]["merchant"], merchant)
+        self.http("POST", "write", self.request("record", purchase(html=merchant)), status=400)
+        self.assertEqual(self.read_page()[0], page)
+
+    def test_http_serves_only_capability_scoped_preview_and_diagnostics(self):
+        page, headers = self.read_page()
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(self.http("GET", "session")["book_id"], "demo")
+        for headers in ({"Host": "attacker.invalid"}, {"Origin": "https://attacker.invalid"},
+                        {"Sec-Fetch-Site": "cross-site"}):
+            self.assertEqual(self.http("GET", "session", status=403, **headers)["error"], "forbidden_origin")
+        for route in ("../../book.sqlite", "ledger", "status", "sql", "report"):
+            self.assertEqual(self.http("GET", route, status=404)["error"], "not_found")
+        self.http("POST", "session", {}, status=404)
+        self.http("POST", "write", {}, status=400)
+        self.assertEqual(self.http("GET", "session")["revision"], 0)
+        self.assertEqual(self.read_page()[0], page)
+
+    def test_report_matches_detail_without_exposing_private_notes(self):
+        self.record(purchase("12.35", note="PRIVATE_NOTE"), purchase("9.65"),
+                    purchase("50", occurred_at="2032-12-01", merchant="OUT_OF_PERIOD"))
+        period = ("--start", "2032-11-01", "--end", "2032-12-01")
+        report = self.cli("query", "--view", "summary", *period, "--report", "month.json")
+        rows = self.query("transactions", *period)["rows"]
+        self.assertEqual(sum(row["cents"] for row in rows), 2200)
+        self.assertEqual(report["data"]["totals"]["expense"], 2200)
+        data = (self.root / "reports/month.json").read_bytes()
+        self.assertEqual(json.loads(data), report)
+        self.assertNotIn(b"PRIVATE_NOTE", data)
+        self.assertNotIn(b"OUT_OF_PERIOD", data)

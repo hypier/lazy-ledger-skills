@@ -106,16 +106,15 @@ class NativeMigration(unittest.TestCase):
     def update(self):
         self.seal["snapshot"]["ledger_sha256"] = save(self.path, self.book)
 
-    def cli(self, check=False, *extra):
-        action = "check_v2.py" if check else "migrate_v2.py"
+    def cli(self, *extra):
         options = self.options()
-        command = [sys.executable, "-IB", ROOT / "tools" / action, "--ledger", self.path, "--sha256",
+        command = [sys.executable, "-IB", ROOT / "tools/migrate_v2.py", "--ledger", self.path, "--sha256",
                    digest(self.path), "--manifest", self.manifest, "--manifest-sha256",
                    options["manifest_sha256"], *extra]
-        if "--preflight" not in extra:
-            command.extend(["--database", self.db])
-        if check or "--preflight" in extra:
+        if "--preflight" in extra:
             command.extend(["--scratch", self.root])
+        else:
+            command.extend(["--database", self.db])
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertNotIn(str(self.root), result.stdout + result.stderr)
         self.assertNotIn("SECRET", result.stdout + result.stderr)
@@ -123,6 +122,15 @@ class NativeMigration(unittest.TestCase):
         value = json.loads(result.stdout)
         self.assertEqual(result.returncode, 0 if value["ok"] else 1)
         return value
+
+    def inspect_migration(self):
+        expected = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        check_v2.inspect(self.db, expected)
+
+    def migrate_and_check(self):
+        result = self.cli()
+        self.assertTrue(result["ok"], result)
+        self.inspect_migration()
 
     def reject(self, check, **options):
         if not options:
@@ -132,7 +140,7 @@ class NativeMigration(unittest.TestCase):
                 func(self.path, digest(self.path), target, **options)
         self.assertFalse(list(self.root.glob("candidate.db*")))
 
-    def test_native_oracle_cli_and_roundtrip(self):
+    def test_native_oracle_and_repeat_migration(self):
         def source_files():
             return {p: (digest(p), p.stat().st_mtime_ns) for p in [self.path, *self.folder.rglob("*")] if p.is_file()}
 
@@ -156,8 +164,11 @@ class NativeMigration(unittest.TestCase):
         migrated = self.cli()
         self.assertTrue(migrated["ok"], migrated)
         self.assertEqual(migrated["counts"]["transactions"], 5)
-        self.assertEqual(self.cli(True), dict(ok=True, migrations=2, roundtrip=True, rows=5,
-                                              months=2, controls=2, parts=7))
+        result, tables = check_v2.inspect(self.db, expected)
+        self.assertEqual(result, dict(rows=5, months=2, controls=2, parts=7))
+        repeat = self.root / "repeat.db"
+        migrate_v2.migrate(self.path, digest(self.path), repeat, **self.options())
+        self.assertEqual(check_v2.inspect(repeat, expected)[1], tables)
         self.assertEqual(source_files(), original)
 
     def test_native_preflight_empty_ledger_and_no_discovery(self):
@@ -175,15 +186,15 @@ class NativeMigration(unittest.TestCase):
                                                for a in book["accounts"]},
                                       members={}, member_ids={}, work_sources={}, rows={})
         self.assertFalse({"operations", "changes", "format"} & book.keys())
-        ready = self.cli(False, "--preflight")
+        ready = self.cli("--preflight")
         self.assertTrue(ready["ok"], ready)
         self.assertEqual(ready["counts"]["accounts"], 5)
         self.assertEqual(ready["coverage"]["transactions"], 0)
         self.assertFalse(self.db.exists())
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
         self.seal["snapshot"]["ledger_id"] = "SECRET"
-        self.assertEqual(self.cli(True)["check"], "source_identity")
+        with self.assertRaisesRegex(Rejected, "source_identity"):
+            self.inspect_migration()
 
     def test_unconfirmed_work_account_preserves_original_position(self):
         self.book["accounts"][1].pop("role")
@@ -194,8 +205,7 @@ class NativeMigration(unittest.TestCase):
         self.assertEqual(want["receipt"]["original_v2"]["available"], 8291)
         self.assertEqual(want["receipt"]["corrections"]["role:W"], ["household", "work"])
         self.assertEqual(want["statements"]["final"]["owned"], 10608)
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def test_old_observation_scopes_order_and_unresolved_times(self):
         observation = self.book["imports"][2]
@@ -228,9 +238,8 @@ class NativeMigration(unittest.TestCase):
         (self.folder / "runtime.json").unlink()
         self.book["changes"] = []
         self.update()
-        self.assertTrue(self.cli(False, "--preflight")["ok"])
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.assertTrue(self.cli("--preflight")["ok"])
+        self.migrate_and_check()
         self.assertFalse((self.folder / "user-profile.md").exists())
         self.assertFalse((self.folder / "runtime.json").exists())
 
@@ -240,7 +249,7 @@ class NativeMigration(unittest.TestCase):
         self.book["imports"].pop(0)
         self.facts["observations"] = {"2:1": {"confirmed_cash_balance": ["H"]}}
         self.update()
-        ready = self.cli(False, "--preflight")
+        ready = self.cli("--preflight")
         self.assertTrue(ready["ok"], ready)
         self.assertEqual(ready["coverage"]["unbatched_rows"], 1)
         want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
@@ -263,8 +272,7 @@ class NativeMigration(unittest.TestCase):
         self.assertEqual(want["parts"]["receipt", "a"].member, "one")
         self.assertIsNone(want["cash"]["refund"]["original_id"])
         self.assertEqual(want["statements"]["all"]["totals"]["refund"], 25)
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def test_optional_secondary_file_proves_strong_reference_only(self):
         primary = self.book["transactions"][0]
@@ -277,8 +285,7 @@ class NativeMigration(unittest.TestCase):
         self.assertEqual(want["refs"]["bank/issuer2", "aux"], "sale")
         self.assertEqual(len(want["receipt"]["supplementary"]), 2)
         self.assertFalse(any(ns == "row/" + "b" * 64 for ns, _ in want["refs"]))
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def test_declared_file_identity_and_line_stay_mandatory(self):
         sale = self.book["transactions"][0]
@@ -339,7 +346,7 @@ class NativeMigration(unittest.TestCase):
         for provider in ("wechat", "alipay"):
             csv = self.fees(provider)
             self.db = self.root / (provider + ".db")
-            ready = self.cli(False, "--preflight")
+            ready = self.cli("--preflight")
             self.assertTrue(ready["ok"], ready)
             self.assertEqual(ready["coverage"]["derived_fees"], 1)
             expected = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
@@ -351,8 +358,7 @@ class NativeMigration(unittest.TestCase):
             self.assertEqual(receipt["derived_fees"][0]["derived_ref"], provider + ":A001:fee")
             self.assertEqual(expected["refs"]["row/" + digest(csv), "2"], "move")
             self.assertNotIn("fee", expected["refs"].values())
-            self.assertTrue(self.cli()["ok"])
-            self.assertTrue(self.cli(True)["ok"])
+            self.migrate_and_check()
             parsed = match.parse_statement(csv, provider=provider, options={"account_id": "H", "to_account_id": "K"})
             with closing(db.connect(self.db)) as conn:
                 for attempt in ("replay", "retry"):
@@ -403,7 +409,7 @@ class NativeMigration(unittest.TestCase):
         evidence["amount"]["value"] = "3.17"
         evidence["type"]["value"] = "支出"
         self.update()
-        self.assertTrue(self.cli(False, "--preflight")["ok"])
+        self.assertTrue(self.cli("--preflight")["ok"])
         for amount in ("3.16", "3.171", True, "NaN", "Infinity"):
             evidence["amount"]["value"] = amount
             self.update()
@@ -421,8 +427,7 @@ class NativeMigration(unittest.TestCase):
         self.facts["amount_formats"] = {source["file_hash"]: fmt}
         self.reject("statement_sign")
         fmt["negative"] = "expense"
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def test_account_labels_do_not_assign_an_owner_from_transactions(self):
         self.fees("wechat")
@@ -444,8 +449,7 @@ class NativeMigration(unittest.TestCase):
         want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
         self.assertEqual(want["accounts"]["H"]["owner_id"], "M")
         self.assertEqual(want["parts"]["fee", "main"].member, "X")
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def test_two_verified_corrections_preserve_original_and_final_amounts(self):
         sale = self.book["transactions"][0]
@@ -490,8 +494,7 @@ class NativeMigration(unittest.TestCase):
             self.reject("correction_")
             self.book["changes"] = deepcopy(whole)
         self.shards(list(reversed(whole)))
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def legacy_link(self):
         """The fee-free imported platform debit already absorbed an older card record."""
@@ -540,9 +543,8 @@ class NativeMigration(unittest.TestCase):
         self.assertEqual(want["cash"]["sale"]["cents"], 317)
         self.assertNotIn("card", want["cash"])
         self.assertEqual(want["refs"]["credit/issuer1", "0001"], "sale")
-        self.assertTrue(self.cli(False, "--preflight")["ok"])
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.assertTrue(self.cli("--preflight")["ok"])
+        self.migrate_and_check()
         path = self.root / "replay.csv"
         path.write_text(CARD.replace("3.17", "3.18"))
         parsed = match.parse_statement(path, provider="credit", options=dict(account_id="H", issuer="issuer1"))
@@ -615,7 +617,7 @@ class NativeMigration(unittest.TestCase):
 
     def test_batch_deletion_maps_each_original_source_exactly_once(self):
         self.shards(self.batch_links())
-        ready = self.cli(False, "--preflight")
+        ready = self.cli("--preflight")
         self.assertTrue(ready["ok"], ready)
         want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
         receipt = want["receipt"]
@@ -629,8 +631,7 @@ class NativeMigration(unittest.TestCase):
         self.assertEqual(want["refs"]["credit/issuer1", "2"], "sale2")
         self.assertNotIn(("row/" + "3"*64, "2"), want["refs"])
         self.assertNotIn("card3", receipt["id_map"])
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def test_historical_deletion_blocks_original_and_confirmed_issuer_reexport(self):
         events = self.batch_links()
@@ -641,8 +642,7 @@ class NativeMigration(unittest.TestCase):
         self.shards(events)
         self.facts["issuer_domains"]["card3"] = {"credit": "issuer1"}
         migrate_v2.migrate(self.path, digest(self.path), self.db, **self.options())
-        result = check_v2.verify(self.path, digest(self.path), self.db, self.root, **self.options())
-        self.assertTrue(result["ok"])
+        self.inspect_migration()
         path = self.root / "repeat.csv"
         with closing(db.connect(self.db, readonly=True)) as conn:
             for raw, issuer, blocked in ((original, "issuer2", True), (original + b"\n", "issuer1", True),
@@ -690,7 +690,7 @@ class NativeMigration(unittest.TestCase):
         self.facts["issuer_domains"]["card3"] = {"bank": "issuer2", "credit": "issuer1"}
         self.shards(events)
         migrate_v2.migrate(self.path, digest(self.path), self.db, **self.options())
-        self.assertTrue(check_v2.verify(self.path, digest(self.path), self.db, self.root, **self.options())["ok"])
+        self.inspect_migration()
         path = self.root / "repeat.csv"
         with closing(db.connect(self.db, readonly=True)) as conn:
             receipt = json.loads(conn.execute("SELECT receipt FROM operations WHERE action='init'").fetchone()[0])
@@ -786,12 +786,11 @@ class NativeMigration(unittest.TestCase):
         self.reject("fee_principal|source_id")
         del bank["raw"]["流水号"]
         seal()
-        self.assertTrue(self.cli(False, "--preflight")["ok"])
+        self.assertTrue(self.cli("--preflight")["ok"])
         want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
         self.assertEqual(want["cash"]["fee"]["cents"], 3)
         self.assertEqual(want["refs"]["bank/issuer1", "B01"], "move")
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def test_ledger_correction_to_exact_original_time_and_former_account(self):
         sale = self.book["transactions"][0]
@@ -828,8 +827,7 @@ class NativeMigration(unittest.TestCase):
         self.assertEqual(want["cash"]["sale"]["account_id"], "H")
         self.assertEqual(want["cash"]["sale"]["precision"], 3)
         self.assertEqual(want["cash"]["sale"]["at_us"] % 1000000, 125000)
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def test_materials_identity_digest_and_redaction(self):
         snapshot = self.seal["snapshot"]
@@ -932,8 +930,7 @@ class NativeMigration(unittest.TestCase):
         self.reject("statement_origin")
         first["dispositions"][0]["state"] = "new"
         self.update()
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def test_reconstruction_never_invents_dispositions_or_directions(self):
         first, second, _ = self.book["imports"]
@@ -941,7 +938,7 @@ class NativeMigration(unittest.TestCase):
         second["reconciliation"][0].pop("source_type")
         self.book["transactions"][1]["sources"][0].pop("raw")
         self.update()
-        error = self.cli(False, "--preflight")
+        error = self.cli("--preflight")
         self.assertEqual(error["checks"], {"statement_dispositions": 1, "statement_evidence": 1})
         self.assertEqual(error["coverage"]["complete"], 0)
         self.assertEqual(error["coverage"]["batches"], 2)
@@ -966,8 +963,7 @@ class NativeMigration(unittest.TestCase):
         want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
         self.assertEqual(want["cash"]["refund"]["original_id"], "sale")
         self.assertEqual(want["cash"]["sale"]["account_id"], "H")
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
 
     def test_unmapped_old_baseline_and_candidate_drift(self):
         original = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
@@ -982,7 +978,8 @@ class NativeMigration(unittest.TestCase):
             self.assertTrue(self.cli()["ok"])
             with closing(sqlite3.connect(self.db)) as conn, conn:
                 conn.executescript(drift)
-            self.assertEqual(self.cli(True)["code"], "control_mismatch")
+            with self.assertRaisesRegex(Rejected, "control_mismatch"):
+                check_v2.inspect(self.db, full)
 
     def test_original_platform_precision_and_protected_conflicts(self):
         sale = self.book["transactions"][0]
@@ -1024,8 +1021,7 @@ class NativeMigration(unittest.TestCase):
             coverage={"min": "2032-02-07", "max": "2032-02-07"}, reconciliation=[
                 dict(line=2, source_id="any", amount=8.5, day="2032-02-07", type="expense", state="new")]))
         self.update()
-        self.assertTrue(self.cli()["ok"])
-        self.assertTrue(self.cli(True)["ok"])
+        self.migrate_and_check()
         parsed = match.parse_statement(path, provider="normalized", options={"account_id": "H"})
         with closing(db.connect(self.db)) as conn:
             before = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]

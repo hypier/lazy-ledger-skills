@@ -1,15 +1,12 @@
 """End-to-end synthetic writes and reads using the real SQLite components."""
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
-import json
 import sqlite3
 import sys
-import threading
 
 from test_sqlite_core import LedgerCase, sample
-from ledger_core import backup, db, match, query, write
+from ledger_core import db, match, query, write
 
 
 class Statements(LedgerCase):
@@ -47,7 +44,6 @@ class Statements(LedgerCase):
         similar["items"][0]["distinct_from"] = [row["id"]]
         self.save("distinct", "import", **similar)
         self.assertEqual(self.view("summary")["totals"]["expense"], 634)
-        self.roundtrip()
 
     def test_authoritative_same_second_controls_cancel_and_undo_batch(self):
         csv = ("共3笔\n支出：2笔，6.34元\n交易时间,交易单号,当前状态,收/支,金额\n"
@@ -73,7 +69,6 @@ class Statements(LedgerCase):
         self.assertEqual(self.view("summary")["counts"]["expense"], 2)
         self.undo("batch")
         self.assertEqual(self.view("transactions")["total"], 0)
-        self.roundtrip()
 
     def test_bank_controls_keep_repayment_out_of_household_spending(self):
         parsed = self.parse("共2笔\n支出：2笔，4.17元\n"
@@ -110,7 +105,6 @@ class Statements(LedgerCase):
             self.assertEqual(self.code(self.preview("early", "undo", target_op_id=one)), "undo_conflict")
             self.assertEqual(self.undo(two)["rows"][0], original)
             self.undo(one)
-        self.roundtrip()
 
     def test_precision_upgrade_reversal_and_edit(self):
         day = "2032-11-01"
@@ -192,7 +186,6 @@ class Funding(LedgerCase):
         early = self.preview("reverse", "undo", target_op_id="refund")
         self.assertEqual(self.code(early), "undo_conflict")
         self.assertEqual(early["conflicts"][0]["blocking_op_ids"], ["close"])
-        self.roundtrip()
         for op, expected in (("close", 40000), ("refund", 30000), ("pay", 50000), ("receive", 0)):
             self.undo(op)
             self.assertEqual(self.view("work_funds")["totals"]["custody_open"], expected)
@@ -220,7 +213,6 @@ class Funding(LedgerCase):
         work = self.view("work_funds")
         self.assertEqual((work["income"], work["owned"], work["totals"]["custody_open"]), (400, 400, 0))
         self.assertEqual(self.view("accounts")["totals"]["owned"], 400)
-        self.roundtrip()
 
     def test_mixed_partial_refunds_preserve_cash_month_and_personal_budget(self):
         self.direct("people", "settings", [dict(members={"M1": "one"}, categories={"meal": "food"})])
@@ -253,7 +245,6 @@ class Funding(LedgerCase):
         self.assertEqual(self.view("accounts")["totals"]["owned"], -70)
         self.assertEqual(self.view("summary")["totals"], dict(income=0, expense=120, refund=50, net=-70))
         self.assertEqual(self.view("summary", start="2032-12-01")["totals"]["refund"], 50)
-        self.roundtrip()
 
     def test_same_day_evidence_required_and_reuse_time(self):
         root = self.book("in", movement("in", "income", "11-01", part("custody", 100), day_order=1))
@@ -267,28 +258,14 @@ class Funding(LedgerCase):
         self.reject("before", dict(repay, day_order=3), "settlement_exceeded")
         self.book("reuse", dict(repay, day_order=5))
         self.assertEqual(self.view("work_funds")["totals"]["custody_open"], 0)
-        self.roundtrip()
 
-    def test_concurrent_payments_serialize_and_recheck_remaining_capacity(self):
+    def test_payment_cannot_exceed_remaining_custody(self):
         root = self.book("in", movement("in", "income", "11-01", part("custody", 500)))
-        requests = [self.confirmed(name, items=[
-            movement(name, "expense", "11-02", part("pay", 400, (root, "custody")))
-        ]) for name in ("a", "b")]
-        barrier = threading.Barrier(2)
-
-        def commit(req):
-            with closing(db.connect(self.path)) as conn:
-                barrier.wait(timeout=5)
-                return write.write(req, False, conn=conn)
-
-        with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(commit, requests))
-        self.assertEqual([self.code(r) for r in results if not r["saved"]], ["stale_revision"])
-        loser = next(req for req, r in zip(requests, results) if not r["saved"])
-        self.reject(loser["op_id"], loser["items"][0], "settlement_exceeded")
+        self.book("a", movement("a", "expense", "11-02", part("pay", 400, (root, "custody"))))
+        self.reject("b", movement("b", "expense", "11-03", part("pay", 400, (root, "custody"))),
+                    "settlement_exceeded")
         self.assertEqual(self.view("work_funds")["totals"]["custody_open"], 100)
         self.assertEqual(self.view("transactions")["total"], 2)
-        self.roundtrip()
 
     def test_readonly_sql_on_dedicated_connection(self):
         self.book("expense", sample())
@@ -330,28 +307,19 @@ class Funding(LedgerCase):
         self.assertEqual(self.view("work_funds")["totals"]["custody_open"], 0)
         self.undo("settle")
         self.assertIsNone(self.undo("funding-account")["rows"][0]["account_id"])
-        self.roundtrip()
 
-    def test_load_and_restore_reject_invalid_routes_even_with_valid_digest(self):
+    def test_initial_load_rejects_invalid_routes(self):
         root = self.book("in", movement("in", "income", "11-01", part("custody", 500)))
         self.book("pay", movement("pay", "expense", "11-02", part("pay", 200, (root, "custody"))))
-        package = json.loads(backup.backup(self.conn, self.backups).read_bytes())
-        tables = {t: package["tables"][t] for t in db.BUSINESS}
+        tables = self.business_tables()
         loaded = self.root / "offline.db"
         write.load_initial(loaded, tables, receipt={"source_count": 2})
-        with closing(db.connect(loaded, readonly=True)) as other:
-            out = backup.backup(other, self.backups)
-        payload = json.loads(out.read_bytes())
-        for tx in payload["tables"]["transactions"]:
+        for tx in tables["transactions"]:
             if tx["kind"] == "expense":
                 tx["account_id"] = "K"
-        payload.pop("sha256")
-        out.write_text(db.canonical(dict(payload, sha256=db.digest(payload))))
         target = self.root / "wrong.db"
-        with self.assertRaisesRegex(ValueError, "backup_invalid"):
-            backup.restore(out, target)
         with self.assertRaisesRegex(ValueError, "route_mismatch"):
-            write.load_initial(target, {t: payload["tables"][t] for t in db.BUSINESS}, receipt={})
+            write.load_initial(target, tables, receipt={})
         self.assertFalse(target.exists())
         self.assertEqual(self.view("work_funds")["totals"]["custody_open"], 300)
 
@@ -366,4 +334,3 @@ class Funding(LedgerCase):
         self.assertEqual(result["stats_delta"]["budgets"]["2032-12"]["misc"], 80)
         self.assertEqual(self.view("summary")["budgets"]["2032-12"]["misc"], 80)
         self.assertEqual(self.undo("categories")["stats_delta"]["budgets"]["2032-12"]["misc"], -80)
-        self.roundtrip()

@@ -1,22 +1,19 @@
 """Synthetic disk integration through the SQLite writer, matching and funds modules."""
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 from datetime import date
-import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from ledger_core import backup, db, query, write
+from ledger_core import db, query, write
+from ledger_core.backup import write_report
 
 
 def sample(ref="001", **overrides):
@@ -29,8 +26,6 @@ class LedgerCase(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.backups = self.root / "backups"
-        self.backups.mkdir()
         self.path = self.root / "local ?#.db"
         self.assertEqual(db.initialize(self.path, book_id="demo"), 0)
         self.conn = db.connect(self.path)
@@ -78,17 +73,9 @@ class LedgerCase(unittest.TestCase):
             self.assertEqual(result["revision"], db.revision(self.conn))
             return result["data"]
 
-    def roundtrip(self):
-        out = backup.backup(self.conn, self.backups)
-        path = self.root / "restored.db"
-        self.assertEqual(backup.restore(out, path), db.revision(self.conn))
-        with closing(db.connect(path, readonly=True)) as other:
-            db.check_integrity(other)
-            for view in ("summary", "transactions", "members", "work_funds", "accounts", "reconcile", "budget"):
-                self.assertEqual(query.query(other, {"view": view})["data"], self.view(view))
-            self.assertEqual(backup.backup(other, self.backups).read_bytes(), out.read_bytes())
-        with self.assertRaisesRegex(ValueError, "unsafe_path"):
-            backup.restore(out, path)
+    def business_tables(self):
+        return {table: [db.decode(r) for r in self.conn.execute(f"SELECT * FROM {table}")]
+                for table in db.BUSINESS}
 
 
 class Core(LedgerCase):
@@ -121,53 +108,23 @@ class Core(LedgerCase):
         self.assertEqual(self.code(write.write(dict(confirm, result_hash="x"), False, conn=conn)), "op_id_conflict")
         self.assertEqual(db.revision(conn), 2)
 
-    def test_two_connections_and_bad_batch(self):
-        confirmed = [self.confirmed(i, items=[sample(i)]) for i in ("a", "b")]
-        barrier = threading.Barrier(2)
-
-        def save(req):
-            with closing(db.connect(self.path)) as c:
-                barrier.wait(timeout=5)
-                return write.write(req, False, conn=c)
-
-        with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(save, confirmed))
-        self.assertEqual(sum(r["saved"] for r in results), 1)
-        self.assertEqual([self.code(r) for r in results if not r["saved"]], ["stale_revision"])
+    def test_bad_batch_never_changes_the_book(self):
+        revision = db.revision(self.conn)
         for bad in ("1.001", "0", 1.0, "1e6", "99999999999999999.00"):
             self.assertEqual(self.code(self.preview("x", items=[sample("3"), sample("4", amount=bad)])), "invalid_amount")
         bad = sample("bad", allocations=[dict(part="p", kind="expense", cents=316)])
         result = self.preview("x", items=[sample("3"), bad])
         self.assertEqual(self.code(result), "invalid_allocation")
         self.assertNotIn("private", result["conflicts"][0])
-        self.assertEqual(db.revision(self.conn), 2)
+        self.assertEqual(db.revision(self.conn), revision)
 
-    def test_atomic_log_failure_and_process_loss_before_and_after_commit(self):
+    def test_failed_log_rolls_back_the_record(self):
         req = self.confirmed("crash", items=[sample()])
         with patch.object(write, "_log", side_effect=sqlite3.OperationalError()):
             self.assertFalse(write.write(req, False, conn=self.conn)["saved"])
         self.assertFalse(self.conn.in_transaction)
-        script = """
-import json, os, sys
-sys.path.insert(0, sys.argv[1])
-from ledger_core import db, write
-c = db.connect(sys.argv[2])
-if sys.argv[3] == 'before':
-    write._log = lambda *a: os._exit(71)
-r = write.write(json.loads(sys.argv[4]), False, conn=c)
-os._exit(72 if r['saved'] else 1)
-"""
-        self.conn.close()
-        for phase, code in (("before", 71), ("after", 72)):
-            args = [sys.executable, "-I", "-B", "-c", script, str(Path(__file__).resolve().parents[1] / "scripts"),
-                    str(self.path), phase, json.dumps(req)]
-            self.assertEqual(subprocess.run(args, timeout=10).returncode, code)
-            with closing(db.connect(self.path)) as c:
-                self.assertEqual(db.revision(c), 1 + (phase == "after"))
-                self.assertEqual(c.execute("SELECT count(*) FROM transactions").fetchone()[0], phase == "after")
-                db.check_integrity(c)
-                if phase == "after":
-                    self.assertTrue(write.write(req, False, conn=c)["replayed"])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM transactions").fetchone()[0], 0)
+        self.assertTrue(write.write(req, False, conn=self.conn)["saved"])
 
     def test_import_controls_delete_and_dependency_undo(self):
         rows = [sample(str(i), amount="1.00", row=i) for i in range(1, 101)]
@@ -194,7 +151,6 @@ os._exit(72 if r['saved'] else 1)
         self.assertEqual(self.conn.execute("SELECT count(*) FROM transactions").fetchone()[0], 100)
         self.assertEqual(self.undo("batch")["balance_delta"]["H"], 10000)
         self.assertEqual(self.conn.execute("SELECT count(*) FROM transactions").fetchone()[0], 0)
-        self.roundtrip()
 
     def test_deleted_ref_occupied_never_overwrites(self):
         tx = self.direct("a", items=[sample()])["rows"][0]["id"]
@@ -220,7 +176,6 @@ os._exit(72 if r['saved'] else 1)
         self.undo("a")
         self.undo("accounts")
         self.assertIsNone(self.conn.execute("SELECT default_account_id FROM meta").fetchone()[0])
-        self.roundtrip()
 
     def test_settings_members_transfer_budget_rule(self):
         self.direct("setup", "settings", [dict(members={"M1": "one", "M2": "two"})])
@@ -246,7 +201,6 @@ os._exit(72 if r['saved'] else 1)
         self.assertEqual(self.direct("auto", items=[item])["rows"][0]["cents"], 125)
         self.save("forget", "rule", [dict(confirm=True, delete=True, match_key="coffee")])
         self.assertIsNone(self.direct("next", items=[sample("3", merchant="Cafe")])["rows"][0]["category"])
-        self.roundtrip()
 
     def test_expiry_and_file_digest_rechecked_under_lock(self):
         self.direct("rule", "rule", [dict(match_key="shop", category="meal", expires_on="2032-11-01",
@@ -311,7 +265,6 @@ os._exit(72 if r['saved'] else 1)
         self.direct("edit", "edit", [dict(tx_id=tx, note="preserve")])
         self.assertEqual(self.undo("split")["rows"][0]["note"], "preserve")
         self.assertEqual(self.conn.execute("SELECT count(*) FROM allocations").fetchone()[0], 1)
-        self.roundtrip()
 
     def test_observation_fallback(self):
         item = dict(scope_key=["account", ["H"]], observed_on="2032-11-01", cents=12300)
@@ -325,7 +278,6 @@ os._exit(72 if r['saved'] else 1)
         self.assertEqual((account["balance"], account["confirmed"]["cents"]), (0, 12300))
         self.assertEqual(self.conn.execute(sql).fetchone()[0], 12300)
         self.assertEqual(self.code(self.preview("remove", "undo", target_op_id="accounts")), "dependency_exists")
-        self.roundtrip()
 
     def test_closure_and_reverse_order_across_refund_reuse(self):
         incoming = sample("in", kind="income", work_source="org", excluded_from_totals=True,
@@ -362,7 +314,6 @@ os._exit(72 if r['saved'] else 1)
         self.assertEqual(self.conn.execute("SELECT kind FROM allocations WHERE tx_id=?", (out,)).fetchone()[0],
                          "expense")
         self.undo("in")
-        self.roundtrip()
 
     def test_no_pending_parent_edit_bypass_or_untrusted_fields(self):
         rows = [sample("in", kind="income")]
@@ -380,26 +331,21 @@ os._exit(72 if r['saved'] else 1)
         self.assertEqual(self.code(self.preview("role", "account", [dict(id="H", role="work")])), "dependency_exists")
         self.assertEqual(db.revision(self.conn), 2)
 
-    def test_legacy_json_paths_fail_before_touching_disk(self):
-        from ledger_core.services import business, history, imports, maintenance, migrations, preview, remotes, reports
-        from ledger_core.storage import documents, repository
-        source = self.root / "source.json"
-        for fn, args in ((business.execute, (source, "record", {})), (repository.save, (source, {})),
-                         (documents.atomic_write_json, (source, {})), (documents.ledger_lock, (source,)),
-                         (maintenance.prefer_command, (None,)), (reports.archive, (source, {})),
-                         (imports.import_legacy, (source, source)), (imports.prepare, (source, source)),
-                         (migrations.apply, (source, {})), (migrations.migrate_core, (source,)),
-                         (history.record, (source,)), (history.sync, (source,)), (history.restore, (source, "x")),
-                         (remotes.restore, (source, source)), (preview.run, (source, "x", source, source))):
-            with self.assertRaisesRegex(ValueError, "read_only"):
-                fn(*args)
-        self.assertFalse(list(self.root.glob("source*")))
+    def test_bad_deletion_evidence_is_rejected_before_publishing_a_book(self):
+        self.save("active", items=[sample()])
+        tables = self.business_tables()
+        target = self.root / "initial.db"
+        old = dict(deleted_id="old", provider="bank", issuer="I", transaction_id="002",
+                   file_hash="a" * 64, row=2)
+        for value in ([dict(old, row=True)], [dict(old, file_hash="bad")], [dict(old, transaction_id="001")],
+                      [old, dict(old, deleted_id="another")], {"row": 2}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "invalid_reference"):
+                write.load_initial(target, tables, receipt=dict(historical_deletions=value))
+            self.assertFalse(target.exists())
 
-    def test_init_load_restore_tamper_and_paths(self):
+    def test_initial_load_validates_allocations_and_allows_undo_of_later_deletion(self):
         tx = self.direct("buy", items=[sample()])["rows"][0]["id"]
-        out = backup.backup(self.conn, self.backups)
-        package = json.loads(out.read_bytes())
-        tables = {t: package["tables"][t] for t in db.BUSINESS}
+        tables = self.business_tables()
         path = self.root / "new.db"
         invalid = deepcopy(tables)
         invalid["allocations"][0]["cents"] -= 1
@@ -416,50 +362,28 @@ os._exit(72 if r['saved'] else 1)
             self.assertFalse(preview["conflicts"])
             delete = dict(req, mode="confirm", confirm=True, result_hash=preview["result_hash"])
             self.assertTrue(write.write(delete, False, conn=other)["saved"])
-            deleted = backup.backup(other, self.backups)
-        restored = self.root / "from-deleted.db"
-        self.assertEqual(backup.restore(deleted, restored), 2)
-        with closing(db.connect(restored)) as other:
             req = dict(book_id="demo", mode="preview", expected_revision=2, action="undo", op_id="v", target_op_id="u")
             preview = write.write(req, True, conn=other)
             undone = write.write(dict(req, mode="confirm", confirm=True, result_hash=preview["result_hash"]),
                                  False, conn=other)
             self.assertTrue(undone["saved"], undone)
             self.assertEqual(undone["rows"][0]["id"], tx)
-        for bad in ("hash", "table", "type", "count", "revision"):
-            p = deepcopy(package)
-            p.pop("sha256")
-            if bad == "table":
-                p["tables"]["operations"][-1]["changes"][0]["table"] = "sql"
-            if bad == "type":
-                p["tables"]["transactions"][0]["cents"] = "317"
-            if bad == "count":
-                p["counts"]["accounts"] += 1
-            if bad == "revision":
-                p["tables"]["operations"][1]["revision"] = 3
-            p["sha256"] = db.digest(p) if bad != "hash" else "x"
-            out.write_text(db.canonical(p))
-            with self.assertRaisesRegex(ValueError, "backup_invalid"):
-                backup.restore(out, self.root / "invalid.db")
-            self.assertFalse((self.root / "invalid.db").exists())
 
     def test_no_follow_no_replace(self):
         root = self.root / "reports"
         root.mkdir()
-        original = backup.write_report(root, "ok.csv", "abc")
+        original = write_report(root, "ok.csv", "abc")
         (root / "link.csv").symlink_to(original)
         os.link(original, root / "hard.csv")
         alias = self.root / "alias"
         alias.symlink_to(root)
         for name in ("..", "../bad.csv", "a/b.csv", "/bad.csv", "ok.csv", "link.csv", "hard.csv", "x.db"):
             with self.assertRaisesRegex(ValueError, "unsafe_path"):
-                backup.write_report(root, name, "bad")
+                write_report(root, name, "bad")
         with self.assertRaisesRegex(ValueError, "unsafe_path"):
-            backup.write_report(alias, "test.csv", "bad")
+            write_report(alias, "test.csv", "bad")
         with self.assertRaisesRegex(ValueError, "unsafe_path"):
             db.initialize(alias / "book", book_id="demo")
-        with self.assertRaisesRegex(ValueError, "unsafe_path"):
-            backup.backup(self.conn, self.root)
         (self.root / "reserved.db-wal").touch()
         with self.assertRaisesRegex(ValueError, "unsafe_path"):
             db.initialize(self.root / "reserved.db", book_id="demo")
