@@ -59,8 +59,10 @@ export function parseStatement(file, provider, options) {
   return request('parse?' + new URLSearchParams({ provider, format }), { file, options });
 }
 
-export function previewRequest({ book_id, revision }, payload) {
-  return { ...payload, book_id, expected_revision: revision, op_id: crypto.randomUUID(), mode: 'preview', dry_run: true };
+// The kernel derives candidate IDs from the operation ID and the row position.
+// A decision within this batch needs a fresh preview with those same IDs.
+export function previewRequest({ book_id, revision }, payload, opId = crypto.randomUUID()) {
+  return { ...payload, book_id, expected_revision: revision, op_id: opId, mode: 'preview', dry_run: true };
 }
 
 export function confirmation(preview, receipt) {
@@ -83,20 +85,45 @@ export async function write(body) {
   return receipt;
 }
 
+export function duplicateOptions(action) {
+  const link = action === 'record' || action === 'import';
+  return { link, distinct: link || action === 'edit' };
+}
+
+export function missingTransfer(payload, conflict, accounts = []) {
+  if (payload.action !== 'import' || conflict.code !== 'route_mismatch' || !Number.isInteger(conflict.row)) return null;
+  const item = payload.items.find(i => i.row === conflict.row);
+  if (item?.kind !== 'transfer' || item.skip || item.source_cancelled || !!item.account_id === !!item.to_account_id) return null;
+  const active = accounts.filter(a => !a.archived);
+  const known = active.find(a => a.id === (item.account_id || item.to_account_id));
+  if (!known) return null;
+  const field = item.account_id ? 'to_account_id' : 'account_id';
+  return { item, field, known, choices: active.filter(a => a.id !== known.id) };
+}
+
 // Bind each decision to exactly one source row. No blanket duplicate override.
-export function decide(payload, conflict, decision) {
+export function decide(payload, conflict, decision, accounts) {
   const copy = structuredClone(payload);
+  if (conflict.code === 'route_mismatch') {
+    const transfer = missingTransfer(copy, conflict, accounts);
+    if (!transfer?.choices.some(a => a.id === decision?.accountId)) throw error('invalid_reference');
+    transfer.item[transfer.field] = decision.accountId;
+    return copy;
+  }
   const item = conflict.row == null
     ? copy.items?.length === 1 && copy.items[0]
     : copy.action === 'import' ? copy.items?.find(i => i.row === conflict.row)
       : copy.items?.[conflict.row - 1];
   if (!item) throw error('invalid_request');
+  const { link, distinct } = duplicateOptions(copy.action);
+  const previous = item.distinct_from || [];
   delete item.link_to;
   delete item.distinct_from;
   delete item.skip;
   if (decision === 'skip' && copy.action === 'import') item.skip = true;
-  else if (decision === 'distinct' && conflict.candidates?.length) item.distinct_from = [...conflict.candidates];
-  else if (conflict.candidates?.includes(decision)) item.link_to = decision;
+  else if (distinct && decision === 'distinct' && conflict.candidates?.length) {
+    item.distinct_from = [...new Set([...previous, ...conflict.candidates])];
+  } else if (link && conflict.candidates?.includes(decision)) item.link_to = decision;
   else throw error('invalid_reference');
   return copy;
 }

@@ -10,7 +10,7 @@ function Members() {
     {Object.entries({ ...metrics, net: '结余' }).map(([basis, title]) =>
       <Section key={basis} title={'成员' + title}>
         {Object.entries(data.members).map(([id, member]) => <button key={id} type="button" className="ls-pair"
-          onClick={() => open({ member: id, ...(basis === 'net' ? {} : { basis }) })}>
+          onClick={() => open({ member: id, basis })}>
           <span>{hidden ? '成员' : ({ untagged: '未标注', unassigned: '未分配' })[id] || id}</span>
           <strong>{money(member[basis] == null ? null : member[basis] / 100)}</strong>
         </button>)}

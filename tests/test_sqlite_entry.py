@@ -342,6 +342,22 @@ class Entry(unittest.TestCase):
         self.assertEqual(replay["rows"], result["rows"])
         return result
 
+    def test_report_drilldown_uses_recognition_day_in_both_adapters(self):
+        self.seed("later", "record", dict(ITEM, category="lunch", allocations=[
+            dict(kind="expense", part="1", cents=317, recognized_on="2032-12-01")]))
+        self.assertEqual(self.http(path="/api/session", method="GET")["last_day"], "2032-12-01")
+        start = "/api/query?view=transactions&start=2032-12-01"
+        self.assertEqual(self.http(path=start, method="GET")["data"]["total"], 0)
+        result = self.http(path=start + "&basis=expense&exact_category=lunch", method="GET")
+        self.assertEqual(result, self.cli(["query", "--view", "transactions", "--start", "2032-12-01",
+                                           "--basis", "expense", "--exact-category", "lunch"], b""))
+        row, = result["data"]["rows"]
+        self.assertEqual((row["day"], row["report_days"], row["report_cents"]), ("2032-11-02", ["2032-12-01"], 317))
+        data = self.http(path="/api/query?view=summary", method="GET")["data"]
+        self.assertEqual(list(data["daily"]), ["2032-12-01"])
+        self.assertEqual(data["daily"]["2032-12-01"]["totals"], data["totals"])
+        self.assertEqual(data["daily"]["2032-12-01"]["counts"], data["counts"])
+
     def test_correction_with_frontend_before_image(self):
         root = self.seed("in", "record", movement("in", "income", "11-01",
                          dict(part("custody", 500), part="a"), dict(part("custody", 300), part="b")))
@@ -432,9 +448,10 @@ class Entry(unittest.TestCase):
                 self.start_book()
 
     def browser_case(self, runner, width, script):
+        self.seed("categories", "settings", dict(categories={"Lunch": "Food"}))
         base = dict(occurred_at=self.today, date_only=True, account_id="H",
                     excluded_from_totals=True, work_source="external")
-        root = self.seed("hold", "record", dict(base, day_order=1, kind="income", amount="5.01", allocations=[
+        root = self.seed("hold", "record", dict(base, day_order=1, kind="income", category="Salary", amount="5.01", allocations=[
             dict(kind="custody", part="hold", cents=500), dict(kind="earned", part="income", cents=1)]))
         paid = self.seed("pay", "record", dict(base, day_order=2, kind="expense", amount="2.00", allocations=[
             dict(kind="pay", part="pay1", cents=200, parent_tx=root["id"], parent_part="hold")]))
@@ -444,13 +461,14 @@ class Entry(unittest.TestCase):
         self.seed("deduct", "record", dict(base, day_order=4, kind="expense", amount="0.70",
             allocations=[dict(kind="deduct", part="cut", cents=70, member_id="M1")]))
         self.seed("target", "record", dict(ITEM, occurred_at=self.today + "T12:00:00+08:00",
-                                           date_only=False, merchant="target"))
+                                           date_only=False, merchant="target", category="Lunch"))
         rev = self.revision()
         subprocess.run([str(runner), self.origin + "/app", str(width), str(script)], check=True, timeout=40)
         with closing(db.connect(self.db, readonly=True)) as conn:
             ops = list(conn.execute("SELECT * FROM operations WHERE revision>? ORDER BY revision", (rev,)))
             self.assertEqual([o["action"] for o in ops], [
-                "record", "record", "link", "edit", "delete", "undo", "import", "reconcile", "settings", "budget", "record", "budget",
+                "record", "record", "link", "edit", "delete", "undo", "import", "reconcile", "settings", "budget",
+                "record", "record", "split", "edit", "import", "budget",
             ])
             self.assertEqual(ops[4]["op_id"], ops[5]["undo_of"])
             receipts = [json.loads(o["receipt"]) for o in ops]
@@ -465,6 +483,12 @@ class Entry(unittest.TestCase):
             self.assertEqual(receipts[6]["controls"]["expense_cents"], 317)
             self.assertEqual(receipts[7]["rows"][0]["scope_key"], ["account", ["H"]])
             self.assertEqual(receipts[10]["rows"][0]["allocations"][0]["kind"], "pay_refund")
+            part, = receipts[12]["rows"][0]["allocations"]
+            self.assertEqual((part["recognized_on"], part["member_id"], part["cents"]), (self.today, "M1", 799))
+            self.assertEqual(receipts[13]["rows"][0], dict(receipts[12]["rows"][0], channel="offline",
+                                                           account_id=None, note=None))
+            self.assertEqual(receipts[14]["balance_delta"], {"H": -50000, "K": 54500})
+            self.assertEqual((receipts[14]["stats_delta"]["income"], receipts[14]["stats_delta"]["refund"]), (0, 4500))
             self.assertTrue(all(r["saved"] and not r["conflicts"] for r in receipts))
             self.assertEqual(conn.execute("SELECT count(*) FROM source_refs WHERE namespace='credit/issuer1'").fetchone()[0], 1)
 

@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
-import { messages, previewRequest, confirmation, decide, parseStatement, write } from '../../workbench-api.mjs';
-import { formPayload, decimal, labels, importOptions } from './fields.mjs';
+import { messages, previewRequest, confirmation, decide, duplicateOptions, missingTransfer, parseStatement, write } from '../../workbench-api.mjs';
+import { configSummary, formPayload, decimal, labels, importOptions } from './fields.mjs';
 import { Fields } from './forms.jsx';
 import { Icon } from './ui.jsx';
 
@@ -14,12 +14,51 @@ const disposition = { new: '新增', existing: '已存在', link: '补证', skip
 function Changes({ title, values, names = {} }) {
   return <div><strong>{title}</strong>
     {Object.entries(values || {}).map(([key, n]) => Number.isSafeInteger(n) &&
-      <small key={key}>{names[key] || key}　{n > 0 ? '+' : ''}{decimal(n)}</small>)}</div>;
+      <small key={key}>{Object.hasOwn(names, key) ? names[key] : key}　{n > 0 ? '+' : ''}{decimal(n)}</small>)}</div>;
 }
 
-function Receipt({ receipt, payload, onDecision, busy }) {
+function ConfigChanges({ changes }) {
+  if (!changes?.length) return null;
+  return <table className="ve-diff" aria-label="配置变动">
+    <thead><tr><th scope="col">配置</th><th scope="col">修改前</th><th scope="col">修改后</th></tr></thead>
+    <tbody>{changes.map(configSummary).map(({ title, before, after }, i) => <tr key={i}>
+      <th scope="row">{title}</th><td>{before}</td><td>{after}</td>
+    </tr>)}</tbody>
+  </table>;
+}
+
+function TransferAccount({ transfer, choose, busy }) {
+  const { item, known, field, choices } = transfer;
+  const incoming = field === 'to_account_id';
+  const label = incoming ? '转入账户' : '转出账户';
+  return <form onSubmit={event => {
+    event.preventDefault();
+    choose({ accountId: new FormData(event.currentTarget).get(field) });
+  }}>
+    <p>第 {item.row} 行 · {item.occurred_at} · {item.merchant || item.note} · {item.amount} 元</p>
+    <p>已知{incoming ? '转出' : '转入'}账户为 {known.name} · {known.id}。</p>
+    {choices.length ? <>
+      <label>请依据凭证选择{label}
+        <select name={field} required disabled={busy} defaultValue="">
+          <option value="">请选择{label}</option>
+          {choices.map(a => <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}
+        </select>
+      </label>
+      <div className="ve-actions"><button type="submit" disabled={busy}>补全此行并重新预览</button></div>
+    </> : <p>没有可选的{label}，请先核对账户设置。</p>}
+  </form>;
+}
+
+function Receipt({ receipt, payload, accounts, onDecision, busy }) {
   const { conflicts, rows, dispositions, result_hash, balance_delta, allocation_delta, stats_delta } = receipt;
+  const historical = receipt.historical_deletions_unverified;
+  const months = Object.entries(stats_delta?.budgets || {}).sort(([a], [b]) => a.localeCompare(b));
+  const { link, distinct } = duplicateOptions(payload.action);
   return <>
+    {Number.isSafeInteger(historical) && historical > 0 && <p className="ve-alert" role="alert">
+      迁移前有 {historical} 条删除记录缺少明细或发卡方，保存前请核对原账及凭证。
+      {!!receipt.historical_deletion_rows?.length && <>本次需复核第 {receipt.historical_deletion_rows.join('、')} 行。</>}
+    </p>}
     {payload.action === 'import' && <div className="ve-transfer-summary">
       <strong>源文件 {payload.items.length} 行</strong>
       {controls.some(k => payload.controls?.[k] == null) && <p>仅核行，部分控制数未核</p>}
@@ -32,24 +71,38 @@ function Receipt({ receipt, payload, onDecision, busy }) {
     </div>}
     {conflicts?.map((conflict, i) => {
       const { code, row, candidates, blocking_op_ids } = conflict;
+      const migrated = code === 'deleted_match' && blocking_op_ids?.includes('init');
       const choose = decision => onDecision(conflict, decision);
-      return <div role="alert" key={i} className="ve-alert">
-        {row != null && '第 ' + row + ' 行 · '}{messages[code] || '请核对本次操作。'} <small>{code}</small>
+      const transfer = missingTransfer(payload, conflict, accounts);
+      let message = messages[code] || '请核对本次操作。';
+      if (migrated) message = payload.action === 'import' ? '迁移前已删除，请核对并跳过此行。'
+        : '凭证命中迁移前已删除的记录，请核对原账。';
+      if (code === 'likely_duplicate' && !link) message = distinct
+        ? '修改后与已有流水相似，请核对是否为不同交易。'
+        : '本次操作可能产生重复流水，请先核对候选流水。';
+      return <div role="alert" key={row ?? i} className="ve-alert">
+        {row != null && '第 ' + row + ' 行 · '}{message} <small>{code}</small>
         <small>{conflict.tx_id} {conflict.part}</small>
-        {!!blocking_op_ids?.length && <p>请依次处理 {blocking_op_ids.join(' → ')}</p>}
+        {transfer && <TransferAccount {...{ transfer, choose, busy }} />}
+        {!migrated && !!blocking_op_ids?.length && <p>请依次处理 {blocking_op_ids.join(' → ')}</p>}
         {!!candidates?.length && <p>候选流水 {candidates.join('、')}</p>}
-        {code === 'likely_duplicate' && !!candidates?.length && <div className="ve-actions">
-          {candidates.map(id => <button key={id} type="button" disabled={busy} onClick={() => choose(id)}>关联 {id}</button>)}
-          <button type="button" disabled={busy} onClick={() => choose('distinct')}>与所列候选不同，另记</button>
+        {code === 'likely_duplicate' && distinct && !!candidates?.length && <div className="ve-actions">
+          {link && candidates.map(id => <button key={id} type="button" disabled={busy} onClick={() => choose(id)}>关联 {id}</button>)}
+          <button type="button" disabled={busy} onClick={() => choose('distinct')}>
+            {link ? '与所列候选不同，另记' : '与所列候选不同，继续修改'}</button>
         </div>}
         {payload.action === 'import' && row != null && ['deleted_match','likely_duplicate'].includes(code) &&
           <button type="button" disabled={busy} onClick={() => choose('skip')}>确认跳过此行</button>}
       </div>;
     })}
+    <ConfigChanges changes={receipt.config_changes} />
     <ul className="ve-review">{rows?.map((r, i) => <li key={i}>
       <div><strong>{r.merchant || r.note || r.name || titles[payload.action]}</strong>
         <small>{r.occurred_at || r.day} {r.id} {r.account_id} {r.to_account_id}</small>
+        {r.day && r.kind !== 'transfer' && !r.account_id && ['record', 'edit', 'import'].includes(payload.action) &&
+          <small className="ve-alert">未指定账户，这笔流水不计入账户余额。</small>}
         {r.allocations?.map(p => <small key={p.part}>{p.part} · {labels[p.kind]} {decimal(p.cents)} {p.member_id}
+          {p.recognized_on && ' · 支出确认日 ' + p.recognized_on}
           {p.parent_tx && ' ← ' + p.parent_tx + ' / ' + p.parent_part}</small>)}
         {r.refs?.map((ref, i) => <small key={i}>{ref.namespace} · {ref.ref}</small>)}</div>
       <b>{decimal(r.cents)}</b></li>)}</ul>
@@ -57,6 +110,8 @@ function Receipt({ receipt, payload, onDecision, busy }) {
       <Changes title="账户变动" values={balance_delta} />
       <Changes title="分配变动" values={allocation_delta} names={labels} />
       <Changes title="统计变动" values={stats_delta} names={stats} />
+      {months.map(([month, values]) => Object.values(values).some(Boolean) &&
+        <Changes key={month} title={month + ' 支出变动'} values={values} names={{ '': '总支出' }} />)}
     </div>
     <details><summary>完整回执与逐项决定（金钱单位为分，输入金额为元）</summary>
       <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify({ payload, receipt }, null, 2)}</pre>
@@ -84,15 +139,15 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode, load
     if (busy) return;
     setError('');
     setBusy(true);
-    let payload;
+    let payload, request;
     try {
       payload = await build();
-      const request = confirm ? trial.commit : previewRequest(data, payload);
+      request = confirm ? trial.commit : previewRequest(data, payload, trial?.opId);
       const receipt = await write(request);
       setTrial({ payload, receipt, commit: confirm ? null : confirmation(request, receipt) });
       if (confirm) onChanged({ ...receipt, action });
     } catch (err) {
-      if (payload && err.receipt) setTrial({ payload, receipt: err.receipt });
+      if (payload && err.receipt) setTrial({ payload, receipt: err.receipt, opId: request.op_id });
       else if (!payload && action === 'import' && err.receipt) {
         const row = err.receipt.conflicts[0]?.row;
         const hint = err.code === 'invalid_reference' ? '银行或卡流水号须明确发卡方标识。' : '';
@@ -140,8 +195,8 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode, load
           <strong>{saved ? trial.receipt.replayed ? '已重放原回执，请核对后续状态' : '已保存' : '尚未保存'}</strong>
           <small>操作编号 {trial.receipt.op_id || trial.commit?.op_id} · 版本 {trial.receipt.revision ?? data.revision}</small>
         </div>
-        <Receipt {...trial} busy={busy} onDecision={(conflict, decision) =>
-          submit(() => decide(trial.payload, conflict, decision))} />
+        <Receipt {...trial} accounts={data.accounts} busy={busy} onDecision={(conflict, decision) =>
+          submit(() => decide(trial.payload, conflict, decision, data.accounts))} />
         <div className="ve-actions">
           {!saved && <button type="button" disabled={busy} onClick={() => choose(action)}>返回修改</button>}
           {pending && <button type="button" disabled={busy} className={action === 'delete' ? 've-danger' : 've-primary'}

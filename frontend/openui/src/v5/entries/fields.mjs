@@ -15,6 +15,50 @@ export const labels = {
   pay_refund: '代付退款',
 };
 
+export function manualDefault(data, kind, workSource) {
+  if (data.screen === 'work_funds' || workSource || !['expense', 'income'].includes(kind)) return '';
+  return data.accounts.find(a => a.id === data.default_account_id && a.role === 'household' && !a.archived)?.id || '';
+}
+
+export function editTime(row, timeZone) {
+  if (row.at_us == null) return row.day || row.occurred_at;
+  // The JS Date stores milliseconds. Keep the exact fractional digits separately
+  // and include the offset so a repeated hour at the end of DST is unambiguous.
+  if (!Number.isSafeInteger(row.at_us)) return '';
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone, hourCycle: 'h23', timeZoneName: 'longOffset',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(Math.floor(row.at_us / 1000));
+  const { year, month, day, hour, minute, second, timeZoneName } = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  const fraction = String((row.at_us % 1e6 + 1e6) % 1e6).padStart(6, '0');
+  return year.padStart(4, '0') + '-' + month + '-' + day + 'T' + hour + ':' + minute +
+    (row.precision >= 0 ? ':' + second : '') + (row.precision > 0 ? '.' + fraction.slice(0, row.precision) : '') +
+    (timeZoneName.slice(3) || '+00:00');
+}
+
+const configTables = { accounts: '账户', meta: '账本设置', merchant_rules: '商户规则', balance_observations: '余额核对' };
+const configFields = { name: '名称', type: '类型', role: '用途', owner_id: '持有人', recon_group: '核对组',
+  default_account_id: '默认户', settings: '设置', opening_cents: '期初余额', opening_confirmed: '期初已确认',
+  archived: '已归档', cents: '确认余额', fixed_cents: '固定金额', account_id: '账户', category: '分类',
+  enabled: '已启用', merchant: '商户', aliases: '别名', method: '渠道', kind: '性质', expires_on: '到期日' };
+
+export function configSummary({ table, key, before, after }) {
+  if (table === 'budgets') {
+    const limit = row => row ? decimal(row.cents) + ' 元' : '未设置';
+    const title = ['预算', key[0] || '每月模板', key[1] || '总支出'].join(' · ');
+    return { title, before: limit(before), after: limit(after) };
+  }
+  const title = [configTables[table] || table, ...(table === 'meta' ? [] : key)].join(' · ');
+  const changed = Object.keys({ ...before, ...after }).filter(k => JSON.stringify(before?.[k]) !== JSON.stringify(after?.[k]));
+  const describe = row => !row ? '未设置' : changed.map(k => {
+    const value = row[k];
+    const text = value == null ? '未设置' : /(^|_)cents$/.test(k) ? decimal(value) + ' 元' :
+      typeof value === 'object' ? JSON.stringify(value) : value;
+    return (configFields[k] || k) + ' ' + text;
+  }).join('，');
+  return { title, before: describe(before), after: describe(after) };
+}
+
 export function formPayload(action, form, data, row) {
   const field = key => String(form.get(key) ?? '').trim();
   const optional = (...keys) => Object.fromEntries(keys.filter(field).map(k => [k, field(k)]));
@@ -41,19 +85,36 @@ export function formPayload(action, form, data, row) {
     'merchant', 'channel', 'category', 'note', 'original_id', 'work_source');
   if (field('day_order')) item.day_order = Number(field('day_order'));
   if (item.occurred_at) item.date_only = /^\d{4}-\d\d-\d\d$/.test(item.occurred_at);
-  if (action === 'record') item.source = 'manual';
+  if (action === 'record') {
+    item.source = 'manual';
+    if (form.has('account_id') && !item.account_id) item.account_id = null;
+  }
   if (action !== 'edit' && (field('ref') || field('namespace'))) item.refs = [optional('namespace', 'ref')];
   if (action === 'edit') {
     // Send only edited cash fields. Allocation and evidence changes have
     // their own actions and must not rewrite a linked payment implicitly.
+    for (const key of ['account_id', 'to_account_id', 'merchant', 'channel', 'category', 'note', 'work_source', 'day_order']) {
+      if (form.get(key) === row[key]) delete item[key];
+      else if (form.has(key) && !field(key) && row[key] != null) item[key] = null;
+    }
+    if (item.occurred_at && item.occurred_at === editTime(row, data.tz)) {
+      delete item.occurred_at;
+      delete item.date_only;
+    }
     for (const key of Object.keys(item)) {
       if (key === 'amount' ? cents(item[key]) === row.cents :
         !['tx_id', 'occurred_at', 'date_only'].includes(key) && item[key] === row[key]) delete item[key];
     }
     return one(item);
   }
+  const dates = form.getAll('recognized_on');
   const parts = form.getAll('part').map((part, i) => {
     const entry = { part: part.trim(), kind: form.getAll('purpose')[i], cents: cents(form.getAll('share')[i]) };
+    if (entry.kind === 'expense') {
+      const previous = row?.allocations?.find(a => a.part === entry.part)?.recognized_on;
+      // Omission preserves an existing date. Only an explicit blank resets it to the cash day.
+      if (dates[i] || previous) entry.recognized_on = (dates[i] ?? previous) || null;
+    }
     for (const key of ['member_id', 'parent_tx', 'parent_part']) {
       const value = form.getAll(key)[i]?.trim();
       if (value) entry[key] = value;

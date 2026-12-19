@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formPayload, importOptions } from '../frontend/openui/src/v5/entries/fields.mjs';
+import { configSummary, editTime, formPayload, importOptions, manualDefault } from '../frontend/openui/src/v5/entries/fields.mjs';
 import { previewRequest, confirmation, decide, write } from '../frontend/openui/src/workbench-api.mjs';
 
 const form = fields => {
@@ -75,6 +75,48 @@ test('only the selected import row changes and issuer is explicitly supplied', (
   assert.deepEqual(importOptions(form({ issuer: 'demo', accounts: 'card=H' })), { issuer: 'demo', accounts: { card: 'H' } });
 });
 
+test('decisions use the original unsaved batch id while a new preview gets a fresh one', () => {
+  const batch = { action: 'import', items: [{ row: 2 }, { row: 3 }, { row: 4 }] };
+  const first = previewRequest(sample, batch);
+  const id = 'tx_' + first.op_id;
+  const distinct = decide(batch, { code: 'likely_duplicate', row: 3, candidates: [id] }, 'distinct');
+  const next = previewRequest(sample, distinct, first.op_id);
+  assert.equal(next.op_id, first.op_id);
+  const linked = decide(distinct, { code: 'likely_duplicate', row: 4, candidates: [id] }, id);
+  const ready = previewRequest(sample, linked, next.op_id);
+  assert.equal(ready.op_id, first.op_id);
+  assert.deepEqual(ready.items, [{ row: 2 }, { row: 3, distinct_from: [id] }, { row: 4, link_to: id }]);
+  assert.ok(ready.dry_run && !('result_hash' in ready) && !('confirm' in ready));
+  assert.notEqual(previewRequest(sample, batch).op_id, first.op_id);
+});
+
+test('undo cannot resolve a duplicate and edit only supports marking the candidates distinct', () => {
+  const conflict = { row: 1, code: 'likely_duplicate', candidates: ['A'] };
+  const edit = { action: 'edit', items: [{ tx_id: 'T', amount: '10.00' }] };
+  assert.throws(() => decide({ action: 'undo', target_op_id: 'U' }, conflict, 'distinct'));
+  assert.throws(() => decide(edit, conflict, 'A'));
+  assert.deepEqual(decide(edit, conflict, 'distinct').items[0].distinct_from, ['A']);
+});
+
+test('repayment account is a per-row explicit decision and cannot overwrite either side', () => {
+  const accounts = [{ id: 'H' }, { id: 'K' }, { id: 'old', archived: 1 }];
+  const payment = { row: 9, kind: 'transfer', to_account_id: 'K', amount: '500.00', source_type: 'income' };
+  const other = { row: 8, kind: 'transfer', account_id: 'H', amount: '35.00', source_type: 'expense' };
+  const batch = { action: 'import', controls: { count: 2 }, file_hash: 'a'.repeat(64), items: [other, payment] };
+  const conflict = { code: 'route_mismatch', row: 9 };
+  const resolve = (source, id) => decide(source, conflict, { accountId: id }, accounts);
+  const next = resolve(batch, 'H');
+  assert.deepEqual(next, { ...batch, items: [other, { ...payment, account_id: 'H' }] });
+  assert.ok(!('account_id' in payment));
+  const ready = decide(next, { ...conflict, row: 8 }, { accountId: 'K' }, accounts);
+  assert.deepEqual(ready.items, [{ ...other, to_account_id: 'K' }, { ...payment, account_id: 'H' }]);
+  for (const id of ['old', 'K', 'unknown', '']) assert.throws(() => resolve(batch, id));
+  assert.throws(() => resolve(next, 'H'));
+  assert.throws(() => resolve({ ...batch, action: 'record' }, 'H'));
+  assert.throws(() => resolve({ ...batch, items: [{ row: 9, kind: 'transfer' }] }, 'H'));
+  assert.throws(() => resolve({ ...batch, items: [{ ...payment, kind: 'income' }] }, 'H'));
+});
+
 test('manual row decisions and plain edits keep allocation and evidence actions separate', () => {
   const original = { action: 'record', items: [{ amount: '1.00' }, { amount: '2.00' }] };
   const updated = decide(original, { row: 2, candidates: ['payment'] }, 'distinct');
@@ -85,4 +127,69 @@ test('manual row decisions and plain edits keep allocation and evidence actions 
   assert.deepEqual(formPayload('edit', fields, sample, row).items, [{ tx_id: 'T', note: 'corrected' }]);
   assert.deepEqual(formPayload('link', form({ tx_id: 'T', ref: '0001', namespace: 'credit/test' })).items,
     [{ tx_id: 'T', refs: [{ ref: '0001', namespace: 'credit/test' }] }]);
+});
+
+test('a member correction preserves deferred recognition by part, including reordered shares', () => {
+  const row = { allocations: [
+    { part: 'A', kind: 'expense', cents: 799, recognized_on: '2033-01-02' },
+    { part: 'B', kind: 'expense', cents: 125, recognized_on: null },
+  ] };
+  const split = form({ tx_id: 'T', part: ['B', 'A'], purpose: ['expense', 'expense'],
+    share: ['1.25','7.99'], member_id: ['', 'M'], excluded_from_totals: '0' });
+  const parts = () => formPayload('split', split, sample, row).items[0].allocations;
+  assert.deepEqual(parts(), [
+    { part: 'B', kind: 'expense', cents: 125 },
+    { part: 'A', kind: 'expense', cents: 799, member_id: 'M', recognized_on: '2033-01-02' },
+  ]);
+  split.append('recognized_on', '2033-02-01');
+  split.append('recognized_on', '');
+  assert.equal(parts()[0].recognized_on, '2033-02-01');
+  assert.equal(parts()[1].recognized_on, null);
+});
+
+test('edits clear only explicitly emptied fields and distinguish missing fields', () => {
+  const row = { id: 'T', account_id: 'H', merchant: 'Shop', note: 'old', day_order: 3, channel: 'card' };
+  const edit = form({ tx_id: 'T', account_id: '', note: '', day_order: '', channel: 'cash', category: '' });
+  assert.deepEqual(formPayload('edit', edit, sample, row).items, [
+    { tx_id: 'T', account_id: null, note: null, day_order: null, channel: 'cash' },
+  ]);
+});
+
+test('showing the exact book time does not rewrite it, including DST folds and microseconds', () => {
+  const data = { tz: 'America/New_York' };
+  const row = { id: 'T', occurred_at: '2024-11-03', precision: 6, at_us: Date.parse('2024-11-03T06:30:41Z') * 1000 + 123 };
+  const text = '2024-11-03T01:30:41.000123-05:00';
+  assert.equal(editTime(row, data.tz), text);
+  const edit = form({ tx_id: 'T', occurred_at: text, note: 'changed' });
+  assert.deepEqual(formPayload('edit', edit, data, row).items, [{ tx_id: 'T', note: 'changed' }]);
+  edit.set('occurred_at', '2024-11-03');
+  assert.deepEqual(formPayload('edit', edit, data, row).items, [
+    { tx_id: 'T', note: 'changed', occurred_at: '2024-11-03', date_only: true },
+  ]);
+  assert.equal(editTime({ at_us: -1, precision: 6 }, 'Asia/Shanghai'), '1970-01-01T07:59:59.999999+08:00');
+  assert.equal(editTime({ at_us: 0, precision: -1 }, 'Asia/Kathmandu'), '1970-01-01T05:30+05:30');
+  assert.equal(editTime({ at_us: 0, precision: 0 }, 'UTC'), '1970-01-01T00:00:00+00:00');
+  assert.equal(editTime({ at_us: null, precision: -2, day: '2032-11-03' }, 'UTC'), '2032-11-03');
+});
+
+test('a confirmed household default is offered only for ordinary manual income and spending', () => {
+  const data = { default_account_id: 'H', accounts: [
+    { id: 'H', role: 'household', archived: 0 }, { id: 'K', role: 'household', archived: 1 }, { id: 'W', role: 'work' },
+  ] };
+  for (const kind of ['income', 'expense']) assert.equal(manualDefault(data, kind), 'H');
+  for (const kind of ['transfer', 'refund']) assert.equal(manualDefault(data, kind), '');
+  for (const id of ['K', 'W', 'absent', null]) assert.equal(manualDefault({ ...data, default_account_id: id }, 'income'), '');
+  assert.equal(manualDefault({ ...data, screen: 'work_funds' }, 'income'), '');
+  assert.equal(manualDefault(data, 'expense', 'work-order'), '');
+  const blank = form({ kind: 'expense', amount: '1', account_id: '' });
+  assert.equal(formPayload('record', blank, data).items[0].account_id, null);
+});
+
+test('configuration changes show both sides of a budget undo in currency units', () => {
+  const template = { month: '', category: '', cents: 20000 };
+  assert.deepEqual(configSummary({ table: 'budgets', key: ['', ''], before: template, after: null }),
+    { title: '预算 · 每月模板 · 总支出', before: '200.00 元', after: '未设置' });
+  const month = { month: '2032-11', category: '餐饮', cents: 530 };
+  assert.deepEqual(configSummary({ table: 'budgets', key: ['2032-11', '餐饮'], before: month, after: { ...month, cents: 0 } }),
+    { title: '预算 · 2032-11 · 餐饮', before: '5.30 元', after: '0.00 元' });
 });

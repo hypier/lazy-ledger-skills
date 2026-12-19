@@ -10,12 +10,23 @@ const dialog = () => find('dialog[open]');
 const button = name => [...(dialog() || document).querySelectorAll('button')].find(
   b => !b.disabled && b.getClientRects().length && (b.textContent.trim() === name || b.getAttribute('aria-label') === name));
 async function wait(check, name) {
-  for (let deadline = performance.now() + 3500; performance.now() < deadline;) {
-    const node = check();
-    if (node) return node;
-    await tick();
-  }
-  throw Error('Missing ' + name + ' / ' + document.body.innerText.slice(-480));
+  const initial = check();
+  if (initial) return initial;
+  // Wait for React to update the page without starving WebKit's network tasks.
+  return new Promise((resolve, reject) => {
+    const observer = new MutationObserver(() => {
+      const node = check();
+      if (!node) return;
+      observer.disconnect();
+      clearTimeout(timer);
+      resolve(node);
+    });
+    const timer = setTimeout(() => {
+      observer.disconnect();
+      reject(Error('Missing ' + name + ' / ' + document.body.innerText.slice(-480)));
+    }, 3500);
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+  });
 }
 async function click(name) {
   const b = await wait(() => button(name), name);
@@ -51,6 +62,7 @@ const target = initial.find(t => t.merchant === 'target');
 const paid = initial.find(t => t.allocations[0].part === 'pay1');
 const refund = initial.find(t => t.allocations[0].part === 'refund1');
 await click('记一笔');
+if (find('dialog [name="account_id"]').value !== 'H') throw Error('Default account missing');
 fill('amount', '3.17');
 fill('account_id', 'H');
 await click('预览');
@@ -73,9 +85,9 @@ await save(false);
 await click('流水');
 await wait(() => find('.ve-table'), 'rows');
 layout('entries');
-async function editUnique(mode) {
+async function editUnique(mode, amount = '3.19') {
   const rowButton = await wait(() => [...document.querySelectorAll('.ve-table tr')].find(
-    row => row.querySelector('.ve-number')?.innerText.includes('3.19'))?.querySelector('td:last-child button:not(:disabled)'), '3.19');
+    row => row.querySelector('.ve-number')?.innerText.includes(amount))?.querySelector('td:last-child button:not(:disabled)'), amount);
   rowButton.click();
   const action = await wait(() => find('dialog select'), 'action');
   action.value = mode;
@@ -138,6 +150,11 @@ await save();
 await click('统计');
 await wait(() => find('.ls-hero'), 'stats');
 layout('stats');
+await click('按分类');
+await wait(() => find('.ls-composition'), 'expense categories');
+if (!button('查看Lunch支出构成流水') || button('查看Food支出构成流水') || !button('查看Salary流水')) {
+  throw Error('Wrong category breakdown ' + find('.ls-stats').innerText);
+}
 await click('按成员');
 await wait(() => find('[role="tabpanel"]:not([hidden]) .ls-pair'), 'members');
 const memberText = find('[role="tabpanel"]:not([hidden])').innerText;
@@ -149,6 +166,7 @@ layout('work funds');
 const work = find('.wf-list').innerText;
 if (!['代付退款', paid.id + ' / pay1', refund.id + ' / refund1', '¥4.00', '¥1.00'].every(t => work.includes(t))) throw Error(work);
 await click('工作款 / 代付 / 退款');
+if (find('dialog [name="account_id"]').value) throw Error('Work payment inherited a household account');
 fill('kind', 'refund');
 fill('amount', '1.00');
 fill('work_source', 'external');
@@ -164,6 +182,69 @@ fill('excluded_from_totals', '1');
 layout('allocation');
 await click('预览');
 await click('与所列候选不同，另记');
+await save(false);
+
+await click('总览');
+await wait(() => find('.v5-summary'), 'overview after work');
+const cashDay = new Date(Date.parse(target.day.slice(0, 7) + '-01') - 86400000).toISOString().slice(0, 10);
+await click('记一笔');
+fill('amount', '7.99');
+fill('category', 'Deferred');
+const instant = cashDay + 'T18:23:04.123456+08:00';
+fill('occurred_at', instant);
+fill('note', 'before');
+await click('添加分项');
+fill('purpose', 'expense');
+await tick();
+fill('share', '7.99');
+fill('recognized_on', target.day);
+fill('excluded_from_totals', '0');
+await save();
+await click('统计');
+await click('查看Deferred支出构成流水');
+const detail = await wait(() => find('.ve-table'), 'deferred expense');
+if (detail.querySelectorAll('tbody tr').length !== 1 || !detail.innerText.includes('统计日 ' + target.day) ||
+    !detail.innerText.includes('收付日 ' + cashDay)) throw Error(detail.innerText);
+layout('recognition drilldown');
+await editUnique('split', '7.99');
+if (find('dialog [name="recognized_on"]').value !== target.day) throw Error('Recognition date lost');
+fill('member_id', 'M1');
+await save();
+await editUnique('edit', '7.99');
+await click('保留原时刻 · 点此修改');
+if (find('dialog [name="occurred_at"]').value !== instant) throw Error('Time precision lost');
+fill('note', '');
+fill('account_id', '');
+fill('channel', 'offline');
+await save();
+await click('账户');
+await wait(() => find('.fa-note[role="status"]')?.innerText.includes('1 笔流水未指定账户'), 'unknown account warning');
+
+await click('更多');
+await click('撤销操作 / 恢复');
+fill('target_op_id', 'limit');
+await click('预览');
+const change = await wait(() => find('table[aria-label="配置变动"]'), 'configuration before and after');
+if (!['每月模板', '总支出', '9.36 元', '未设置'].every(label => change.innerText.includes(label))) throw Error(change.innerText);
+layout('undo budget');
+await click('关闭');
+
+await click('导入账单');
+fill('provider', 'credit');
+fill('issuer', 'issuer2');
+fill('account_id', 'K');
+const card = new DataTransfer();
+card.items.add(new File([`交易日期,摘要,支出金额,收入金额,流水号,交易性质
+${target.day},自动还款,,500,004,还款
+${target.day},消费退款,,45,005,退款
+`], 'card.csv', { type: 'text/csv' }));
+find('dialog input[type="file"]').files = card.files;
+await click('预览');
+const missing = await wait(() => find('dialog [role="alert"] select[name="account_id"]'), 'repayment source');
+if (missing.value || button('确认保存')) throw Error('Guessed transfer account');
+missing.value = 'H';
+missing.dispatchEvent(new Event('change', { bubbles: true }));
+await click('补全此行并重新预览');
 await save(false);
 
 await click('记一笔');
@@ -184,4 +265,4 @@ await wait(() => find('dialog [role="alert"]'), 'stale');
 if (button('确认保存') || !dialog().innerText.includes('账本已更新') || !dialog().innerText.includes('stale_revision')) {
   throw Error('Stale action not blocked');
 }
-return 'WebKit ' + innerWidth + 'px, 11 confirmations and stale conflict';
+return 'WebKit ' + innerWidth + 'px, 15 confirmations and stale conflict';

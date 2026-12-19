@@ -7,7 +7,7 @@ import './entries.css';
 
 const fields = ['id', 'account', 'account_scope', 'category', 'type', 'source', 'method', 'basis', 'income_group', 'member', 'day'];
 const basisNames = {
-  ...types, income: '家庭收入', work: '工作结算依据', net_expense: '净支出（支出减退款）',
+  ...types, income: '家庭收入', work: '工作结算依据', net: '结余', net_expense: '净支出（支出减退款）',
   non_budget: '不计收支', non_budget_transfer: '不计收支转账', passthrough: '走账与代付（不计收支）',
 };
 
@@ -109,13 +109,15 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
       const account = [row.account || '—', row.to_account].filter(Boolean).join(' → ');
       const split = row.allocations?.length > 1;
       const linked = row.allocations?.some(a => a.parent_tx);
+      const reporting = row.report_cents != null;
       const name = display(row.merchant || row.note) || row.category || types[kind];
       const sign = kind === 'expense' ? '−' : ['income', 'refund'].includes(kind) ? '+' : '';
       return <tr key={row.id} className={split || linked ? 've-detailed' : undefined}>
         <td>
           <strong>{name}</strong>
+          {reporting && <small>统计日 {row.report_days.join('、')}</small>}
           <details>
-            <summary><time dateTime={row.occurred_at}>{row.occurred_at.slice(0, 10)}</time> ·
+            <summary>{reporting && '收付日 '}<time dateTime={row.occurred_at}>{row.occurred_at.slice(0, 10)}</time> ·
               {split ? ' 来源与 ' + row.allocations.length + ' 项用途' : linked ? ' 来源与关联原单' : ' 查看来源'}</summary>
             <div className="ve-evidence">
               <div>
@@ -131,6 +133,7 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
               </div>
               {!privateMode && row.allocations?.map(a => <div key={a.part}>
                 <small>分项 {a.part} · {labels[a.kind]} {decimal(a.cents)} {a.member_id}</small>
+                {a.recognized_on && <small>支出确认日 {a.recognized_on}</small>}
                 {a.parent_tx && <button type="button" className="ve-link" onClick={() => inspect(a.parent_tx)}>
                   原单 {a.parent_tx} · {a.parent_part}</button>}
               </div>)}
@@ -143,9 +146,13 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
             <small>{row.income_label} {privateMode ? '••••' : money(row.income_effect, currency)}</small>}
         </td>
         <td>{account}</td>
-        <td className="ve-number"><strong>{privateMode ? '••••' : sign + money(row.amount, currency)}</strong>
+        <td className="ve-number">{reporting ? <>
+          <strong>{privateMode ? '••••' : money(row.report_cents / 100, currency)}</strong>
+          <small>原单 {privateMode ? '••••' : sign + money(row.amount, currency)}</small>
+        </> : <><strong>{privateMode ? '••••' : sign + money(row.amount, currency)}</strong>
           {split ? <small>原单总额</small> : linked ? <small>已关联原单</small> :
             row.excluded_from_totals && <small>排除在收支之外</small>}
+        </>}
         </td>
         <td><button type="button" className="ve-link" aria-description={name} disabled={disabled}
           onClick={() => open({ kind: 'edit', row })}><Icon name="edit" />编辑</button></td>

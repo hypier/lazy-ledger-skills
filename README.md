@@ -42,8 +42,10 @@ scripts/ledger serve --db "$db" --port 0
 python3 -IB scripts/package_skill.py --validate-only
 RUN_ENTRY_WEBKIT=1 python3 -IB -m unittest discover -s tests -p 'test_sqlite_*.py'
 python3 -IB -m unittest discover -s tests -p 'test_installed_skill.py'
-node --test tests/test_sqlite_entry_forms.mjs
+node --test tests/test_sqlite_*.mjs
 ```
 
 页面源码位于 `frontend/openui/src`。仓库包含浏览器资源与 `assets/openui/build.json`
 摘要。常规构建需要工作树内已有锁定版本依赖，在 `frontend/openui` 运行 `node build.mjs`。
+请将构建产物与同版本的 Python 查询接口一起验收。日用包另有实例选择和 `which`，
+不能直接用隔离版覆盖。发布前需在隔离实例核对选库、身份、版本和切换前后的备份恢复。

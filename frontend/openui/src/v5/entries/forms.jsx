@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
-import { decimal, labels } from './fields.mjs';
+import { decimal, editTime, labels, manualDefault } from './fields.mjs';
 
-function Account({ data, name, label, value, required }) {
-  return <label>{label}<select name={name} defaultValue={value || ''} required={required}>
+function Account({ data, name, label, value, required, onChange }) {
+  const selection = onChange ? { value, onChange } : { defaultValue: value || '' };
+  return <label>{label}<select name={name} {...selection} required={required}>
     <option value="">未指定</option>
-    {data.accounts.map(a => <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}
+    {data.accounts.filter(a => !a.archived || a.id === value).map(a =>
+      <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}
   </select></label>;
 }
 
@@ -23,12 +25,16 @@ function Parts({ row, required }) {
     </>}
     {parts.map((a, i) => <div key={a.key} className="ve-grid">
       <label>分项编号<input name="part" required defaultValue={a.part ?? String(i + 1)} /></label>
-      <label>用途<select name="purpose" required defaultValue={a.kind || ''}>
+      <label>用途<select name="purpose" required value={a.kind || ''}
+        onChange={e => set(parts.map(p => p === a ? { ...p, kind: e.target.value } : p))}>
         <option value="">请选择</option>
         {Object.entries(labels).map(([k, title]) => <option value={k} key={k}>{title}</option>)}
       </select></label>
       <label>分项金额<input name="share" inputMode="decimal" required defaultValue={decimal(a.cents)} /></label>
       <label>成员编号<input name="member_id" list="members" defaultValue={a.member_id} /></label>
+      {a.kind === 'expense' ? <label className="ve-wide">支出确认日（留空按付款日）
+        <input name="recognized_on" type="date" min={row.day} defaultValue={a.recognized_on || ''} />
+      </label> : <input type="hidden" name="recognized_on" value="" />}
       <label>父单编号<input name="parent_tx" defaultValue={a.parent_tx} /></label>
       <label>父份编号<input name="parent_part" defaultValue={a.parent_part} /></label>
       <button type="button" className="ve-link" onClick={() => set(parts.filter(p => p !== a))}>移除此分项</button>
@@ -40,6 +46,9 @@ function Transaction({ action, data, row }) {
   const [kind, change] = useState(row.kind || 'expense');
   const partsOnly = ['settle', 'split'].includes(action);
   const [retime, setRetime] = useState(!row.id);
+  const [work, setWork] = useState(row.work_source || '');
+  const [chosen, setChosen] = useState(action === 'record' ? undefined : row.account_id || '');
+  const account = chosen ?? manualDefault(data, kind, work.trim());
   return <>
     {row.id && <label className="ve-wide">流水编号<input name="tx_id" readOnly value={row.id} /></label>}
     {!partsOnly && <>
@@ -49,11 +58,12 @@ function Transaction({ action, data, row }) {
       </select></label>
       <label>金额<input name="amount" inputMode="decimal" required defaultValue={decimal(row.cents)} /></label>
       {retime ? <label className="ve-wide">日期或完整时刻<input name="occurred_at" required
-        placeholder="YYYY-MM-DD 或带时区的时刻" defaultValue={row.occurred_at || data.today} /></label>
+        placeholder="YYYY-MM-DD 或带时区的时刻" defaultValue={row.id ? editTime(row, data.tz) : data.today} /></label>
         : <button className="ve-wide" type="button" onClick={() => setRetime(true)}>保留原时刻 · 点此修改</button>}
-      <Account {...{ data }} label={kind === 'transfer' ? '转出账户' : '账户'} name="account_id" value={row.account_id}
-        required={kind === 'transfer'} />
+      <Account data={data} name="account_id" label={kind === 'transfer' ? '转出账户' : chosen == null && account ? '账户（默认户）' : '账户'}
+        value={account} onChange={e => setChosen(e.target.value)} required={kind === 'transfer'} />
       {kind === 'transfer' && <Account {...{ data }} label="转入账户" name="to_account_id" value={row.to_account_id} required />}
+      {!account && kind !== 'transfer' && <p className="ve-wide ve-alert" role="status">未指定账户。这笔流水不会计入任何账户的账面余额。</p>}
       <label>分类<input name="category" defaultValue={row.category} /></label>
       <label>商户<input name="merchant" defaultValue={row.merchant} /></label>
       <label>备注<input name="note" defaultValue={row.note} /></label>
@@ -64,7 +74,7 @@ function Transaction({ action, data, row }) {
       </>}
       {kind === 'refund' && action === 'record' && <label>原出款编号<input name="original_id" defaultValue={row.original_id} /></label>}
     </>}
-    <label>工作来源<input name="work_source" defaultValue={row.work_source} /></label>
+    <label>工作来源<input name="work_source" value={work} onChange={e => setWork(e.target.value)} /></label>
     {action === 'settle' && <label className="ve-wide">更正旧链接的依据（新增核销留空）
       <input name="evidence" placeholder="保留实际现金，只更正有证据的关联" />
     </label>}

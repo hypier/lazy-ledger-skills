@@ -129,6 +129,8 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
       <p className="fa-note">按全部{data.work_funds ? '家庭' : ''}账户当前账面余额汇总，与所选月份无关。
         {!!workIds.size && '工作账户单列，不计入家庭资产、负债和净资产。'}
         {unknown.size > 0 && '有 ' + unknown.size + ' 个账户期初未确认，账面值可能不完整。'}</p>
+      {assets?.unknown_count > 0 && <p className="fa-note" role="status">
+        有 {assets.unknown_count} 笔流水未指定账户，尚未计入账户余额。</p>}
       {credit.length > 0 && <details className="fa-credit" open={target?.type === 'credit'}>
         <summary>信用卡 · {credit.length} 个账户</summary>
         {credit.map(item => <div className="fa-line" key={item.id}>

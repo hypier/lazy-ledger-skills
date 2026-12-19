@@ -446,7 +446,8 @@ function Summary({ view, accounts, accountError, comparison, open, drill, money,
       <div className="v5-caption">
         <h2><button type="button" onClick={() => open('accounts')}>家庭净资产</button></h2>
         <Privacy {...{ privateMode, onPrivacyChange }} />
-        <small>{assetNote}{unknown > 0 && ' · ' + unknown + ' 户期初未确认'}</small>
+        <small>{assetNote}{unknown > 0 && ' · ' + unknown + ' 户期初未确认'}
+          {accounts?.unknown_count > 0 && ' · ' + accounts.unknown_count + ' 笔未指定账户'}</small>
       </div>
       <button type="button" className="v5-hero" aria-label={'查看账户，当前账面净资产 ' + money(assets?.net_assets)} onClick={() => open('accounts')}>
         {!assets && !accountError ? <small role="status">读取资产中…</small> :

@@ -29,6 +29,7 @@ function accountView(data) {
     totals: { assets: metric(totals, 'assets'), liabilities: metric(totals, 'liabilities'),
       net_assets: major(totals.net_assets) },
     unknown_openings: accounts.filter(a => !a.opening_confirmed).map(a => a.id),
+    unknown_count: data.unknown_count,
   };
 }
 
@@ -74,22 +75,33 @@ async function entries(params, read, filters, accounts) {
   for (const [name, key] of Object.entries(keys)) if (params.get(name)) where[key] = params.get(name);
   const search = (params.get('query') || '').toLowerCase();
   const basis = params.get('basis');
-  const local = search || basis || ['day', 'id', 'method', 'type', 'source', 'income_group'].some(k => params.has(k));
+  const report = ['income', 'expense', 'refund', 'net', 'net_expense'].includes(basis);
+  if (report) {
+    where.basis = basis;
+    // Budget categories include descendants. A chart slice is an exact category.
+    if (basis !== 'net_expense' && (where.category || params.get('income_group'))) {
+      where.exact_category = where.category || params.get('income_group');
+      delete where.category;
+    }
+  }
+  const day = params.get('day');
+  if (day) {
+    where.start = day;
+    where.end = new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
+  }
+  const local = search || (basis && !report) || ['id', 'method', 'type', 'source'].some(k => params.has(k));
   const offset = (page - 1) * size;
   const data = await read('transactions', local ? where : { ...where, offset, limit: size });
   const filtered = data.rows.filter(row => {
     if (search && ![row.id, row.merchant, row.category, row.note, row.source, ...((row.refs || []).map(r => r.ref))]
       .some(v => v?.toLowerCase().includes(search))) return false;
-    for (const [key, field] of [['day','day'], ['id','id'], ['method','channel'], ['type','kind'],
-      ['source','source'], ['income_group','category']]) {
+    for (const [key, field] of [['id','id'], ['method','channel'], ['type','kind'], ['source','source']]) {
       if (params.has(key) && row[field] !== params.get(key)) return false;
     }
-    if (!basis) return true;
+    if (!basis || report) return true;
     if (basis === 'work') return !!row.work_source;
     if (basis === 'transfer') return row.kind === basis;
-    const kinds = { income: ['income', 'earned', 'deduct'], expense: ['expense'], refund: ['refund'],
-      net_expense: ['expense', 'refund'] }[basis];
-    return kinds ? row.allocations?.some(a => kinds.includes(a.kind)) : !!row.excluded_from_totals;
+    return !!row.excluded_from_totals;
   });
   const total = local ? filtered.length : data.total;
   return { page, total, pages: Math.max(1, Math.ceil(total / size)),
@@ -106,27 +118,6 @@ function monthsInBook(meta, month) {
     current = previous.toISOString().slice(0, 7);
   }
   return [...months].sort().reverse();
-}
-
-// The summary is by interval. Ask C for each displayed day so dated losses,
-// splits and refunds keep the same recognition rules as the monthly totals.
-async function daily(read, filters) {
-  const days = [];
-  for (let start = filters.start; start < filters.end;) {
-    const end = new Date(Date.parse(start) + 86400000).toISOString().slice(0, 10);
-    days.push({ start, end });
-    start = end;
-  }
-  const results = [];
-  async function next() {
-    while (days.length) {
-      const range = days.shift();
-      const row = await read('summary', range);
-      if (row.count) results.push({ date: range.start, count: row.count, counts: row.counts, ...mapAmounts(row.totals) });
-    }
-  }
-  await Promise.all([next(), next(), next()]);
-  return results.sort((a, b) => a.date.localeCompare(b.date));
 }
 
 export async function workbench(params, signal) {
@@ -157,14 +148,16 @@ export async function workbench(params, signal) {
   const categories = [...new Set([...Object.keys(meta.settings?.categories || {}),
     ...Object.values(summary.budgets || {}).flatMap(month => Object.keys(month).filter(Boolean))])];
   const options = { accounts, categories, sources: summary.sources || [], methods: summary.channels || [] };
-  const by_day = chart && summary.count > 0 ? await daily(read, filters) : [];
-  const by_category = mapAmounts(summary.budgets?.[month]);
-  delete by_category[''];
+  const by_day = chart ? Object.entries(summary.daily).map(([date, { counts, totals }]) => ({
+    date, counts, count: counts.income + counts.expense + counts.refund, ...mapAmounts(totals),
+  })).sort((a, b) => a.date.localeCompare(b.date)) : [];
+  const by_category = mapAmounts(summary.categories.expense);
   const monthly_report = { month, totals, count: summary.count, by_day, by_category,
-    by_income_category: {}, by_category_counts: {}, by_income_category_counts: {},
+    by_income_category: mapAmounts(summary.categories.income),
+    by_category_counts: summary.category_counts.expense, by_income_category_counts: summary.category_counts.income,
     by_type: Object.keys(kinds).map(id => ({ id, label: kinds[id], count: summary.counts[id], amount: totals[id] })),
   };
-  return { ...meta, today, month, months: monthsInBook(meta, month), assets, accounts, account_balance_groups,
+  return { ...meta, screen: page, today, month, months: monthsInBook(meta, month), assets, accounts, account_balance_groups,
     observations, members: membership, by_income_member, options, totals, transactions, monthly_report,
     by_day: Object.fromEntries(by_day.map(row => [row.date, row.expense])), by_category,
     work_funds: funds && fundsView(funds, accounts, filters.end), budgets: budget ? budgetView(budget) : [],
