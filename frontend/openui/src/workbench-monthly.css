@@ -42,8 +42,101 @@
 .wb-month-expense { background: #ab593c; }
 .wb-month-refund { background: #546995; }
 .wb-month-transfer { background: #856942; }
+.wb-month-passthrough { background: #5f737d; }
 .wb-month-balance_adjustment { background: #7c607f; }
 .wb-month-dot { display: inline-block; flex: none; width: 9px; height: 9px; border-radius: 50%; }
+
+.wb-month-neutral {
+  background: #f7f8f3;
+  padding: 14px 18px;
+}
+.wb-month-neutral-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 14px;
+  margin-bottom: 11px;
+}
+.wb-month-neutral-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+.wb-month-neutral-head h2 { font-size: 15px; }
+.wb-month-neutral-sub { color: var(--wb-muted); font-size: 12px; margin-top: 2px; }
+.wb-month-neutral-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+}
+.wb-month-neutral-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.wb-month-neutral-item {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding: 11px 13px;
+  background: var(--wb-white);
+  border: 1px solid var(--wb-rule);
+  border-radius: 10px;
+}
+.wb-month-neutral-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--wb-muted);
+}
+.wb-month-neutral-tag {
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--wb-soft);
+  color: var(--wb-muted);
+}
+.wb-month-neutral-item strong {
+  font-size: clamp(16px, 2vw, 22px);
+  letter-spacing: -.03em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.wb-month-neutral-meta, .wb-month-neutral-hint {
+  font-size: 12px;
+  color: var(--wb-muted);
+  overflow-wrap: anywhere;
+}
+.wb-month-neutral-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 2px;
+  font-size: 13px;
+}
+.wb-month-neutral-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.wb-chip-neutral-inflow { color: #2c5b4f; background: #e6f0ec; }
+.wb-chip-neutral-outflow { color: #844835; background: #f6ebe5; }
+.wb-month-neutral-adj {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
 
 .wb-month-day-details {
   display: flex;
@@ -223,4 +316,8 @@
   .wb-month-account-table th, .wb-month-account-table td { padding-inline: 5px; }
   .wb-month-account-row th { font-size: 13px; }
   .wb-month-account-value strong { font-size: 13px; }
+}
+@media (max-width: 680px) {
+  .wb-month-neutral { padding: 12px; }
+  .wb-month-neutral-grid { grid-template-columns: minmax(0, 1fr); }
 }

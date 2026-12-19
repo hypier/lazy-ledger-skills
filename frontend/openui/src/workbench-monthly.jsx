@@ -23,6 +23,90 @@ function MonthlyTotals({ report }) {
   </section>;
 }
 
+function NeutralSummary({ nonBudget, currency, openRows, showDetailLink, onOpenDetail }) {
+  if (!nonBudget) return null;
+  const { transfer, passthrough, balance_adjustment: balanceAdjustment } = nonBudget;
+  const transferMeta = transfer.by_category.length
+    ? transfer.by_category.slice(0, 3).map(item => item.category).join(' · ')
+    : '暂无账户转账';
+
+  return <section className="wb-card wb-month-neutral" aria-label="不计收支汇总">
+    <div className="wb-month-neutral-head">
+      <div>
+        <div className="wb-month-neutral-title">
+          <h2>不计收支汇总</h2>
+          <span className="wb-chip">共 {nonBudget.count} 笔</span>
+        </div>
+        <p className="wb-month-neutral-sub">走账、转账、代付及余额调整不计入家庭收支与结余</p>
+      </div>
+      <div className="wb-month-neutral-actions">
+        {showDetailLink && <button type="button" className="wb-link" onClick={onOpenDetail}>查看明细</button>}
+        <button type="button" className="wb-link" disabled={!nonBudget.count}
+          onClick={() => openRows({ basis: 'non_budget' })} aria-label="查看本月不计收支全部流水">
+          全部流水 <span aria-hidden="true">↗</span>
+        </button>
+      </div>
+    </div>
+    <div className="wb-month-neutral-grid">
+      <article className="wb-month-neutral-item">
+        <div className="wb-month-neutral-label">
+          <span className="wb-month-dot wb-month-transfer" aria-hidden="true" />
+          <span>账户转账</span>
+        </div>
+        <strong>{money(transfer.total, currency)}</strong>
+        <small className="wb-month-neutral-meta">{transferMeta}</small>
+        {transfer.income_adjusted_count > 0 && <small className="wb-month-neutral-hint">
+          另 {transfer.income_adjusted_count} 笔 {money(transfer.income_adjusted_total, currency)} 已计入家庭收入
+        </small>}
+        <div className="wb-month-neutral-footer">
+          <small className="wb-month-count">{transfer.count} 笔</small>
+          <button className="wb-link" type="button" disabled={!transfer.count}
+            onClick={() => openRows({ basis: 'non_budget_transfer' })} aria-label="查看本月不计收支转账流水">
+            查看流水 <span aria-hidden="true">↗</span>
+          </button>
+        </div>
+      </article>
+      <article className="wb-month-neutral-item">
+        <div className="wb-month-neutral-label">
+          <span className="wb-month-dot wb-month-passthrough" aria-hidden="true" />
+          <span>走账与代付</span>
+          <small className="wb-month-neutral-tag">净额</small>
+        </div>
+        <strong>{money(passthrough.net, currency)}</strong>
+        <small className="wb-month-neutral-meta">
+          {passthrough.count > 0
+            ? `流入 ${money(passthrough.inflow, currency)} · 流出 ${money(passthrough.outflow, currency)}`
+            : '暂无走账或代付流水'}
+        </small>
+        <div className="wb-month-neutral-footer">
+          <small className="wb-month-count">{passthrough.count} 笔</small>
+          <button className="wb-link" type="button" disabled={!passthrough.count}
+            onClick={() => openRows({ basis: 'passthrough' })} aria-label="查看本月走账与代付流水">
+            查看流水 <span aria-hidden="true">↗</span>
+          </button>
+        </div>
+      </article>
+      <article className="wb-month-neutral-item">
+        <div className="wb-month-neutral-label">
+          <span className="wb-month-dot wb-month-balance_adjustment" aria-hidden="true" />
+          <span>余额调整</span>
+        </div>
+        <strong>{money(balanceAdjustment.amount, currency)}</strong>
+        <small className="wb-month-neutral-meta">
+          {balanceAdjustment.count > 0 ? '账面核对差额调整' : '暂无余额调整'}
+        </small>
+        <div className="wb-month-neutral-footer">
+          <small className="wb-month-count">{balanceAdjustment.count} 笔</small>
+          <button className="wb-link" type="button" disabled={!balanceAdjustment.count}
+            onClick={() => openRows({ basis: 'non_budget', type: 'balance_adjustment' })} aria-label="查看本月余额调整流水">
+            查看流水 <span aria-hidden="true">↗</span>
+          </button>
+        </div>
+      </article>
+    </div>
+  </section>;
+}
+
 function calendarDays(month, rows) {
   const [year, monthNumber] = month.split('-').map(Number);
   const count = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
@@ -232,11 +316,101 @@ function AccountBreakdown({ rows, currency, openRows }) {
   </ReportSection>;
 }
 
+function NeutralReport({ report, currency, openRows }) {
+  const nonBudget = report.non_budget;
+  if (!nonBudget) {
+    return <ReportSection title="走账与转账">
+      <p className="wb-empty">当前本地账本服务未加载最新接口，请重启 <code>ledger open</code> 后刷新页面。</p>
+    </ReportSection>;
+  }
+  const { transfer, passthrough, balance_adjustment: balanceAdjustment } = nonBudget;
+  const passthroughMax = Math.max(1, ...passthrough.by_group.map(item => Math.abs(Number(item.amount))));
+  const transferMax = Math.max(1, ...transfer.by_category.map(item => Math.abs(Number(item.total))));
+  const passthroughColors = { inflow: '#5f737d', outflow: '#9f6a56' };
+
+  return <>
+    <ReportSection title="走账与代付" action={<button type="button" className="wb-link" disabled={!passthrough.count}
+      onClick={() => openRows({ basis: 'passthrough' })} aria-label="查看走账与代付全部流水">查看全部 <span aria-hidden="true">↗</span></button>}>
+      {passthrough.count > 0 ? <>
+        <p className="wb-note wb-month-account-guide">
+          共 {passthrough.count} 笔 · 流入 {money(passthrough.inflow, currency)}（{passthrough.inflow_count} 笔）· 流出 {money(passthrough.outflow, currency)}（{passthrough.outflow_count} 笔）· 净额 {money(passthrough.net, currency)}
+        </p>
+        <div className="wb-bars">
+          {passthrough.by_group.map(group => {
+            const amount = money(group.amount, currency);
+            return <button key={group.type + ':' + group.category} type="button" className="wb-bar-row"
+              aria-label={`查看走账${group.direction_label}${group.category}流水`}
+              aria-description={`${amount} · ${group.count} 笔`}
+              onClick={() => openRows({ basis: 'passthrough', type: group.type, category: group.category })}>
+              <span className="wb-month-neutral-group">
+                <span className={'wb-chip wb-chip-neutral-' + group.direction}>{group.direction_label}</span>
+                <CategoryLabel category={group.category} />
+              </span>
+              <span className="wb-track" aria-hidden="true">
+                <span style={{
+                  width: Math.abs(Number(group.amount)) / passthroughMax * 100 + '%',
+                  backgroundColor: passthroughColors[group.direction] || '#7c607f',
+                }} />
+              </span>
+              <span className="wb-number wb-report-value"><span>{amount}</span><small>{group.count} 笔</small></span>
+            </button>;
+          })}
+        </div>
+      </> : <p className="wb-empty">这个月暂无走账、代付或其他排除收支的流水。</p>}
+      <p className="wb-note">包含排除在收支之外的走账、代付及报销往来，仅反映资金经手情况，不计入家庭收支与结余。</p>
+    </ReportSection>
+    <ReportSection title="不计收支转账" action={<button type="button" className="wb-link" disabled={!transfer.count}
+      onClick={() => openRows({ basis: 'non_budget_transfer' })} aria-label="查看不计收支转账全部流水">查看全部 <span aria-hidden="true">↗</span></button>}>
+      {transfer.count > 0 ? <>
+        <p className="wb-note wb-month-account-guide">共 {transfer.count} 笔 · 合计 {money(transfer.total, currency)}</p>
+        <div className="wb-bars">
+          {transfer.by_category.map(item => {
+            const amount = money(item.total, currency);
+            return <button key={item.category} type="button" className="wb-bar-row"
+              aria-label={`查看不计收支${item.category}转账流水`}
+              aria-description={`${amount} · ${item.count} 笔`}
+              onClick={() => openRows({ basis: 'non_budget_transfer', category: item.category })}>
+              <span><CategoryLabel category={item.category} /></span>
+              <span className="wb-track" aria-hidden="true">
+                <span style={{
+                  width: Math.abs(Number(item.total)) / transferMax * 100 + '%',
+                  backgroundColor: '#856942',
+                }} />
+              </span>
+              <span className="wb-number wb-report-value"><span>{amount}</span><small>{item.count} 笔</small></span>
+            </button>;
+          })}
+        </div>
+      </> : <p className="wb-empty">这个月暂无不计入收支的账户转账。</p>}
+      {transfer.income_adjusted_count > 0 && <p className="wb-note">
+        另有 {transfer.income_adjusted_count} 笔转账（合计 {money(transfer.income_adjusted_total, currency)}）已按规则计入家庭收入，未重复列在此处。
+        {' '}
+        <button type="button" className="wb-link" onClick={() => openRows({ basis: 'income' })}>查看家庭收入依据 <span aria-hidden="true">↗</span></button>
+      </p>}
+    </ReportSection>
+    <ReportSection title="余额调整">
+      {balanceAdjustment.count > 0 ? <ul className="wb-pairs">
+        <li>
+          <span>账面余额核对调整（{balanceAdjustment.count} 笔）</span>
+          <span className="wb-month-neutral-adj">
+            <strong>{money(balanceAdjustment.amount, currency)}</strong>
+            <button type="button" className="wb-link"
+              onClick={() => openRows({ basis: 'non_budget', type: 'balance_adjustment' })} aria-label="查看余额调整明细流水">
+              查看流水 <span aria-hidden="true">↗</span>
+            </button>
+          </span>
+        </li>
+      </ul> : <p className="wb-empty">这个月暂无余额调整记录。</p>}
+    </ReportSection>
+  </>;
+}
+
 const dimensions = [
   ['date', '按日期'],
   ['type', '按类型'],
   ['category', '按分类'],
   ['account', '按账户'],
+  ['neutral', '走账与转账'],
   ['period', '账单与对比'],
 ];
 
@@ -250,6 +424,7 @@ export function MonthlyDashboard() {
     type: <><TypeBreakdown rows={report.by_type} {...props} /><TransferReport /></>,
     category: <><ExpensePie categories={report.by_category} counts={report.by_category_counts} {...props} /><CategoryReport kind="income" /><CategoryReport kind="expense" /></>,
     account: <AccountBreakdown rows={report.by_account} {...props} />,
+    neutral: <NeutralReport report={report} {...props} />,
     period: <><MonthlyBill /><MonthlyReport /></>,
   };
 
@@ -269,6 +444,8 @@ export function MonthlyDashboard() {
 
   return <div className="wb-month-board">
     <MonthlyTotals report={report} />
+    <NeutralSummary nonBudget={report.non_budget} currency={data.currency} openRows={props.openRows}
+      showDetailLink={reportDimension !== 'neutral'} onOpenDetail={() => setReportDimension('neutral')} />
     <div className="wb-month-tabs" role="tablist" aria-label="统计维度" onKeyDown={navigateTabs}>
       {dimensions.map(([id, label]) => <button key={id} id={'wb-month-tab-' + id} type="button"
         role="tab" aria-controls={'wb-month-panel-' + id} aria-selected={reportDimension === id}

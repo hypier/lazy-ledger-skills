@@ -162,6 +162,16 @@ def parse_when(value):
         if parsed.date() > today.date() + timedelta(days=1):
             parsed = parsed.replace(year=today.year - 1)
         return parsed.isoformat(timespec="seconds")
+    # Date-only inputs use local noon, including compact ISO calendar dates.
+    # An explicit timestamp (even midnight) must keep its original instant.
+    if re.fullmatch(r"\d{8}", value):
+        value = f"{value[:4]}-{value[4:6]}-{value[6:]}"
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        pass
+    else:
+        return datetime(day.year, day.month, day.day, 12).astimezone().isoformat(timespec="seconds")
     try:
         parsed = datetime.fromisoformat(value)
         return parsed.astimezone().isoformat(timespec="seconds")

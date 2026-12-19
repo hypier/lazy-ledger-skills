@@ -1,13 +1,17 @@
 """Local workbench projections use the same financial basis as core reports."""
 import json
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from ledger_core.domain.metrics import budget_progress
 from ledger_core.domain.model import empty_ledger
-from ledger_core.services import workbench
+from ledger_core.domain.validation import validate
+from ledger_core.services import round3_reads, workbench
+from ledger_core.services.common import parse_when
 from ledger_core.storage.repository import Ledger
 
 
@@ -274,6 +278,138 @@ class WorkbenchTest(unittest.TestCase):
             })
             self.assertEqual(accounts[account]["net_expense"], amount)
             self.assertEqual(accounts[account]["counts"]["net_expense"], narrowed["transactions"]["total"])
+            self.assertEqual({row["id"] for row in narrowed["transactions"]["rows"]}, expected_ids)
+
+    def test_old_and_dated_writeoffs_keep_their_period_and_cash_effect(self):
+        self.ledger["transactions"] = [
+            transaction("legacy", "expense", 15, month=9, advance="written_off", account_id="bank"),
+            transaction("advance", "expense", 50, month=10, account_id="bank", advance="written_off",
+                        advance_settlements=[{"transaction_id": "return", "amount": 20}],
+                        writeoff_transaction_id="loss", written_off_amount=30),
+            transaction("return", "income", 20, month=10, day=11, account_id="bank",
+                        relation="reimbursement", related_transaction_id="advance"),
+            transaction("loss", "expense", 30, category="坏账损失", account_id="bank",
+                        balance_effect=False, relation="writeoff", related_transaction_id="advance"),
+        ]
+        self.ledger["budgets"] = [{"id": "monthly", "amount": 100}]
+        validate(self.ledger)
+        for month, spent, expenses, neutral in [
+            ("2026-09", 15, ["legacy"], 0),
+            ("2026-10", 0, [], 2),
+            ("2026-11", 30, ["loss"], 0),
+        ]:
+            data = workbench.payload(self.ledger, {"month": month, "basis": "expense"})
+            report = data["monthly_report"]
+            self.assertEqual(report["totals"]["expense"], spent)
+            self.assertEqual(report["totals"]["income"], 0)
+            self.assertEqual(report["non_budget"]["count"], neutral)
+            self.assertEqual([row["id"] for row in data["transactions"]["rows"]], expenses)
+            rows = [r for r in self.ledger["transactions"] if r["occurred_at"].startswith(month)]
+            self.assertEqual(budget_progress(self.ledger, rows, {"month": month})[0]["spent"], spent)
+            bank = next(a for a in data["accounts"] if a["id"] == "bank")
+            self.assertEqual(bank["balance"], 55)  # 100 - 15 - 50 + 20, no second loss debit
+
+    def test_bare_dates_default_to_local_noon_but_explicit_times_are_preserved(self):
+        for day in ("2026-01-02", "2026-1-2", "2026/01/02", "2026/1/2", "20260102"):
+            self.assertEqual(parse_when(day), datetime(2026, 1, 2, 12).astimezone().isoformat())
+        for value in ("2026-01-02T00:00:00", "2026-01-02 08:35", "2026-01-02T23:30:00-05:00"):
+            self.assertEqual(parse_when(value), datetime.fromisoformat(value).astimezone().isoformat())
+        for value in ("2026-02-29", "2026-01/02"):
+            with self.assertRaises(SystemExit):
+                parse_when(value)
+
+    def test_excluded_transfers_use_transfer_drilldown_and_respect_income_evidence(self):
+        self.ledger.profile = {"reporting": {"version": 1, "income_label": "家庭收入",
+            "income_adjustments": [{"id": "rule", "member": "甲", "label": "调拨收款", "sign": 1,
+                                    "match": {"type": "transfer", "category": "调拨收款"}}]}}
+        for key, category, amount in [("held", "代管转账", 10), ("adjusted", "调拨收款", 12)]:
+            self.ledger["transactions"].append(transaction(
+                key, "transfer", amount, category=category, excluded_from_totals=True,
+                account_id="bank", to_account_id="wallet"))
+        validate(self.ledger)
+        month = "2026-11"
+        report = workbench.payload(self.ledger, {"month": month})["monthly_report"]
+        self.assertEqual(report["totals"]["income"], 72)
+        self.assertEqual(report["totals"]["transfer"], 200)
+        neutral = report["non_budget"]
+        self.assertEqual(neutral["count"], 3)
+        self.assertEqual(neutral["transfer"]["total"], 210)
+        self.assertEqual(neutral["transfer"]["income_adjusted_total"], 12)
+        self.assertEqual(neutral["passthrough"]["count"], 0)
+        for basis, ids in [("non_budget", {"held", "adjustment", "transfer"}),
+                           ("non_budget_transfer", {"held", "transfer"}), ("passthrough", set())]:
+            for rows_only in (False, True):
+                view = workbench.payload(self.ledger, {"month": month, "rows_month": month, "basis": basis},
+                                         rows_only=rows_only)
+                self.assertEqual({r["id"] for r in view["transactions"]["rows"]}, ids)
+            with self.assertRaisesRegex(ValueError, "统计口径"):
+                round3_reads.execute_read("transactions", {"basis": basis}, ledger=self.ledger,
+                                          profile=self.ledger.profile)
+
+    def test_monthly_report_non_budget_summary_and_drilldowns(self):
+        self.ledger.profile = {"reporting": {"version": 1, "income_label": "已核家庭收入",
+            "income_adjustments": [
+                {"id": "work-in", "member": "本人", "label": "调拨收款", "sign": 1,
+                 "match": {"type": "transfer", "category": "工作资金调拨"}},
+            ]}}
+        self.ledger["transactions"] += [
+            transaction("work-in", "transfer", 100, category="工作资金调拨",
+                        account_id="wallet", to_account_id="bank"),
+            transaction("repay", "transfer", 300, category="信用卡还款",
+                        account_id="bank", to_account_id="wallet"),
+            transaction("pt-in", "income", 500, category="其他", excluded_from_totals=True),
+            transaction("pt-out", "expense", 450, category="其他", excluded_from_totals=True),
+            transaction("pt-child", "expense", 50, category="外食", excluded_from_totals=True),
+            transaction("pt-ref", "refund", 20, category="工作走账退款", excluded_from_totals=True),
+            transaction("adv-out", "expense", 80, category="朋友代付", advance="open"),
+            transaction("adv-in", "income", 80, category="代付收回", relation="reimbursement"),
+            transaction("adj-neg", "expense", 3, category="余额调整", excluded_from_totals=True),
+        ]
+        report = workbench.payload(self.ledger, {"month": "2026-11"})["monthly_report"]
+        nb = report["non_budget"]
+        self.assertEqual(nb["count"], 10)
+        self.assertEqual(nb["transfer"], {
+            "count": 2,
+            "total": 500,
+            "income_adjusted_count": 1,
+            "income_adjusted_total": 100,
+            "by_category": [
+                {"category": "信用卡还款", "count": 1, "total": 300},
+                {"category": "账户调拨", "count": 1, "total": 200},
+            ],
+        })
+        self.assertEqual(nb["passthrough"], {
+            "count": 6,
+            "inflow": 600,
+            "inflow_count": 3,
+            "outflow": 580,
+            "outflow_count": 3,
+            "net": 20,
+            "by_group": [
+                {"type": "income", "direction": "inflow", "direction_label": "流入", "category": "其他", "count": 1, "amount": 500},
+                {"type": "expense", "direction": "outflow", "direction_label": "流出", "category": "其他", "count": 1, "amount": 450},
+                {"type": "expense", "direction": "outflow", "direction_label": "流出", "category": "朋友代付", "count": 1, "amount": 80},
+                {"type": "income", "direction": "inflow", "direction_label": "流入", "category": "代付收回", "count": 1, "amount": 80},
+                {"type": "expense", "direction": "outflow", "direction_label": "流出", "category": "外食", "count": 1, "amount": 50},
+                {"type": "refund", "direction": "inflow", "direction_label": "退回", "category": "工作走账退款", "count": 1, "amount": 20},
+            ],
+        })
+        self.assertEqual(nb["balance_adjustment"], {"count": 2, "amount": 7})
+        by_type = {row["id"]: row for row in report["by_type"]}
+        self.assertEqual(sum(by_type[kind]["count"] for kind in ("income", "expense", "refund")) + nb["count"], report["count"])
+
+        checks = [
+            ({"basis": "non_budget"}, {"transfer", "repay", "pt-in", "pt-out", "pt-child", "pt-ref", "adv-out", "adv-in", "adjustment", "adj-neg"}),
+            ({"basis": "non_budget_transfer"}, {"transfer", "repay"}),
+            ({"basis": "non_budget_transfer", "category": "信用卡还款"}, {"repay"}),
+            ({"basis": "passthrough"}, {"pt-in", "pt-out", "pt-child", "pt-ref", "adv-out", "adv-in"}),
+            ({"basis": "passthrough", "type": "expense", "category": "其他"}, {"pt-out"}),
+            ({"basis": "passthrough", "type": "expense", "category": "餐饮"}, set()),
+            ({"basis": "passthrough", "type": "expense", "category": "外食"}, {"pt-child"}),
+            ({"basis": "non_budget", "type": "balance_adjustment"}, {"adjustment", "adj-neg"}),
+        ]
+        for query, expected_ids in checks:
+            narrowed = workbench.payload(self.ledger, {"month": "2026-11", **query})
             self.assertEqual({row["id"] for row in narrowed["transactions"]["rows"]}, expected_ids)
 
 

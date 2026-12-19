@@ -232,6 +232,17 @@ function basisText(filters, accounts) {
   }
   if (filters.id) return '指定流水';
   if (filters.basis === 'work') return '工作结算依据';
+  if (filters.basis === 'non_budget') {
+    if (filters.type === 'balance_adjustment') return '不计收支 · 余额调整';
+    return '不计收支汇总';
+  }
+  if (filters.basis === 'non_budget_transfer') return '不计收支转账';
+  if (filters.basis === 'passthrough') {
+    if (filters.type === 'income') return '走账与代付 · 流入';
+    if (filters.type === 'refund') return '走账与代付 · 退回';
+    if (filters.type === 'expense') return '走账与代付 · 流出';
+    return '走账与代付（不计收支）';
+  }
   return filters.basis === 'income' ? '家庭收入依据' : types[filters.basis];
 }
 

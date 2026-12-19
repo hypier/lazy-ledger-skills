@@ -116,6 +116,59 @@ test('live workbench links charts to filtered transactions and keeps balance rec
   assert.deepEqual(errors, []);
 });
 
+test('monthly neutral flows drill down to the same transfers, passthroughs and adjustments', async t => {
+  const book = await startWorkbench({ empty: true });
+  t.after(book.close);
+  const page = await browser.newPage({ viewport: { width: 390, height: 850 } });
+  t.after(() => page.close());
+  async function post(route, operation_id, params) {
+    const { revision, write_token } = await (await page.request.get(book.origin + '/api/view')).json();
+    const response = await page.request.post(book.origin + '/api/' + route, { data: {
+      expected_revision: revision, context_token: write_token, operation_id, ...params,
+    } });
+    assert.equal(response.status(), 200, await response.text());
+  }
+  await post('categories', 'held', { name: '代管' });
+  await post('categories', 'adjustment', { name: '余额调整' });
+  const excluded = { date: '2026-11-03', account: 'acc_bank', excluded_from_totals: true, category: '代管' };
+  await post('record', 'monthly-neutral', { items: [
+    { ...excluded, type: 'transfer', amount: 42, to_account: 'acc_cash' },
+    { ...excluded, type: 'income', amount: 29 },
+    { ...excluded, type: 'expense', amount: 18 },
+    { ...excluded, type: 'refund', amount: 2 },
+    { ...excluded, type: 'expense', amount: 5, category: '余额调整' },
+    { date: '2026-11-04', account: 'acc_bank', type: 'income', amount: 80 },
+  ] });
+  await page.goto(book.origin + '/app');
+  await field(page, '月份').selectOption('2026-11');
+  await button(page, '统计').click();
+  const summary = page.getByRole('region', { name: '不计收支汇总', exact: true });
+  for (const text of ['共 5 笔', '¥42.00', '¥13.00', '-¥5.00']) await expect(summary).toContainText(text);
+  await button(summary, '查看明细').click();
+  const tab = dimension(page, '走账与转账');
+  await expect(tab).toHaveAttribute('aria-selected', 'true');
+  const panel = page.getByRole('tabpanel', { name: '走账与转账', exact: true });
+  await expect(panel).toContainText('流入 ¥31.00（2 笔）');
+  await expect(panel).toContainText('流出 ¥18.00（1 笔）');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  for (const [label, amount] of [
+    ['查看不计收支代管转账流水', '¥42.00'],
+    ['查看走账流入代管流水', '¥29.00'],
+    ['查看走账流出代管流水', '¥18.00'],
+    ['查看走账退回代管流水', '¥2.00'],
+    ['查看余额调整明细流水', '¥5.00'],
+  ]) {
+    await button(panel, label).click();
+    await expect(flow(page).locator('tbody tr')).toHaveCount(1);
+    await expect(flow(page)).toContainText(amount);
+    await button(page, '统计').click();
+    await tab.click();
+  }
+  await button(summary, '查看本月不计收支全部流水').click();
+  await expect(flow(page).locator('tbody tr')).toHaveCount(5);
+  await expect(flow(page)).not.toContainText('¥80.00');
+});
+
 test('monthly report compares the selected month and drills down by date, category, type and account', async t => {
   const page = await browser.newPage({ viewport: { width: 811, height: 1017 } });
   t.after(() => page.close());
@@ -136,6 +189,11 @@ test('monthly report compares the selected month and drills down by date, catego
     const card = summary.getByRole('article').filter({ has: button(page, `查看本月${label}流水`) });
     await expect(card).toContainText(`${count} 笔`);
   }
+  const neutralSummary = page.getByRole('region', { name: '不计收支汇总', exact: true });
+  await expect(neutralSummary).toContainText('共 1 笔');
+  await expect(neutralSummary).toContainText('¥40.00');
+  const neutralTransferCard = neutralSummary.getByRole('article').filter({ has: button(page, '查看本月不计收支转账流水') });
+  await expect(neutralTransferCard).toContainText('1 笔');
   await expect(dimension(page, '按日期')).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByRole('heading', { name: '每日收支', exact: true })).toBeVisible();
   for (const heading of ['支出占比', '收支类型', '账户收支', '月度账单']) {
@@ -209,6 +267,22 @@ test('monthly report compares the selected month and drills down by date, catego
   await expect(rows).toHaveCount(1);
   await expect(flow(page)).toContainText('十一月调拨');
 
+  await report('走账与转账');
+  await expect(page.getByText('这个月暂无走账、代付或其他排除收支的流水。')).toBeVisible();
+  const neutralTransferBtn = button(page, '查看不计收支账户调拨转账流水');
+  await expect(neutralTransferBtn).toContainText('1 笔');
+  await expect(neutralTransferBtn).toContainText('¥40.00');
+  await neutralTransferBtn.click();
+  await expect(rows).toHaveCount(1);
+  await expect(flow(page)).toContainText('十一月调拨');
+  await expect(page.getByRole('region', { name: '流水筛选' })).toContainText('不计收支转账');
+
+  await report();
+  await button(neutralSummary, '查看本月不计收支全部流水').click();
+  await expect(rows).toHaveCount(1);
+  await expect(flow(page)).toContainText('十一月调拨');
+  await expect(page.getByRole('region', { name: '流水筛选' })).toContainText('不计收支汇总');
+
   await report('按账户');
   const accounts = page.getByRole('region', { name: '账户收支', exact: true });
   const bank = accounts.locator('.wb-month-account-row').filter({ hasText: '测试储蓄卡' });
@@ -245,7 +319,7 @@ test('monthly report compares the selected month and drills down by date, catego
   await page.setViewportSize({ width: 390, height: 850 });
   await expect(bankIncome).toBeVisible();
   await expect(bankNetExpense).toBeVisible();
-  for (const name of ['按账户', '按日期', '按类型', '按分类']) {
+  for (const name of ['按账户', '按日期', '按类型', '按分类', '走账与转账']) {
     await dimension(page, name).click();
     const panel = page.getByRole('tabpanel', { name, exact: true });
     await expect(panel).toBeVisible();

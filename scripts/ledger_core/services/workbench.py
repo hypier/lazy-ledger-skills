@@ -177,6 +177,119 @@ def is_report_refund(tx):
     return tx.get("type") == "refund" and not tx.get("excluded_from_totals")
 
 
+PASSTHROUGH_DIRECTIONS = {
+    "income": ("inflow", "流入"),
+    "refund": ("inflow", "退回"),
+    "expense": ("outflow", "流出"),
+}
+
+
+def non_budget_kind(tx, evidence):
+    """Use the same partition for totals and transaction drilldowns."""
+    if tx["id"] in evidence or counts_as(tx, "expense") or is_report_refund(tx):
+        return None
+    if is_balance_adjustment(tx):
+        return "balance_adjustment"
+    # Excluded transfers still move money between two accounts.
+    return "non_budget_transfer" if tx.get("type") == "transfer" else "passthrough"
+
+
+def non_budget_summary(rows, evidence):
+    """Partition monthly non-income/non-expense flows without double-counting."""
+    total_count = 0
+    income_adjusted_count = 0
+    income_adjusted_total = Decimal(0)
+    transfer_count = 0
+    transfer_total = Decimal(0)
+    transfer_categories = defaultdict(lambda: {"count": 0, "total": Decimal(0)})
+    passthrough_count = 0
+    inflow = Decimal(0)
+    inflow_count = 0
+    outflow = Decimal(0)
+    outflow_count = 0
+    passthrough_groups = defaultdict(
+        lambda: {"count": 0, "amount": Decimal(0), "direction": "other", "direction_label": "其他"}
+    )
+    adj_count = 0
+    adj_amount = Decimal(0)
+
+    for tx in rows:
+        kind = non_budget_kind(tx, evidence)
+        if kind is None:
+            if tx.get("type") == "transfer" and tx["id"] in evidence:
+                income_adjusted_count += 1
+                income_adjusted_total += decimal_amount(tx["amount"])
+            continue
+        amount = decimal_amount(tx["amount"])
+        total_count += 1
+        if kind == "balance_adjustment":
+            adj_count += 1
+            adj_amount += -amount if tx.get("type") == "expense" else amount
+        elif kind == "non_budget_transfer":
+            transfer_count += 1
+            transfer_total += amount
+            group = transfer_categories[primary_category(tx)]
+            group["count"] += 1
+            group["total"] += amount
+        else:
+            passthrough_count += 1
+            tx_type = tx.get("type") or "other"
+            direction, direction_label = PASSTHROUGH_DIRECTIONS.get(tx_type, ("other", "其他"))
+            if direction == "inflow":
+                inflow += amount
+                inflow_count += 1
+            elif direction == "outflow":
+                outflow += amount
+                outflow_count += 1
+            group = passthrough_groups[(tx_type, primary_category(tx))]
+            group["count"] += 1
+            group["amount"] += amount
+            group["direction"] = direction
+            group["direction_label"] = direction_label
+
+    return {
+        "count": total_count,
+        "transfer": {
+            "count": transfer_count,
+            "total": transfer_total,
+            "income_adjusted_count": income_adjusted_count,
+            "income_adjusted_total": income_adjusted_total,
+            "by_category": [
+                {"category": cat, "count": info["count"], "total": info["total"]}
+                for cat, info in sorted(
+                    transfer_categories.items(), key=lambda pair: (-pair[1]["total"], pair[0])
+                )
+            ],
+        },
+        "passthrough": {
+            "count": passthrough_count,
+            "inflow": inflow,
+            "inflow_count": inflow_count,
+            "outflow": outflow,
+            "outflow_count": outflow_count,
+            "net": inflow - outflow,
+            "by_group": [
+                {
+                    "type": tx_type,
+                    "direction": info["direction"],
+                    "direction_label": info["direction_label"],
+                    "category": cat,
+                    "count": info["count"],
+                    "amount": info["amount"],
+                }
+                for (tx_type, cat), info in sorted(
+                    passthrough_groups.items(),
+                    key=lambda pair: (-pair[1]["amount"], pair[0][0], pair[0][1]),
+                )
+            ],
+        },
+        "balance_adjustment": {
+            "count": adj_count,
+            "amount": adj_amount,
+        },
+    }
+
+
 def transfer_totals(rows, total, account):
     groups = defaultdict(list)
     for tx in rows:
@@ -297,10 +410,11 @@ def monthly_report(month, rows, metrics, evidence, work, transfers, parents, acc
         "by_income_category_counts": income_category_counts,
         "work": work,
         "transfers": transfers,
+        "non_budget": non_budget_summary(rows, evidence),
     })
 
 
-def matching_transactions(rows, query, source_index, evidence, work_ids, parents, account_index):
+def matching_transactions(rows, query, source_index, evidence, work_ids, parents, account_index, *, monthly_details=False):
     needle = (query.get("query") or "").strip().casefold()
     target_day = day_filter(query.get("day"))
     basis = query.get("basis")
@@ -313,7 +427,9 @@ def matching_transactions(rows, query, source_index, evidence, work_ids, parents
     group = query.get("income_group")
     member = query.get("member")
     row_id = query.get("id")
-    if basis and basis not in BASIS_TYPES | {"work", "net_expense"}:
+    # Only the monthly workbench supplies full income evidence for these drilldowns.
+    extra = {"non_budget", "non_budget_transfer", "passthrough"} if monthly_details else set()
+    if basis and basis not in BASIS_TYPES | {"work", "net_expense"} | extra:
         raise ValueError("无效的统计口径")
     if tx_type and tx_type not in BASIS_TYPES | {"balance_adjustment"}:
         raise ValueError("无效的流水类型")
@@ -337,6 +453,10 @@ def matching_transactions(rows, query, source_index, evidence, work_ids, parents
             return False
         if basis == "net_expense" and not (counts_as(tx, "expense") or is_report_refund(tx)):
             return False
+        if basis in extra:
+            kind = non_budget_kind(tx, evidence)
+            if kind is None or (basis != "non_budget" and basis != kind):
+                return False
         if account_scope and account_scope != report_account_id(tx, basis, account_index, account_ids_by_name):
             return False
         if group and (effect is None or income_category(tx, effect) != group):
@@ -353,7 +473,9 @@ def matching_transactions(rows, query, source_index, evidence, work_ids, parents
         if category:
             if basis == "expense" and category != parents.get(tx_category, tx_category):
                 return False
-            if basis != "expense" and category not in {tx_category, parents.get(tx_category)}:
+            if basis in {"passthrough", "non_budget_transfer"} and category != tx_category:
+                return False
+            if basis not in {"expense", "passthrough", "non_budget_transfer"} and category not in {tx_category, parents.get(tx_category)}:
                 return False
         if account and account not in {tx.get("account_id"), tx.get("to_account_id")}:
             account_name = account_index.get(account)
@@ -383,7 +505,7 @@ def matching_transactions(rows, query, source_index, evidence, work_ids, parents
 def transaction_page(rows, query, source_index, evidence, work_ids, parents, account_index):
     requested_page = page_number(query.get("page"))
     filtered = sorted(
-        matching_transactions(rows, query, source_index, evidence, work_ids, parents, account_index),
+        matching_transactions(rows, query, source_index, evidence, work_ids, parents, account_index, monthly_details=True),
         key=lambda tx: (tx["occurred_at"], tx["id"]),
         reverse=True,
     )

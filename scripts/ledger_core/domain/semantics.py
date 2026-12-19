@@ -28,8 +28,10 @@ def counts_as(tx, kind):
     if nature in {"not_mine", "transfer"}:
         return False
     if nature == "advance":
-        # New writeoffs are dated loss rows; the original cash movement stays unchanged.
-        return kind == "expense" and tx.get("advance") == "written_off" and not tx.get("writeoff_transaction_id")
+        # A legacy writeoff has no separate loss row. Keep its original date.
+        # Linked writeoffs recognize only the outstanding loss on the new row.
+        return (kind == "expense" and tx.get("advance") == "written_off"
+                and not tx.get("writeoff_transaction_id"))
     return True
 
 
