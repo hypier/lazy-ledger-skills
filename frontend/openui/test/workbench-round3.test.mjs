@@ -204,7 +204,7 @@ test('real all-period totals and five latest rows ignore filters and pagination,
 
 // A detached sign fits the viewport. Measure each amount's text fragments and both endpoints.
 async function checkAmountLines(region, expected) {
-  const amounts = await region.evaluate(root => {
+  const { amounts, overflow } = await region.evaluate(root => {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const results = [];
     for (let node; (node = walker.nextNode());) {
@@ -219,25 +219,34 @@ async function checkAmountLines(region, expected) {
         range.setEnd(node, end);
         range.setStart(node, end - 1);
         const last = range.getBoundingClientRect().top;
-        const card = node.parentElement.closest('small, button, .wb-totals > div, p, td');
+        const card = node.parentElement.closest('small, button, .wb-totals > div, p, td, .ls-net, .ls-value, .v5-limit');
         const bounds = card.getBoundingClientRect();
+        const group = card.closest('.ls-bar, .ls-metrics, .ls-hero, .v5-budget, tr');
+        const peers = group ? [...group.children].filter(el => !el.contains(node)).map(el => el.getBoundingClientRect()) : [];
         results.push({
-          text: match[0], first, last, lines: new Set(rects.map(rect => Math.round(rect.top))).size,
+          text: match[0], first, last, width: innerWidth, lines: new Set(rects.map(rect => Math.round(rect.top))).size,
           fits: bounds.left >= 0 && bounds.right <= innerWidth && card.scrollWidth <= card.clientWidth + 1 &&
-            rects.every(rect => rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1),
+            rects.every(r => r.width > 0 && r.left >= bounds.left - 1 && r.right <= bounds.right + 1 &&
+              !peers.some(p => r.left < p.right && r.right > p.left && r.top < p.bottom && r.bottom > p.top)),
         });
       }
     }
-    return results;
+    return { amounts: results, overflow: root.scrollWidth > root.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth };
   });
+  assert.equal(overflow, false, 'horizontal overflow at ' + amounts[0]?.width);
   for (const text of expected) assert.ok(amounts.some(row => row.text === text), text);
   assert.deepEqual(amounts.filter(row => row.lines !== 1 || row.first !== row.last || !row.fits), []);
 }
 
 async function checkEntryLayout(table, signed) {
   await checkAmountLines(table, signed);
-  assert.ok(await table.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth));
   const collisions = await table.locator('tbody tr').evaluateAll(rows => rows.filter(row => {
+    const headings = row.closest('table').tHead.rows[0].cells;
+    if (innerWidth > 760 && [...row.cells].some((cell, i) => {
+      const column = cell.getBoundingClientRect();
+      const header = headings[i].getBoundingClientRect();
+      return Math.abs(column.left - header.left) > 1 || Math.abs(column.right - header.right) > 1;
+    })) return true;
     const amount = row.querySelector('.ve-number strong').getBoundingClientRect();
     const edit = row.querySelector('button').getBoundingClientRect();
     const overlap = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
@@ -257,29 +266,92 @@ const amountCases = [
         merchant: '较长的合成商户名称用于核对最近流水' },
     ],
   },
-  {
-    name: 'large transfer', empty: true, transfer: '-¥35,000.12', recent: '¥183,567.46',
-    signed: ['+¥142,560.92', '−¥183,567.46', '+¥1,234.56', '¥35,000.12'],
+  ...[
+    [183567.46, '¥183,567.46'],
+    [987654.32, '¥987,654.32', '-¥965,153.40', '-¥843,858.84', '-¥878,858.96'],
+    [1234567.89, '¥1,234,567.89', '-¥1,212,066.97', '-¥1,090,772.41', '-¥1,125,772.53'],
+    [12345678.98, '¥12,345,678.98', '-¥12,323,178.06', '-¥12,201,883.50', '-¥12,236,883.62'],
+  ].map(([expense, recent, budget, net, bank]) => ({
+    name: budget ? 'long merchant ' + expense : 'large transfer',
+    empty: true, transfer: '-¥35,000.12', recent, expense, budget, net, bank,
+    signed: ['+¥142,560.92', '−' + recent, '+¥1,234.56', '¥35,000.12'],
     items: [
       { date: '2026-12-11', type: 'income', amount: 142560.92, merchant: '奖金', category: '收入' },
-      { date: '2026-12-12', type: 'expense', amount: 183567.46, merchant: '家具', category: '其他' },
+      { date: '2026-12-12', type: 'expense', amount: expense, category: '其他',
+        merchant: budget ? '较长的合成商户名称用于核对家具购置及送装费用' : '家具' },
       { date: '2026-12-13', type: 'refund', amount: 1234.56, merchant: '退款', category: '其他' },
       { date: '2026-12-14', type: 'transfer', amount: 35000.12, merchant: '调拨', to_account: 'acc_cash' },
     ].map(item => ({ ...item, account: 'acc_bank' })),
-  },
+  })),
 ];
+
+async function checkPrivateAmounts(page) {
+  await button(page, '隐藏金额').click();
+  const main = page.locator('main');
+  await expect(main).toContainText('••••');
+  for (const value of [await main.innerText(), await main.ariaSnapshot()]) {
+    assert.doesNotMatch(value.replaceAll(',', ''), /¥|\d{5,}\.\d{2}/);
+  }
+  await button(page, '显示金额').click();
+}
+
+async function checkLargeBalances(page, sample) {
+  const budget = page.locator('.v5-budget');
+  await expect(budget).toContainText(sample.budget);
+  const largeScreens = [320, 1040, 1041, 1080, 1148, 1149, 1536].map(width => [width, 1024]);
+  for (const [width, height] of [[1041, 864], [1041, 865], ...largeScreens]) {
+    await page.setViewportSize({ width, height });
+    await checkAmountLines(budget, [sample.budget, '¥22,500.92']);
+    assert.ok(await budget.evaluate(el => el.querySelector('.v5-meters i').clientWidth > 0));
+  }
+  await checkPrivateAmounts(page);
+  await nav(page, '账户').click();
+  const balances = page.getByRole('table', { name: '账户余额' });
+  await expect(balances).toContainText(sample.bank);
+  for (const expanded of [false, true]) {
+    if (expanded) await button(page, '核对详情').click();
+    await expect(button(page, '核对详情')).toHaveAttribute('aria-expanded', String(expanded));
+    for (const width of [320, 360, 375, 390, 600, 601, 602, 820, 821, 840, 867, 868, 1536]) {
+      await page.setViewportSize({ width, height: 1024 });
+      await checkAmountLines(balances, [sample.net, sample.bank]);
+    }
+  }
+  await checkPrivateAmounts(page);
+  await nav(page, '统计').click();
+  for (const label of ['支出分类', '成员支出']) {
+    const monthly = label === '成员支出';
+    if (monthly) await button(page, '查看月报').click();
+    const summary = region(page, '本月收支摘要');
+    const bars = region(page, label);
+    await expect(bars).toContainText(sample.recent);
+    for (const width of [320, 360, 375, 380, 381, 390, 412, 720, 721, 768, 912, 960, 961, 980, 981, 1024, 1040, 1041, 1536]) {
+      await page.setViewportSize({ width, height: 1024 });
+      await checkAmountLines(summary, [sample.net, sample.recent, '¥142,560.92', '¥1,234.56']);
+      await checkAmountLines(bars, [sample.recent]);
+      if (monthly) await checkAmountLines(region(page, '各月记录'), [sample.net, sample.recent]);
+    }
+    await checkPrivateAmounts(page);
+  }
+  await nav(page, '总览').click();
+}
 
 for (const sample of amountCases) test('packaged all-month amounts stay on one line with a ' + sample.name, async t => {
   const book = await startWorkbench({ empty: sample.empty });
   t.after(book.close);
   const page = await newPage(t, 390, book);
-  const view = await (await page.request.get(book.origin + '/api/view')).json();
-  const saved = await page.request.post(book.origin + '/api/record', { data: {
-    expected_revision: view.revision, context_token: view.write_token, operation_id: 'all-month-amounts', items: sample.items,
-  } });
-  assert.equal(saved.status(), 200, await saved.text());
+  async function seed(endpoint, data) {
+    const view = await (await page.request.get(book.origin + '/api/view')).json();
+    const saved = await page.request.post(book.origin + '/api/' + endpoint, { data: {
+      expected_revision: view.revision, context_token: view.write_token, operation_id: 'amounts-' + endpoint, ...data,
+    } });
+    assert.equal(saved.status(), 200, await saved.text());
+  }
+  await seed('record', { items: sample.items });
+  if (sample.budget) await seed('budgets', { month: '2026-12', amount: 22500.92 });
+  const before = await readFile(book.file, 'utf8');
   await page.goto(book.origin + '/app');
-  const widths = [320, 390, 760, 761, 768, 800, 810, 820, 850, 900, 960, 980, 981, 1024, 1536];
+  if (sample.budget) await checkLargeBalances(page, sample);
+  const widths = [320, 390, 760, 761, 768, 800, 810, 819, 820, 850, 900, 960, 966, 967, 980, 981, 1024, 1536];
   const entries = page.getByRole('table', { name: '流水明细' });
   async function checkEntries() {
     const expense = entries.locator('tbody tr').filter({ hasText: '家具' });
@@ -292,10 +364,17 @@ for (const sample of amountCases) test('packaged all-month amounts stay on one l
       for (const width of widths) {
         await page.setViewportSize({ width, height: 844 });
         await checkEntryLayout(entries, sample.signed);
-        await button(expense, '编辑').click({ trial: true });
+        if (!sample.budget || [760, 761, 966, 967, 980, 981].includes(width)) {
+          await button(expense, '编辑').click({ trial: true });
+        }
       }
     }
+    await page.setViewportSize({ width: 761, height: 1024 });
+    await button(expense, '编辑').click();
+    await expect(page.getByRole('dialog').getByLabel('金额', { exact: true })).toHaveValue(String(sample.expense));
+    await page.keyboard.press('Escape');
     await source.click();
+    await checkPrivateAmounts(page);
   }
   if (sample.signed) {
     await button(page, '本月结余').click();
@@ -324,6 +403,7 @@ for (const sample of amountCases) test('packaged all-month amounts stay on one l
     });
   }
   if (sample.signed) await checkEntries();
+  assert.equal(await readFile(book.file, 'utf8'), before);
 });
 
 test('search, private input, back, forward and account-wide drilldown restore the right filters', async t => {
