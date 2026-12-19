@@ -48,6 +48,11 @@ def legacy_parts(s, metrics, basis):
             for item in row["splits"]:
                 result[key, item["id"]] = Part("custody" if item["kind"] == "custody" else "earned",
                     cents(item["amount"]), s.member(item.get("member_id"), work=True))
+        elif row["type"] == "refund" and not row.get("related_transaction_id") and "snapshot" in s.receipt:
+            if row.get("excluded_from_totals"):
+                result[key, "main"] = Part("neutral", n)
+            else:
+                result[key, "main"] = Part("refund", n, s.member(row.get("x_member")))
         elif row["type"] == "refund":
             original = row["related_transaction_id"]
             refunds = s.fact(key).get("refund") or [dict(part="main", amount=row["amount"],

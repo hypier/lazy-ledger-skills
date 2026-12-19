@@ -247,6 +247,62 @@ class NativeMigration(unittest.TestCase):
         self.assertEqual(want["cash"]["sale"]["precision"], 3)
         self.assertEqual(len(want["receipt"]["imports"]), 1)
 
+    def test_preserve_unassigned_owner_literal_member_and_standalone_refund(self):
+        self.book["accounts"][0].pop("owner_id")
+        for field in ("members", "member_ids", "accounts"):
+            self.facts.pop(field)
+        refund = self.book["transactions"][2]
+        refund.pop("related_transaction_id")
+        self.update()
+        self.reject("refund_original")
+        refund.pop("relation")
+        self.update()
+        want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        self.assertIsNone(want["accounts"]["H"]["owner_id"])
+        self.assertEqual(want["parts"]["receipt", "a"].member, "one")
+        self.assertIsNone(want["cash"]["refund"]["original_id"])
+        self.assertEqual(want["statements"]["all"]["totals"]["refund"], 25)
+        self.assertTrue(self.cli()["ok"])
+        self.assertTrue(self.cli(True)["ok"])
+
+    def test_optional_secondary_file_proves_strong_reference_only(self):
+        primary = self.book["transactions"][0]
+        second = dict(provider="bank", transaction_id="aux", file_hash="b" * 64,
+                      raw=dict(amount="3.17", occurred_at="2032-01-04"))
+        primary["sources"].extend([second, second, primary["sources"][0]])
+        self.facts["issuer_domains"]["sale"] = {"bank": "issuer2"}
+        self.update()
+        want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        self.assertEqual(want["refs"]["bank/issuer2", "aux"], "sale")
+        self.assertEqual(len(want["receipt"]["supplementary"]), 2)
+        self.assertFalse(any(ns == "row/" + "b" * 64 for ns, _ in want["refs"]))
+        self.assertTrue(self.cli()["ok"])
+        self.assertTrue(self.cli(True)["ok"])
+
+    def test_declared_file_identity_and_line_stay_mandatory(self):
+        sale = self.book["transactions"][0]
+        second = dict(provider="bank", transaction_id="aux", file_hash="bad", raw=dict(amount="3.17"))
+        sale["sources"].append(second)
+        self.facts["issuer_domains"]["sale"] = {"bank": "issuer2"}
+        self.update()
+        self.reject("row_reference")
+        second.pop("file_hash")
+        second["row"] = 3
+        self.update()
+        self.reject("row_reference")
+        second.update(file_hash=sale["sources"][0]["file_hash"], row=2)
+        self.update()
+        self.reject("row_owner")
+        second["row"] = 999
+        self.update()
+        self.reject("unreported_row")
+        second.pop("row")
+        second["file_hash"] = "b" * 64
+        self.book["transactions"][-1]["sources"] = [dict(provider="bank", transaction_id="aux")]
+        self.facts["issuer_domains"]["dated"] = {"bank": "issuer2"}
+        self.update()
+        self.reject("reference_conflict")
+
     def test_materials_identity_digest_and_redaction(self):
         snapshot = self.seal["snapshot"]
         for field, other, check in (("source_commit", "0" * 40, "snapshot"),

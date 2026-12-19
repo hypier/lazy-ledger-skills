@@ -84,6 +84,11 @@ def parts_for(s, t, txs, parts):
         return
     if kind == "refund":
         original = row.get("related_transaction_id")
+        if original is None and "snapshot" in s.receipt:
+            require(not (links or rule or work or fact.get("refund")), "refund_original")
+            yield allocation(key, "main", "neutral" if excluded else "refund", n,
+                             None if excluded else s.member(row.get("x_member")))
+            return
         require(not links and original in txs and txs[original]["kind"] == "expense" and a
                 and txs[original]["account_id"] == a and before(txs[original], t), "refund_original")
         t["original_id"] = original

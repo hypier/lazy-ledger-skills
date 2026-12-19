@@ -74,17 +74,17 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
             require(DIGEST.fullmatch(key) and key not in history, "history_manifest")
             history[key] = read_verified(folder / "change-history" / (key + ".json"), key, "history").decode("utf-8")
     validate_book(book, sealed["book_id"], history, native=True)
-    facts = sealed["confirmed"]
+    facts = literal_facts(book, settings, sealed["confirmed"])
     validate_facts(book, facts)
     aliases = account_aliases(book, history, facts)
     original = native_baseline(book, settings, old)
     controls, coverage, errors = statements(book, facts, snapshot, Path(manifest).parent)
     tz = ZoneInfo(text(sealed["tz"]))
-    prepared = []
+    prepared, supplementary = [], []
     for i, row in enumerate(book["transactions"], 1):
         try:
             with checked_input():
-                item = native_row(dict(row), facts, tz, i, book["currency"])
+                item = native_row(dict(row), facts, tz, i, book["currency"], supplementary)
                 evidence_time(item, facts["rows"].get(item["id"], {}), tz)
                 prepared.append(item)
         except Rejected as exc:
@@ -103,7 +103,7 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
                                profile=settings, runtime=capabilities, confirmed=facts, statements=controls,
                                prepared=prepared, observations=balances), sha256, old)
     source.receipt.update(original_v2=original, snapshot=dict(snapshot, manifest_sha256=manifest_sha256),
-                          coverage=coverage)
+                          coverage=coverage, supplementary=supplementary)
     validate_statements(source)
     return source
 
@@ -149,6 +149,42 @@ def account_aliases(book, history, facts):
     return aliases
 
 
+def literal_facts(book, profile, confirmed):
+    """Preserve existing labels verbatim. Do not infer ownership from an account name."""
+    require(isinstance(confirmed, dict), "confirmation_fields")
+    facts = dict(confirmed)
+    for field in ("member_ids", "rows", "work_sources"):
+        facts.setdefault(field, {})
+    members = dict(facts.get("members", {}))
+    aliases = facts["member_ids"]
+
+    def retain(label):
+        if label is not None and label not in aliases and label not in members:
+            require(label not in members.values(), "member_mapping", "invalid_reference")
+            members[text(label)] = label
+
+    for row in book["transactions"]:
+        retain(row.get("x_member"))
+        for part in row.get("splits", []):
+            if part.get("member_id") != "未分配":
+                retain(part.get("member_id"))
+    for rule in profile.get("reporting", {}).get("income_adjustments", []):
+        retain(rule.get("member"))
+    declared = facts.get("accounts")
+    if declared is not None:
+        require(isinstance(declared, dict) and declared.keys() == {a["id"] for a in book["accounts"]},
+                "account_confirmation")
+    accounts = {}
+    for a in book["accounts"]:
+        item = {} if declared is None else dict(declared[a["id"]])
+        item.setdefault("role", a.get("role", "household"))
+        owner = a.get("owner_id")
+        retain(owner)
+        item.setdefault("owner_id", aliases.get(owner, owner))
+        accounts[a["id"]] = item
+    return dict(facts, members=members, accounts=accounts)
+
+
 def validate_facts(book, facts):
     required = {"accounts", "members", "member_ids", "rows", "work_sources"}
     require(isinstance(facts, dict) and required <= facts.keys() <= required | {
@@ -185,7 +221,7 @@ def validate_facts(book, facts):
     require(len(set(budgets)) == len(budgets), "duplicate_budget")
 
 
-def native_row(row, facts, tz, index, currency):
+def native_row(row, facts, tz, index, currency, supplementary):
     """Read evidence before resolving aliases. Do not mutate the original v2 document."""
     key = row["id"]
     row.setdefault("currency", currency)
@@ -198,8 +234,10 @@ def native_row(row, facts, tz, index, currency):
         require(row["type"] == "refund" and text(original)
                 and row.get("related_transaction_id") in (None, original), "refund_conflict", row=index)
         row["related_transaction_id"] = original
-    if row["type"] == "refund":
-        require(row.get("related_transaction_id"), "refund_original", "invalid_reference", row=index)
+    if row["type"] == "refund" and not row.get("related_transaction_id"):
+        require(row.get("related_transaction_id") is None and not row.get("relation")
+                and not row.get("work_source") and not any(facts["rows"].get(key, {}).get(k)
+                for k in ("refund", "work_source")), "refund_original", "invalid_reference", row=index)
     if row.get("splits") or row.get("custody_settlements"):
         require(facts["rows"].get(key, {}).get("work_source"), "work_source", row=index)
 
@@ -241,6 +279,23 @@ def native_row(row, facts, tz, index, currency):
         require(row.get("date_only") is True, "time_evidence", row=index)
 
     domains = facts.get("issuer_domains", {})
+    # Keep the complete evidence at its original ordinal in the hash-bound
+    # ledger. Only the active reference projection omits an unclaimed row key.
+    sources = row.get("sources", [])
+    primary = [e for e in sources if e.get("row") is not None or "file_hash" not in e]
+    if len(primary) != len(sources):
+        require(refs(dict(row, sources=primary), domains), "row_reference", "invalid_reference", row=index)
+        for slot, item in enumerate(sources, 1):
+            if item.get("row") is not None or "file_hash" not in item:
+                continue
+            digest = item["file_hash"]
+            require(isinstance(digest, str) and DIGEST.fullmatch(digest) and item.get("transaction_id")
+                    and item.get("raw"), "row_reference", "invalid_reference", row=index)
+            supplementary.append(dict(id=key, slot=slot, file_hash=digest, provider=item["provider"],
+                                      transaction_id=item["transaction_id"]))
+            if item["provider"] not in ("normalized", "csv", "derived"):
+                primary.append({k: v for k, v in item.items() if k != "file_hash"})
+        row["sources"] = primary
     tokens = refs(row, domains)
     if row["source"] == "import":
         require(tokens, "import_reference", "invalid_reference", row=index)
@@ -332,6 +387,7 @@ def validate_statements(source):
             if item.get("id"):
                 require(batch["lines"][str(item["line"])][1] == source.resolve(item["id"]),
                         "statement_owner", "control_mismatch")
+    source.receipt["coverage"]["supplementary"] = len(source.receipt["supplementary"])
     source.receipt["coverage"]["unbatched_rows"] = 0
     by_line = {(digest, item["line"]): item for digest, entry in entries.items()
                for item in entry["reconciliation"]}
@@ -339,12 +395,15 @@ def validate_statements(source):
         key = row["id"]
         if row["type"] == "refund":
             refund = source.rows[key]
-            parent = source.rows[refund["related_transaction_id"]]
-            require(parent["type"] == "expense" and parent.get("account_id")
-                    and refund.get("account_id") == parent["account_id"]
-                    and source.times[parent["id"]][0] <= source.times[key][0], "refund_original", row=index)
+            if refund.get("related_transaction_id"):
+                parent = source.rows[refund["related_transaction_id"]]
+                require(parent["type"] == "expense" and parent.get("account_id")
+                        and refund.get("account_id") == parent["account_id"]
+                        and source.times[parent["id"]][0] <= source.times[key][0], "refund_original", row=index)
+            else:
+                require(key not in source.rules and not refund.get("custody_settlements"), "refund_original", row=index)
         for evidence in row.get("sources", []):
-            if not evidence.get("file_hash"):
+            if not evidence.get("file_hash") or evidence.get("row") is None:
                 continue
             digest, line = evidence["file_hash"], evidence["row"]
             if digest not in entries:

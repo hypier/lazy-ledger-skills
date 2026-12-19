@@ -27,10 +27,14 @@ def source_rows(book):
         for item in row.get("sources", []):
             if not item.get("file_hash") and item.get("row") is None:
                 continue
+            if item.get("row") is None:
+                # A secondary reference need not claim a physical statement line.
+                # It cannot contribute to the index or prove a line disposition.
+                continue
             key = item.get("file_hash"), item.get("row")
             require(isinstance(key[0], str) and DIGEST.fullmatch(key[0]) and type(key[1]) is int and key[1] > 0,
                     "row_reference", "invalid_reference", row=i)
-            require(key not in index, "row_owner", "control_mismatch", row=i)
+            require(key not in index or index[key] == (row, item), "row_owner", "control_mismatch", row=i)
             index[key] = (row, item)
     return index
 
