@@ -128,7 +128,7 @@ class Entry(unittest.TestCase):
     def test_concurrent_confirmation_and_stale(self):
         first, second = [self.confirmed(dict(PREVIEW, op_id=op)) for op in ("a", "b")]
         with closing(db.connect(self.db, readonly=True)) as reader, ThreadPoolExecutor(2) as pool:
-            self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(self.db.read_bytes()[18:20], b"\x02\x02")
             reader.execute("BEGIN")
             self.assertEqual(db.revision(reader), 7)
 
@@ -139,6 +139,7 @@ class Entry(unittest.TestCase):
             self.assertEqual(sum(r["saved"] for r in outcomes), 1)
             self.assertEqual(db.revision(reader), 7)
             reader.rollback()
+            self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual(db.revision(reader), 8)
         index = next(i for i, result in enumerate(outcomes) if not result["saved"])
         self.assertEqual(outcomes[index]["conflicts"], [{"code": "stale_revision"}])
@@ -382,6 +383,14 @@ class Entry(unittest.TestCase):
         self.assertEqual(observation["data"]["rows"][0]["latest"]["cents"], 17)
 
     def test_wrapper_and_isolation(self):
+        # Apple SQLite can retain its own WAL and shared-memory index after
+        # the fixture writer closes. Invalid commands must touch none of them.
+        def snapshot():
+            return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.folder.iterdir()}
+
+        before = snapshot()
+        self.assertIn(self.db.name, before)
+        self.assertLessEqual(before.keys(), {self.db.name + suffix for suffix in ("", "-wal", "-shm")})
         argv = str(ROOT / "scripts" / "ledger")
         env = dict(PATH=os.environ["PATH"], HOME=str(self.folder), TMPDIR=str(self.folder),
                    LAZY_LEDGER_FILE=str(self.folder / "ignored.json"), LAZY_LEDGER_HOME=str(self.folder))
@@ -390,7 +399,7 @@ class Entry(unittest.TestCase):
             proc = subprocess.run([argv, *args], cwd=self.folder, env=env, capture_output=True, timeout=5)
             self.assertEqual(proc.returncode, 2)
             self.assertEqual(json.loads(proc.stderr)["saved"], False)
-        self.assertEqual(list(self.folder.iterdir()), [self.db])
+        self.assertEqual(snapshot(), before)
         for name in ("link", "hard"):
             file = self.folder / (name + ".sqlite")
             if name == "link":

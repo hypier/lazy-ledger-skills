@@ -1,13 +1,16 @@
 """SQLite plumbing for an explicitly selected local book. No path discovery."""
 
+import fcntl
 import hashlib
 import json
 import os
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import tempfile
+import weakref
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .errors import require
@@ -89,9 +92,54 @@ def validate_meta(meta):
         raise ValueError("invalid_time", {}) from None
 
 
-def _open(path, readonly):
+@contextmanager
+def _checkpoint_gate(path):
+    """Do not wait for readers. Commits can still append to the WAL."""
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(directory)
+
+
+class _Writer(sqlite3.Connection):
+    _path = None
+
+    def protect_readers(self, path):
+        # A WAL is already established. Later readers use native WAL locks.
+        self._path = path
+        with _checkpoint_gate(path) as clear:
+            if not clear:
+                self.execute("PRAGMA wal_autocheckpoint=0")
+
+    def close(self):
+        if self._path is None:
+            return super().close()
+        path, self._path = self._path, None
+        # Exclude new inspections across last-close checkpoint and unlink.
+        # If a cold reader or an opening WAL reader already holds the gate,
+        # keep SQLite's WAL alive through writer close with a native read pin.
+        with ExitStack() as scope:
+            try:
+                if not scope.enter_context(_checkpoint_gate(path)):
+                    pin = scope.enter_context(closing(_open(path, True)))
+                    pin.execute("BEGIN")
+                    pin.execute("SELECT singleton FROM meta").fetchall()
+            finally:
+                super().close()
+
+
+def _open(path, readonly, *, cold=False):
+    require(readonly or not cold)
     mode = "ro" if readonly else "rw"
-    conn = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=2, isolation_level=None)
+    uri = f"{path.as_uri()}?mode={mode}" + ("&immutable=1" if cold else "")
+    conn = sqlite3.connect(uri, uri=True, timeout=2, isolation_level=None,
+                           factory=sqlite3.Connection if readonly else _Writer)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys=ON")
@@ -116,19 +164,168 @@ def _path(path):
     return root / path.name
 
 
-def connect(path, *, readonly=False):
-    path = _path(path)
-    require(path.is_file() and path.stat().st_nlink == 1, "unsafe_path")
-    conn = _open(path, readonly)
+def _checked(path, readonly, *, cold=False):
+    conn = _open(path, readonly, cold=cold)
     try:
-        require(conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal")
+        # An immutable handle reports "delete" even for a WAL-format file.
+        # The on-disk read/write versions are checked before that open.
+        if not cold:
+            require(conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal")
         meta = conn.execute("SELECT * FROM meta WHERE singleton=1").fetchone()
         require(meta is not None)
         validate_meta(meta)
+        if not readonly:
+            conn.protect_readers(path)
         return conn
     except BaseException:
         conn.close()
         raise
+
+
+def _generation(path):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe_path")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _has_journal(path):
+    def sidecar(suffix):
+        try:
+            info = os.lstat(str(path) + suffix)
+        except FileNotFoundError:
+            return None
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe_path")
+        return info
+
+    require(sidecar("-journal") is None, "busy")
+    shm, wal = sidecar("-shm"), sidecar("-wal")
+    # Never let a reader synthesize a missing WAL for an orphan index.
+    require(shm is None or wal is not None, "busy")
+    # Older publications may have only an empty WAL, containing no frames.
+    return shm is not None or (wal is not None and wal.st_size > 0)
+
+
+class _ReadCursor:
+    """A cursor may outlive the initial statement or be reused across transactions."""
+
+    def __init__(self, reader):
+        self.connection = reader
+        self._cursor = reader._conn.cursor()
+
+    def execute(self, sql, parameters=()):
+        conn = self.connection._current()
+        if self._cursor.connection is not conn:
+            self._cursor = conn.cursor()
+        self._cursor.execute(sql, parameters)
+        self.connection._check()
+        return self
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        row = next(self._cursor)
+        self.connection._check()
+        return row
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        self.connection._check()
+        return row
+
+    def fetchall(self):
+        rows = self._cursor.fetchall()
+        self.connection._check()
+        return rows
+
+    def fetchmany(self, *args):
+        rows = self._cursor.fetchmany(*args)
+        self.connection._check()
+        return rows
+
+
+class _ColdReader:
+    """Direct, checkpointed view until the first WAL. Never change a pinned view.
+
+    The directory lease is shared across processes, also covering the gap
+    between inspecting the files and SQLite opening the main database. Use
+    a directory rather than the database: SQLite owns its byte-range locks.
+    """
+
+    _authorizer = None
+
+    def __init__(self, path, conn, generation, directory):
+        self._path, self._conn, self._generation = path, conn, generation
+        self._release = weakref.finalize(self, os.close, directory)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def set_authorizer(self, callback):
+        self._conn.set_authorizer(callback)
+        self._authorizer = callback
+
+    def _check(self):
+        # Refuse to return results if a non-cooperating process replaced
+        # or checkpointed the main file underneath this particular snapshot.
+        if self._release.alive:
+            require(self._generation == _generation(self._path), "busy")
+
+    def _current(self):
+        self._check()
+        if self._release.alive and not self._conn.in_transaction and _has_journal(self._path):
+            live = _checked(self._path, True)
+            try:
+                if self._authorizer is not None:
+                    live.set_authorizer(self._authorizer)
+                self._conn.close()
+            except BaseException:
+                live.close()
+                raise
+            self._conn = live
+            self._release()
+        return self._conn
+
+    def cursor(self):
+        return _ReadCursor(self)
+
+    def execute(self, sql, parameters=()):
+        return self.cursor().execute(sql, parameters)
+
+    def close(self):
+        try:
+            self._conn.close()
+        finally:
+            self._release()
+
+
+def connect(path, *, readonly=False):
+    path = _path(path)
+    require(path.is_file() and path.stat().st_nlink == 1, "unsafe_path")
+    if not readonly:
+        return _checked(path, False)
+    # Apple SQLite cannot open a closed WAL database with mode=ro alone;
+    # other builds would create an empty WAL and shared-memory index.
+    with ExitStack() as scope:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        scope.callback(os.close, directory)
+        fcntl.flock(directory, fcntl.LOCK_SH)
+        before = _generation(path)
+        if _has_journal(path):
+            return _checked(path, True)
+        with path.open("rb") as stream:
+            versions = stream.read(20)[18:20]
+        conn = scope.enter_context(closing(_checked(path, True, cold=True)))
+        require(versions == b"\x02\x02")
+        require(before == _generation(path), "busy")
+        if _has_journal(path):
+            return _checked(path, True)
+        reader = _ColdReader(path, conn, before, directory)
+        scope.pop_all()  # Reader owns the connection and lease until close or handoff.
+        return reader
 
 
 @contextmanager
@@ -171,21 +368,13 @@ def new_database(path):
                 check_integrity(conn)
             require(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0, "busy")
         _unused(target)
-        # Some SQLite builds retain an empty WAL on close and require it to
-        # exist for the very first mode=ro reader. Preserve SQLite's own file
-        # before exposing the main database. Never copy a live WAL or shm.
-        wal, published = Path(str(tmp) + "-wal"), Path(str(target) + "-wal")
-        persistent = wal.exists()
+        # Only publish the checkpointed main file. Empty, persistent WALs
+        # from the staging connection stay in the private staging directory.
+        wal = Path(str(tmp) + "-wal")
+        if wal.exists():
+            require(wal.stat().st_size == 0, "backup_invalid")
         try:
-            if persistent:
-                require(wal.stat().st_size == 0, "backup_invalid")
-                os.link(wal, published)
-            try:
-                os.link(tmp, target)
-            except BaseException:
-                if persistent and os.path.samestat(wal.stat(), published.lstat()):
-                    published.unlink()
-                raise
+            os.link(tmp, target)
         except FileExistsError:
             raise ValueError("unsafe_path", {}) from None
         tmp.unlink()

@@ -5,6 +5,7 @@ from contextlib import closing
 from copy import deepcopy
 import json
 import sqlite3
+import sys
 import threading
 
 from test_sqlite_core import LedgerCase, sample
@@ -301,7 +302,18 @@ class Funding(LedgerCase):
                 with self.subTest(statement=statement), self.assertRaisesRegex(ValueError, "read_only"):
                     query.read_sql(ro, statement)
             self.assertEqual(ro.total_changes, 0)
+            if sys.version_info < (3, 11):
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "not authorized"):
+                    ro.execute("PRAGMA query_only=OFF")
+            else:
+                ro.execute("PRAGMA query_only=OFF")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                    ro.execute("DELETE FROM transactions")
+        # Python 3.9 keeps a restrictive idle authorizer after read_sql.
+        # Exercise the URI protection alone on a fresh connection.
+        with closing(db.connect(self.path, readonly=True)) as ro:
             ro.execute("PRAGMA query_only=OFF")
+            self.assertEqual(ro.execute("PRAGMA query_only").fetchone()[0], 0)
             with self.assertRaises(sqlite3.OperationalError):
                 ro.execute("DELETE FROM transactions")
         self.assertEqual(self.view("transactions")["total"], 1)

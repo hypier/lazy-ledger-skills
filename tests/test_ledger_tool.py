@@ -511,13 +511,14 @@ class ReadOnlyConnectionTest(LedgerCase):
     def test_first_read_and_live_wal_use_a_read_only_database(self):
         original = self.db.read_bytes()
         with closing(db.connect(self.db, readonly=True)) as reader:
-            self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(original[18:20], b"\x02\x02")  # WAL read and write versions on disk
             self.assertEqual(reader.execute("PRAGMA query_only").fetchone()[0], 1)
             self.assertEqual(db.revision(reader), 0)
             with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
                 reader.execute("UPDATE meta SET book_id='denied'")
             with closing(db.connect(self.db)) as writer:
                 self.assertEqual(writer.execute("PRAGMA synchronous").fetchone()[0], 2)
+                self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
                 with db.transaction(reader, readonly=True):
                     self.assertEqual(db.revision(reader), 0)
                     self.record(purchase("17"))

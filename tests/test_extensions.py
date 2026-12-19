@@ -4,8 +4,10 @@ No user program, device grant or proposal is portable. Only built-in statement
 parsers produce candidates, and a separate reviewed write accepts them. Check
 the real entry points and distribution, without running legacy converter code.
 """
+from contextlib import closing
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -40,9 +42,20 @@ class ExtensionTest(Fixture):
         self.assertEqual(parsed["items"][0]["amount"], "12.00")
         req = self.request("import", **parsed)
         reviewed = self.confirmed(req)
+        self.assertEqual(set(self.root.iterdir()), entries)
         tampered = dict(reviewed, items=[dict(req["items"][0], amount="12.01")])
         self.reject(tampered, "result_mismatch")
         self.assertEqual(self.snapshot(), before)
+        # The rejected commit opened a real writer. Apple retains both
+        # SQLite sidecars on close even when the transaction rolls back.
+        wal = self.root / (self.db.name + "-wal")
+        shm = self.root / (self.db.name + "-shm")
+        if wal.exists():
+            with closing(sqlite3.connect(":memory:")) as probe:
+                self.assertTrue(probe.execute("SELECT sqlite_source_id()").fetchone()[0].endswith("aapl"))
+            self.assertEqual(wal.stat().st_size, 0)
+            self.assertEqual(shm.stat().st_size, 32768)
+            entries.update((wal, shm))
         self.assertEqual(set(self.root.iterdir()), entries)
         self.assertEqual({p: p.read_bytes() for p in files}, files)
         saved = self.http("POST", "write", reviewed)
