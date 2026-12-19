@@ -1,7 +1,6 @@
 """Presentation must not invent facts, expose private context or mutate a ledger."""
 import copy
 import json
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,8 +10,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from ledger_core.storage import repository
-from ledger_core.services import generative_ui as ui, reports, imports, proposals, profile
-from ledger_core.adapters.runtime_cli import context
+from ledger_core.services import generative_ui as ui, reports, imports, proposals
+from sqlite_entry_case import LedgerCase, purchase
 
 
 class GenerativeUITest(unittest.TestCase):
@@ -139,24 +138,6 @@ class GenerativeUITest(unittest.TestCase):
         self.assertIn("来源记录", Path(saved["artifact"]).read_text())
         self.assertEqual(self.path.read_bytes(), before)
 
-    def test_context_discovers_installed_renderer_without_changing_old_manifest(self):
-        runtime_file = profile.runtime_dir(self.path) / "runtime.json"
-        before = runtime_file.read_bytes()
-        capability = context(self.path, "report")["capabilities"]["presentation"]["openui"]
-        self.assertTrue(capability["read_only"])
-        self.assertTrue(capability["available"])
-        self.assertIn("Budget", capability["components"])
-        self.assertEqual(runtime_file.read_bytes(), before)
-
-    def test_cli_write_output_and_reject_overwriting(self):
-        target = self.path.parent / "report.html"
-        command = [sys.executable, str(ROOT / "scripts/ledger_tool.py"), "report", "build", "--ledger", str(self.path),
-                   "--start", "2026-10-01", "--end", "2026-10-31", "--format", "openui", "--output", str(target)]
-        subprocess.run(command, check=True, capture_output=True)
-        original = target.read_bytes()
-        self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
-        self.assertEqual(target.read_bytes(), original)
-
     def test_agent_source_chooses_nested_layout_and_only_selected_data(self):
         from ledger_core.services import ui_generation as gen
         source = 'root = LedgerView([Section("预算与支出", [Columns([Budget("budgets"), Metric("totals.expense")], 2)], "amber")])'
@@ -228,63 +209,63 @@ class GenerativeUITest(unittest.TestCase):
         with self.assertRaises(ValueError):
             gen.compose(self.report, html_source='<p>x</p>', refs=["profile_document"])
 
-    def test_cli_generation_uses_frozen_data_updates_preview_and_preserves_archive(self):
-        saved = reports.archive(self.path, self.report, format="view-json")
-        source = self.path.parent / "page.openui"
-        source.write_text('root = LedgerView([Metric("totals.expense")])')
-        target = self.path.parent / "preview.html"
-        cli = [sys.executable, str(ROOT / "scripts/ledger_tool.py"), "report"]
-        common = ["--ledger", str(self.path), "--id", saved["report_id"]]
-        def run(*args):
-            return subprocess.run(cli + list(args), text=True, capture_output=True)
-        before = self.path.read_bytes()
-        checked = run("validate", *common, "--openui", str(source))
-        self.assertEqual(checked.returncode, 0, checked.stderr)
-        self.assertTrue(json.loads(checked.stdout)["valid"])
-        data = run("data", *common, "--refs", "totals.expense")
-        self.assertEqual(set(json.loads(data.stdout)["datasets"]), {"totals.expense"})
-        command = ["compose", *common, "--openui", str(source), "--output", str(target)]
-        first = run(*command)
-        self.assertEqual(first.returncode, 0, first.stderr)
-        original = target.read_text()
-        source.write_text('root = LedgerView([Section("新的版式", [Metric("totals.expense")], "violet")])')
-        self.assertNotEqual(run(*command).returncode, 0)
-        replaced = run(*command, "--replace")
-        self.assertEqual(replaced.returncode, 0, replaced.stderr)
-        self.assertNotEqual(target.read_text(), original)
-        archived = run("compose", *common, "--openui", str(source), "--archive")
-        self.assertEqual(archived.returncode, 0, archived.stderr)
-        self.assertNotEqual(json.loads(archived.stdout)["report_id"], saved["report_id"])
-        # Existing archives and arbitrary files cannot be overwritten as previews.
-        denied = run("compose", *common, "--openui", str(source), "--output", str(Path(saved["data"]).parent / "preview.html"), "--replace")
-        self.assertNotEqual(denied.returncode, 0)
-        target.write_text("user file")
-        self.assertNotEqual(run(*command, "--replace").returncode, 0)
-        self.assertEqual(target.read_text(), "user file")
-        source.write_text('root = LedgerView([Metric("invalid")])')
-        error = run("validate", *common, "--openui", str(source))
-        self.assertNotEqual(error.returncode, 0)
-        self.assertFalse(json.loads(error.stderr)["valid"])
-        self.assertEqual(self.path.read_bytes(), before)
-
-    def test_generation_spec_wrapper_works_without_a_ledger(self):
-        result = subprocess.run([str(ROOT / "scripts/ledger"), "report", "ui-spec"], cwd=self.path.parent,
-                                text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        spec = json.loads(result.stdout)
-        self.assertEqual(spec["version"], 2)
-        self.assertIn("schema", spec["library"])
-        self.assertNotIn("schema", spec)
-        self.assertIn("Columns", spec["library"]["components"])
-        self.assertIn("window.ledgerData", spec["html"]["data_global"])
-
-    def test_asset_integrity_and_packaging(self):
-        from package_skill import validate
+    def test_source_renderer_asset_integrity(self):
         manifest, assets = ui.asset_bytes()
         self.assertEqual(manifest["dependencies"]["@openuidev/react-lang"], "1.0.1")
         self.assertTrue(assets["renderer.js"])
+
+
+class PortablePresentationTest(LedgerCase):
+    """Source-only renderer tests above stay independent of the distributable.
+
+    The fixed workbench is the only shipped UI. Save projections as immutable
+    JSON under the dedicated report root. No agent markup or renderer discovery.
+    """
+
+    def test_fixed_assets_are_discoverable_without_changing_the_book(self):
+        from ledger_server import WORKBENCH_ASSETS, WORKBENCH_HTML
+        before = self.snapshot()
+        for url, (name, _) in WORKBENCH_ASSETS.items():
+            self.assertIn(url, WORKBENCH_HTML)
+            self.assertTrue((ROOT / "assets/openui" / name).is_file())
+        self.cli("context", "--task", "report", code=2)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_cli_write_output_and_reject_overwriting(self):
+        folder = self.root / "reports"
+        folder.mkdir(mode=0o700)
+        args = ("query", "--view", "summary", "--report", "report.json")
+        result = self.cli(*args)
+        self.record(purchase())
+        self.cli(*args, code=2)
+        self.assertEqual(json.loads((folder / "report.json").read_bytes()), result)
+        self.cli(*args[:-1], "../other.json", code=2)
+        self.assertFalse((self.root / "other.json").exists())
+
+    def test_cli_freezes_selected_data_and_refuses_generated_html_or_replacement(self):
+        folder = self.root / "reports"
+        folder.mkdir(mode=0o700)
+        self.record(purchase("12.35", note="PRIVATE_SENTINEL"), purchase("9.65"))
+        original = self.cli("query", "--view", "summary", "--report", "frozen.json")
+        self.assertEqual(original["data"]["totals"]["expense"], 2200)
+        self.assertNotIn("PRIVATE_SENTINEL", json.dumps(original))
+        self.record(purchase("1"))
+        self.assertEqual(self.query("summary")["totals"]["expense"], 2300)
+        before = self.snapshot()
+        for action in ("compose", "validate", "data"):
+            self.cli("report", action, "--output", str(folder / "frozen.json"), "--replace", code=2)
+        self.assertEqual(json.loads((folder / "frozen.json").read_bytes()), original)
+        self.assertEqual(before, self.snapshot())
+
+    def test_generation_spec_is_retired_even_without_a_ledger(self):
+        self.cli("report", "ui-spec", db=False, code=2)
+
+    def test_asset_integrity_and_packaging(self):
+        from package_skill import validate
         _, included = validate(ROOT)
-        self.assertIn("assets/openui/renderer.js", included)
+        self.assertIn("assets/openui/workbench.js", included)
+        self.assertIn("assets/openui/workbench.css", included)
+        self.assertNotIn("assets/openui/renderer.js", included)
         self.assertIn("assets/openui/THIRD_PARTY_LICENSES.txt", included)
         self.assertFalse(any("node_modules" in p or p.startswith("frontend/") for p in included))
 

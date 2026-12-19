@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Validate and package the Lazy Ledger skill.
 
-Unlike the generic packager, this one honours `.skillignore` so runtime data
-(ledger JSON, backups, generated reports) never ends up in the distributable.
+Ship only the fixed SQLite application, skill guidance and workbench resources.
+Never enumerate private directories or use a checkout as an implicit file list.
 
 Usage:
     python3 scripts/package_skill.py                 # validate + package to dist/
@@ -15,17 +15,32 @@ import fnmatch
 import hashlib
 import json
 import re
+import stat
 import sys
 import zipfile
 from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
-IGNORE_FILE = SKILL_DIR / ".skillignore"
 FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.S)
 SCALAR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$", re.M)
-REF_LINK_RE = re.compile(r"\]\((references/[^)#]+)\)")
+REF_LINK_RE = re.compile(r"\]\((references/[^)#]+)(?:#[^)]*)?\)")
 REQUIRED_META = ("name", "description")
-OPTIONAL_META = ("version", "license")
+# Every file is required. Adding files in the checkout never expands the package.
+WORKBENCH = ("workbench.js", "workbench.css")
+REQUIRED = {
+    "SKILL.md", "scripts/ledger", "scripts/ledger_tool.py", "scripts/ledger_server.py",
+    *("scripts/ledger_core/" + name for name in (
+        "__init__.py", "schema.sql", "db.py", "errors.py", "write.py", "backup.py",
+        "funds.py", "query.py", "match.py", "statement.py", "domain/__init__.py",
+        "domain/sources.py", "adapters/__init__.py", "adapters/commands.py",
+    )),
+    *("references/" + name + ".md" for name in (
+        "analysis", "bookkeeping-rules", "budget", "habits", "history", "html-report",
+        "image-batch-import", "ledger-schema", "present", "proactive-review",
+        "reconcile-imports", "record", "request", "runtime",
+    )),
+    *("assets/openui/" + name for name in (*WORKBENCH, "build.json", "THIRD_PARTY_LICENSES.txt")),
+}
 
 
 class ValidationError(Exception):
@@ -72,12 +87,50 @@ def is_ignored(rel_path: str, patterns: list[str]) -> bool:
     return False
 
 
+def _source(root: Path, rel: str) -> Path:
+    """Reject linked inputs, including a directory hiding a linked subtree."""
+    path = root
+    try:
+        for part in Path(rel).parts:
+            path = path / part
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise ValidationError(f"unsafe package link: {rel}")
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValidationError(f"unsafe package file: {rel}")
+    except OSError as exc:
+        raise ValidationError(f"missing required package file: {rel}") from exc
+    return path
+
+
+def _manifest(skill_dir: Path) -> dict:
+    """The source build also describes optional renderers outside this package."""
+    try:
+        root = skill_dir / "assets/openui"
+        manifest = json.loads((root / "build.json").read_text(encoding="utf-8"))
+        hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in WORKBENCH}
+        for name, digest in hashes.items():
+            if manifest["sha256"][name] != digest:
+                raise ValueError("stale " + name)
+        dependencies = {k: manifest["dependencies"][k] for k in ("react", "react-dom", "scheduler")}
+        return {"dependencies": dependencies, "sha256": hashes}
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ValidationError("OpenUI assets need rebuilding: " + str(exc)) from exc
+
+
 def validate(skill_dir: Path) -> tuple[str, list[str]]:
     """Return (skill_name, packaged_relative_paths)."""
-    skill_md = skill_dir / "SKILL.md"
-    if not skill_md.exists():
-        raise ValidationError("SKILL.md not found")
+    if skill_dir.is_symlink():
+        raise ValidationError("unsafe package root link")
+    _source(skill_dir, ".skillignore")
+    patterns = load_ignore_patterns(skill_dir)
+    included = sorted(REQUIRED)
+    for rel in included:
+        if is_ignored(rel, patterns):
+            raise ValidationError("Required runtime file filtered from package: " + rel)
+        _source(skill_dir, rel)
 
+    skill_md = skill_dir / "SKILL.md"
     meta = read_frontmatter(skill_md)
     for key in REQUIRED_META:
         value = meta.get(key, "").strip()
@@ -85,13 +138,9 @@ def validate(skill_dir: Path) -> tuple[str, list[str]]:
             raise ValidationError(f"SKILL.md frontmatter is missing required field: {key}")
 
     name = meta["name"].strip()
-    # A checkout directory may carry a repo suffix (this repository is
-    # `lazy-ledger-skills` while the installable skill is `lazy-ledger`).
-    # The packaged archive always uses the frontmatter name.
-    if name != skill_dir.name and not skill_dir.name.startswith(name + "-"):
-        raise ValidationError(f"frontmatter name '{name}' does not match directory '{skill_dir.name}'")
-    if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name):
-        raise ValidationError(f"name '{name}' must be lowercase hyphen-separated")
+    # Worktree names vary. The distribution's top-level path is fixed.
+    if name != "lazy-ledger":
+        raise ValidationError("unexpected skill name")
 
     description = meta["description"].strip()
     if len(description) < 40:
@@ -102,66 +151,15 @@ def validate(skill_dir: Path) -> tuple[str, list[str]]:
 
     # Every reference linked from SKILL.md must exist.
     body = skill_md.read_text(encoding="utf-8")
-    missing = [ref for ref in REF_LINK_RE.findall(body) if not (skill_dir / ref).exists()]
+    missing = [ref for ref in REF_LINK_RE.findall(body) if ref not in REQUIRED]
     if missing:
         raise ValidationError("SKILL.md links to missing references: " + ", ".join(missing))
-
-    for rel in ("scripts/ledger", "scripts/ledger_tool.py", "scripts/ledger_audit.py", "scripts/bill_screenshot.py"):
-        if not (skill_dir / rel).exists():
-            raise ValidationError(f"missing required script: {rel}")
 
     wrapper = skill_dir / "scripts" / "ledger"
     if not wrapper.stat().st_mode & 0o111:
         raise ValidationError("scripts/ledger is not executable; run: chmod +x scripts/ledger")
 
-    patterns = load_ignore_patterns(skill_dir)
-    included = []
-    for path in sorted(skill_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(skill_dir).as_posix()
-        if rel == ".skillignore":
-            continue
-        if is_ignored(rel, patterns):
-            continue
-        included.append(rel)
-
-    if not included:
-        raise ValidationError("no files left to package; check .skillignore")
-
-    required = {"scripts/ledger_core/domain/model.py", "scripts/ledger_core/domain/metrics.py",
-                "scripts/ledger_core/storage/repository.py", "scripts/ledger_core/services/profile.py",
-                "scripts/ledger_core/adapters/runtime_cli.py", "scripts/ledger_core/services/reports.py", "scripts/ledger_core/services/remotes.py",
-                "scripts/ledger_core/adapters/commands.py", "scripts/ledger_core/storage/documents.py", "scripts/ledger_core/services/generative_ui.py",
-                "assets/openui/catalog.json", "assets/openui/renderer.js", "assets/openui/renderer.css",
-                "assets/openui/build.json", "assets/openui/THIRD_PARTY_LICENSES.txt",
-                "assets/openui/validate.cjs", "assets/openui/generation.json", "scripts/ledger_core/services/ui_generation.py",
-                "scripts/ledger_core/services/preview.py", "scripts/ledger_core/services/workbench.py",
-                "assets/openui/workbench.js", "assets/openui/workbench.css"}
-    missing_packaged = sorted(required - set(included))
-    if missing_packaged:
-        raise ValidationError("Required runtime files filtered from package: " + ", ".join(missing_packaged))
-
-    # Built assets and the self-contained Node validator ship together. Prevent a stale
-    # bundle/catalog combination from silently shipping a fallback-only viewer.
-    try:
-        asset_root = skill_dir / "assets/openui"
-        manifest = json.loads((asset_root / "build.json").read_text())
-        catalog = json.loads((asset_root / "catalog.json").read_text())
-        if manifest["renderer"] != catalog["renderer"]:
-            raise ValueError("renderer versions differ")
-        for filename in ("renderer.js", "renderer.css", "catalog.json", "validate.cjs", "generation.json",
-                         "workbench.js", "workbench.css"):
-            if hashlib.sha256((asset_root / filename).read_bytes()).hexdigest() != manifest["sha256"][filename]:
-                raise ValueError("stale " + filename)
-    except (OSError, ValueError, KeyError) as exc:
-        raise ValidationError("OpenUI assets need rebuilding: " + str(exc)) from exc
-
-    # Guard against accidentally shipping a real ledger.
-    leaked = [rel for rel in included if re.search(r"^lazy-ledger.*\.json$", rel)]
-    if leaked:
-        raise ValidationError("runtime ledger would be packaged: " + ", ".join(leaked))
-
+    _manifest(skill_dir)
     return name, included
 
 
@@ -169,14 +167,22 @@ def package(skill_dir: Path, output_dir: Path) -> tuple[Path, list[str]]:
     name, included = validate(skill_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / f"{name}.skill"
-    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+    if target.exists() or target.is_symlink():
+        raise ValidationError("refusing to replace an existing package target")
+    with zipfile.ZipFile(target, "x", zipfile.ZIP_DEFLATED) as archive:
         for rel in included:
-            archive.write(skill_dir / rel, f"{name}/{rel}")
+            if rel == "assets/openui/build.json":
+                archive.writestr(f"{name}/{rel}", json.dumps(_manifest(skill_dir), indent=2) + "\n")
+            else:
+                archive.write(_source(skill_dir, rel), f"{name}/{rel}")
     return target, included
 
 
 def main(argv: list[str]) -> int:
     args = [a for a in argv[1:] if not a.startswith("-")]
+    if len(args) > 1 or any(a.startswith("-") and a != "--validate-only" for a in argv[1:]):
+        print("Usage: package_skill.py [--validate-only] [output_dir]")
+        return 2
     validate_only = "--validate-only" in argv[1:]
     output_dir = Path(args[0]).resolve() if args else SKILL_DIR / "dist"
 
