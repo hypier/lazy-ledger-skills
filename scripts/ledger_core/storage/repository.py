@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 
 from .documents import ledger_lock
+from ..domain import work_funds
+from ..domain.validation import validate
 from ..domain.model import empty_ledger, normalize_ledger, now_iso
 from ..services import profile, runtime
 from . import change_history, transaction
@@ -121,6 +123,14 @@ def save(path, ledger):
             for key in sorted(before.keys() | after.keys()):
                 if before.get(key) != after.get(key):
                     changes.append({"collection": collection, "id": key, "before": copy.deepcopy(before.get(key)), "after": copy.deepcopy(after.get(key))})
+        # Verify transitions against the persisted rows before writing even a history shard.
+        if (any(isinstance(a, dict) and "role" in a for book in (current or {}, ledger)
+                for a in book.get("accounts", []))
+                or any(isinstance(r, dict) and not work_funds.FIELDS.isdisjoint(r) for r in ledger["transactions"])):
+            validate(ledger)
+            undo_of = getattr(ledger, "operation", {}).get("undo_of")
+            events = change_history.hydrate(path, current).get("changes", []) if undo_of else ()
+            work_funds.protect_changes(ledger["transactions"], changes, undo_of=undo_of, history=events)
         change_history.append(path, ledger, {**getattr(ledger, "operation", {}),
             "id": getattr(ledger, "operation", {}).get("id") or "op_" + uuid.uuid4().hex,
             "revision": ledger["revision"], "at": ledger["updated_at"], "changes": changes})

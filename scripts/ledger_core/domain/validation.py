@@ -2,6 +2,7 @@
 from datetime import datetime
 from decimal import Decimal
 from .money import decimal_amount
+from .work_funds import validate_allocations
 
 
 def validate(ledger):
@@ -101,4 +102,5 @@ def validate(ledger):
                 if key in sources and sources[key] != row["id"]:
                     raise ValueError("Source identity occurs on multiple transactions")
                 sources[key] = row["id"]
+    validate_allocations(accounts, rows)
     return ledger
