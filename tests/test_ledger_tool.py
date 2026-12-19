@@ -3,8 +3,10 @@
 Historical names identify the behavior being protected. Only the SQLite interface
 persists records. JSON fixtures are synthetic inputs for read-only diagnostics.
 """
+from contextlib import closing
 import datetime
 import json
+import sqlite3
 from http.client import HTTPConnection
 from types import SimpleNamespace
 import unittest
@@ -13,6 +15,7 @@ from unittest.mock import patch
 from sqlite_entry_case import LedgerCase, ScratchCase, account, purchase
 from test_round3_api import Fixture
 import ledger_server
+from ledger_core import db
 from ledger_core.domain.model import empty_ledger
 from ledger_core.services import analysis, business, habits, inspections, presentation, reports
 from ledger_core.storage import repository
@@ -502,6 +505,32 @@ class LedgerToolTest(LedgerCase):
         self.record(purchase("16", merchant="午饭"), purchase("20", merchant="午饭"))
         self.reject(self.request("record", dict(merchant="午饭", kind="expense", occurred_at="2032-11-02")),
                     "invalid_amount")
+
+
+class ReadOnlyConnectionTest(LedgerCase):
+    def test_first_read_and_live_wal_use_a_read_only_database(self):
+        original = self.db.read_bytes()
+        with closing(db.connect(self.db, readonly=True)) as reader:
+            self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(reader.execute("PRAGMA query_only").fetchone()[0], 1)
+            self.assertEqual(db.revision(reader), 0)
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                reader.execute("UPDATE meta SET book_id='denied'")
+            with closing(db.connect(self.db)) as writer:
+                self.assertEqual(writer.execute("PRAGMA synchronous").fetchone()[0], 2)
+                with db.transaction(reader, readonly=True):
+                    self.assertEqual(db.revision(reader), 0)
+                    self.record(purchase("17"))
+                    self.assertEqual(db.revision(reader), 0)
+                self.assertEqual(db.revision(reader), 1)
+                self.assertEqual(self.db.read_bytes(), original)
+                with closing(db.connect(self.db, readonly=True)) as fresh:
+                    self.assertEqual(fresh.execute("SELECT cents FROM transactions").fetchone()[0], 1700)
+                    # Even if a caller changes the per-connection flag, mode=ro still protects the file.
+                    fresh.execute("PRAGMA query_only=OFF")
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                        fresh.execute("DELETE FROM transactions")
+        self.assertEqual(self.query()["total"], 1)
 
 
 class DocumentStoreTest(ScratchCase):

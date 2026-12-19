@@ -11,6 +11,8 @@ from ledger_core import db
 class RemoteRestoreTest(LedgerCase):
     def setUp(self):
         super().setUp()
+        self.initial_files = {file.name.removeprefix(self.db.name) for file in self.root.iterdir()}
+        self.assertTrue(self.initial_files <= {"", "-wal"})
         self.record(purchase("12"))
         (self.root / "extension-permissions-local.json").write_text('{"token":"local-only"}')
         (self.root / "source-attachment").write_text("private-attachment")
@@ -33,7 +35,8 @@ class RemoteRestoreTest(LedgerCase):
         self.assertNotIn(b"local-only", raw)
         self.assertNotIn(b"private-attachment", raw)
         self.restore(raw)
-        self.assertEqual(list(self.destination.iterdir()), [self.target])
+        self.assertEqual(set(self.destination.iterdir()),
+                         {self.destination / (self.target.name + suffix) for suffix in self.initial_files})
         self.assertEqual(self.sql("SELECT book_id FROM meta", db=self.target), [{"book_id": "demo"}])
         self.assertEqual(self.query(db=self.target)["rows"][0]["cents"], 1200)
         self.restore(raw, "unsafe_path")

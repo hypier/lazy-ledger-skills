@@ -171,8 +171,21 @@ def new_database(path):
                 check_integrity(conn)
             require(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0, "busy")
         _unused(target)
+        # Some SQLite builds retain an empty WAL on close and require it to
+        # exist for the very first mode=ro reader. Preserve SQLite's own file
+        # before exposing the main database. Never copy a live WAL or shm.
+        wal, published = Path(str(tmp) + "-wal"), Path(str(target) + "-wal")
+        persistent = wal.exists()
         try:
-            os.link(tmp, target)
+            if persistent:
+                require(wal.stat().st_size == 0, "backup_invalid")
+                os.link(wal, published)
+            try:
+                os.link(tmp, target)
+            except BaseException:
+                if persistent and os.path.samestat(wal.stat(), published.lstat()):
+                    published.unlink()
+                raise
         except FileExistsError:
             raise ValueError("unsafe_path", {}) from None
         tmp.unlink()
