@@ -4,7 +4,6 @@ from collections import defaultdict
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from ledger_core.storage.documents import write_text_secure
 from ledger_core.domain.model import ledger_preferences
 from ledger_core.domain.metrics import tx_day, month_key, category_parent_map, expense_amount
 
@@ -175,7 +174,6 @@ def render_bill_pack(pack, currency="CNY"):
 def default_bill_html_path(ledger_path, month):
     path = Path(ledger_path)
     target = path.parent / f"{ledger_stem(path)}-bill-{month}.html"
-    target.parent.mkdir(parents=True, exist_ok=True)
     return target
 
 
@@ -189,23 +187,6 @@ def attach_bill_file(pack, ledger_path):
         "exists": path.exists(),
     }
     return attached
-
-
-def render_bill_html(ledger, ledger_path, month=None, output_path=None, template_path=None):
-    from . import reports
-    if template_path:
-        raise ValueError("Fixed templates are retired; use report build")
-    pack = build_bill_pack(ledger, month)
-    chosen = pack["month"]
-    end = last_day_of_month(*map(int, chosen.split("-")))
-    report = reports.from_ledger(ledger, start=chosen+"-01", end=f"{chosen}-{end:02d}")
-    text = reports.render(report, "markdown")
-    saved = find_bill(ledger, chosen)
-    if saved and saved.get("body"):
-        text += "\n## 已保存的月报文字（请结合当前数据复核）\n\n" + saved["body"] + "\n"
-    dest = Path(output_path) if output_path else default_bill_html_path(ledger_path, chosen)
-    write_text_secure(dest, reports.html_document(text))
-    return pack, dest.resolve()
 
 
 def format_list_row(tx):

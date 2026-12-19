@@ -1,21 +1,15 @@
 """Shared validation, account routing and persistence."""
-import functools
 import math
 import re
-import sys
 import uuid
-from contextvars import ContextVar
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from ledger_core.storage.documents import ledger_lock
 from ledger_core.domain.model import now_iso, default_currency, empty_ledger, ledger_preferences, ensure_accounts
 from ledger_core.domain.metrics import category_entries, DEFAULT_CATEGORY_PARENTS
 from ledger_core.domain.semantics import settled_amount, remaining_amount, settle
 from ledger_core.domain.money import decimal_amount
 from ledger_core.domain.sources import repayment_exception
 from ledger_core.storage import repository
-
-_operation = ContextVar("ledger_operation", default=None)
 
 from ledger_core.domain.vocabulary import (ACCOUNT_ALIASES, ACCOUNT_TYPE_TO_METHOD, BILL_MONTH_RE, CATEGORY_KEYWORDS, METHOD_TO_ACCOUNT_TYPE, TRANSFER_ROUTE_RE, VALID_ACCOUNT_TYPES, VALID_ADVANCE_STATES, VALID_METHODS, VALID_RELATIONS, VALID_SOURCES, VALID_TYPES, WEEKDAY_ALIASES, _ACCOUNT_TOKEN)
 
@@ -33,26 +27,6 @@ def safe_amount(value, default=0.0):
 
 def tx_sort_key(tx):
     return str(tx.get("occurred_at") or "") if isinstance(tx, dict) else ""
-
-
-def mutating(func):
-    """Hold the ledger lock across a command's read-modify-write cycle."""
-
-    @functools.wraps(func)
-    def wrapper(args):
-        ledger_path = getattr(args, "ledger", None)
-        if not ledger_path:
-            return func(args)
-        with ledger_lock(ledger_path):
-            token = _operation.set({"id": getattr(args, "operation_id", None) or "op_" + uuid.uuid4().hex,
-                                    "reason": func.__name__, "evidence": {"kind": "command", "input": {
-                                        k: v for k, v in vars(args).items() if k not in {"func", "ledger"}}}})
-            try:
-                return func(args)
-            finally:
-                _operation.reset(token)
-
-    return wrapper
 
 
 def validate_month(value, *, required=False):
@@ -346,35 +320,11 @@ def apply_account_fields(proposal, ledger, *, infer_route=True, use_default=True
     return proposal
 
 
-def load_ledger(path, currency="CNY", create=True, *, current_only=False, read_only=False):
+def load_ledger(path, currency="CNY", create=False, *, current_only=False, read_only=True):
     try:
-        return repository.load(path, currency, create, current_only=current_only, read_only=read_only)
+        return repository.load(path, currency, create=create, current_only=current_only, read_only=read_only)
     except (ValueError, OSError) as exc:
         raise SystemExit(f"Cannot load ledger: {exc}") from exc
-
-
-def save_ledger(path, ledger, *, defer_analysis=False):
-    try:
-        if not isinstance(ledger, repository.Ledger):
-            ledger = repository.Ledger(ledger)
-        from ledger_core.domain.validation import validate
-        validate(ledger)
-        if _operation.get():
-            ledger.operation = _operation.get()
-        if defer_analysis:
-            # Preserve decisions. Readers reconcile them against current evidence.
-            ledger["review_pending"] = True
-            ledger["preferences"].pop("usage_profile", None)
-        else:
-            from .inspections import build_review_queue
-            ledger['review_queue'] = build_review_queue(ledger, include_handled=True)
-            ledger.pop("review_pending", None)
-        repository.save(path, ledger)
-        status = getattr(ledger, "history_status", {})
-        if status.get("state") == "pending":
-            print("Ledger saved; Git history pending. Retry with history save.", file=sys.stderr)
-    except (ValueError, OSError) as exc:
-        raise SystemExit(f"Cannot save ledger: {exc}") from exc
 
 
 def make_id(occurred_at):
