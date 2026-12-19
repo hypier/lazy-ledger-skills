@@ -69,9 +69,10 @@ function FinancePage({ accounts, month, filters, navigate, privateMode, hidePriv
     setEdit({ row });
   }
 
+  const amountText = value => privateMode ? '••••••' : money(value, data.currency);
   const controls = {
     data, privateMode, navigate,
-    amount: value => privateMode ? '••••••' : money(value, data.currency),
+    amount: value => <span className="fa-money">{amountText(value)}</span>,
     privacy: !hidePrivacyToggle && <button className="fa-eye" type="button" aria-label={privateMode ? '显示金额' : '隐藏金额'}
       onClick={() => onPrivacyChange(!privateMode)}><Icon name={privateMode ? 'hidden' : 'eye'} /></button>,
     editor: !privateMode && <button className="fa-action" type="button" onClick={() => openEditor()}>
@@ -87,7 +88,7 @@ function FinancePage({ accounts, month, filters, navigate, privateMode, hidePriv
     </p> : !data ? <p role="status">正在读取{accounts ? '账户' : '预算'}…</p>
       : accounts ? <AccountBalances key={accountId} accountId={accountId} {...controls}
           assets={view.assets} assetError={view.assetError} retry={retry} />
-      : <BudgetProgress {...controls} edit={openEditor} />}
+      : <BudgetProgress {...controls} amountText={amountText} edit={openEditor} />}
     {edit && <BudgetEditor data={data} row={edit.row} privateMode={privateMode}
       cancel={() => setEdit(null)} saved={saved} refresh={() => { setEdit(null); retry(); }} />}
   </div>;

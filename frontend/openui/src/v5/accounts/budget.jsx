@@ -38,7 +38,7 @@ function Remaining({ row, amount, privateMode }) {
   </span>;
 }
 
-export function BudgetProgress({ data, amount, privateMode, privacy, editor, edit, navigate }) {
+export function BudgetProgress({ data, amount, amountText, privateMode, privacy, editor, edit, navigate }) {
   const { month, budgets } = data;
   if (month === 'all') return <section aria-label="预算">
     <div className="fa-line"><h2>预算 {privacy}</h2>{editor}</div>
@@ -46,7 +46,7 @@ export function BudgetProgress({ data, amount, privateMode, privacy, editor, edi
   </section>;
   const total = budgets.find(isTotal);
   const categories = budgets.filter(row => !isTotal(row));
-  const spent = (total ? '已用 ' : '当月支出 ') + amount(total?.spent ?? data.totals.expense);
+  const spent = (total ? '已用 ' : '当月支出 ') + amountText(total?.spent ?? data.totals.expense);
   const time = monthProgress(month);
   const over = !privateMode && total?.over;
   // /view with basis=expense only matches parents. Restrict net_expense to
@@ -61,12 +61,12 @@ export function BudgetProgress({ data, amount, privateMode, privacy, editor, edi
           {total ? amount(over ? -total.remaining : total.remaining) : '未设置总预算'}
         </strong>
         <div className="fa-inline">
-          {total && <>总预算 {amount(total.limit)}
+          {total && <><span>总预算 {amount(total.limit)}</span>
             {!privateMode && <button type="button" aria-label="编辑总支出预算" onClick={() => edit(total)}>
               <Icon name="edit" />编辑
             </button>}</>}
         </div>
-        <button type="button" onClick={() => entries()} aria-label="查看预算支出流水" aria-description={spent}>
+        <button type="button" className="fa-money" onClick={() => entries()} aria-label="查看预算支出流水" aria-description={spent}>
           {spent}<Icon name="arrow" />
         </button>
       </div>

@@ -17,6 +17,7 @@
   & *, & *::before { box-sizing: border-box; }
   & h2, & ul, & dl, & dt, & dd, & p { margin: 0; padding: 0; }
   & strong, & h2, & dd { font-weight: 600; }
+  & .fa-money, & .fa-meter strong { white-space: nowrap; }
   & h2 { font-size: 22px; line-height: 1.4; letter-spacing: .02em; }
   & button, & select, & input { font: inherit; color: inherit; }
   & button {
@@ -66,9 +67,10 @@
   & .fa-net dd, & .fa-available { display: block; font-size: clamp(34px, 3.6vw, 52px); line-height: 1.2; letter-spacing: -.035em; margin: 8px 0; }
   & .fa-credit { margin-top: 6px; font-size: 15px; }
   & .fa-credit .fa-line { border-bottom: 1px solid var(--fa-line); padding: 6px 0; }
-  & .fa-credit span { color: var(--fa-muted); margin-right: auto; }
+  & .fa-credit .fa-line > span { color: var(--fa-muted); margin-right: auto; }
 
-  & table { width: 100%; border-collapse: collapse; table-layout: fixed; margin-top: 12px; }
+  & table { width: 100%; border-collapse: collapse; table-layout: auto; margin-top: 12px; }
+  & table:not(.fa-open) thead th:not(:last-child) { width: 33.333%; }
   & th, & td { text-align: right; padding: 11px 16px; border-bottom: 1px solid var(--fa-line); }
   & th:first-child { text-align: left; }
   & th { font-weight: 500; }
@@ -142,8 +144,9 @@
 @media (max-width: 820px) {
   .ll-v5 .v5-finance {
     gap: 24px;
-    & .fa-totals { grid-template-columns: 1fr 1fr; gap: 12px; }
-    & .fa-net { grid-column: 1/-1; border: none; padding: 0; }
+    & .fa-totals { display: flex; flex-wrap: wrap; gap: 12px; }
+    & .fa-totals > div { flex: 1 1 0; }
+    & .fa-totals .fa-net { flex-basis: 100%; border: none; padding: 0; }
     & .fa-totals dt { font-size: 16px; min-height: 24px; }
     & .fa-budget { grid-template-columns: 1fr; gap: 18px; }
     & .fa-list li { grid-template-columns: 1fr auto; gap: 10px; padding-block: 14px; }
@@ -180,5 +183,28 @@
     & .fa-account .fa-symbol { display: none; }
     & .fa-credit .fa-line { gap: 6px; }
     & dialog { padding: 18px; }
+  }
+}
+
+/* Two independent balances can occupy most of a phone's width. Keep the
+   account link on the left and put its confirmation below its book value. */
+@media (max-width: 400px) {
+  .ll-v5 .v5-finance table:not(.fa-open):has(.fa-account td:last-child strong) {
+    &, & tbody { display: block; }
+    & thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+    & tbody tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 4px 8px;
+      padding: 10px 4px;
+      border-bottom: 1px solid var(--fa-line);
+    }
+    & :is(th, td) { padding: 0; border: 0; }
+    & .fa-group td:empty { display: none; }
+    & .fa-group strong { display: inline; margin-left: 8px; }
+    & .fa-account th { grid-row: span 2; }
+    & .fa-account td { grid-column: 2; }
+    & .fa-account td:not(:empty)::before { content: attr(data-label); margin-right: 8px; color: var(--fa-muted); }
   }
 }
