@@ -26,8 +26,8 @@ def failure(error):
     return {"saved": False, "replayed": False, "conflicts": [conflict(error)]}
 
 
-def isolated_db(path, *, new=False):
-    """Only an explicit database inside a private local scratch directory.
+def scratch_file(path, suffixes):
+    """Only an explicit file inside a private local scratch directory.
 
     Accept macOS system /tmp and /var aliases, but no user-controlled symlinks.
     Never resolve an arbitrary CLI path to see whether it might point into scratch.
@@ -35,20 +35,28 @@ def isolated_db(path, *, new=False):
     raw = str(path)
     if not re.fullmatch(r"/(?:private/)?(?:tmp|var/folders/[^/]+/[^/]+/T)/.+", raw):
         reject("unsafe_path")
-    db = Path(raw)
-    if (db.suffix not in (".db", ".sqlite", ".sqlite3") or str(db) != raw or
-            set(p.lower() for p in db.parts) & {"..", "data", "ledgers", "default", "lazy-ledger", ".lazy-ledger",
-                                               ".agents", ".codex", "skills", "backups", "reports"}):
+    target = Path(raw)
+    if (target.suffix not in suffixes or str(target) != raw or
+            set(p.lower() for p in target.parts) & {"..", "data", "ledgers", "default", "lazy-ledger", ".lazy-ledger",
+                                                   ".agents", ".codex", "skills", "backups", "reports"}):
         reject("unsafe_path")
     try:
-        if os.uname().sysname == "Darwin" and db.parts[1] in ("tmp", "var"):
-            db = Path("/private") / db.relative_to("/")
-        for folder in reversed(db.parents):
+        if os.uname().sysname == "Darwin" and target.parts[1] in ("tmp", "var"):
+            target = Path("/private") / target.relative_to("/")
+        for folder in reversed(target.parents):
             info = folder.lstat()
             if not stat.S_ISDIR(info.st_mode):
                 reject("unsafe_path")
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
             reject("unsafe_path")
+    except OSError:
+        reject("unsafe_path")
+    return target
+
+
+def isolated_db(path, *, new=False):
+    db = scratch_file(path, (".db", ".sqlite", ".sqlite3"))
+    try:
         for suffix in ("", "-wal", "-shm", "-journal"):
             try:
                 info = Path(str(db) + suffix).lstat()

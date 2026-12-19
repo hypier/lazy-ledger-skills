@@ -19,6 +19,11 @@ def oracle(package, sha256, scratch):
         return expected(Source(pkg, sha256, old), old)
 
 
+def check_page(data, offset, total):
+    equal(data["total"], total, "page_total")
+    require(len(data["rows"]) == min(200, total - offset), "incomplete_page", "control_mismatch")
+
+
 def view(query, conn, name, **filters):
     """Collect list views page by page. Summary is unpaged."""
     filters["view"] = name
@@ -34,11 +39,10 @@ def view(query, conn, name, **filters):
         data = result["data"]
         if first is None:
             first = data
-        equal(data["total"], first["total"], "page_total")
+        check_page(data, len(rows), first["total"])
         rows.extend(data["rows"])
         if len(rows) == first["total"]:
             return dict(first, rows=rows)
-        require(data["rows"] and len(rows) < first["total"], "incomplete_page", "control_mismatch")
 
 
 def check_summary(data, flow):

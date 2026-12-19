@@ -386,6 +386,10 @@ class TestMigration(unittest.TestCase):
                      for n in (0, 200, 400)]
             self.assertEqual([len(p) for p in pages], [200, 200, 3])
             self.assertEqual(all_rows, sum(pages, []))
+            with self.assertRaisesRegex(Rejected, "incomplete_page"):
+                check_v2.check_page(dict(total=403, rows=[]), 400, 403)
+            with self.assertRaisesRegex(Rejected, "incomplete_page"):
+                check_v2.check_page(dict(total=403, rows=pages[-1][:-1]), 400, 403)
             self.assertEqual(len({r["id"] for r in all_rows}), 403)
         want = self.expected(pkg)
         with closing(db.connect(self.db)) as conn:

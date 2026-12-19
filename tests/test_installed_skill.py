@@ -57,6 +57,11 @@ class InstalledSkillTest(ScratchCase):
                 try:
                     conn.request("GET", "/api/session")
                     self.assertEqual(json.loads(conn.getresponse().read())["book_id"], "demo")
+                    for view in ("transactions", "accounts", "budget", "members", "summary", "reconcile", "work_funds"):
+                        conn.request("GET", "/api/query?view=" + view)
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(json.loads(response.read())["data"], self.query(view))
                     conn.request("GET", "/app")
                     page = conn.getresponse().read()
                     root = self.scripts.parent / "assets/openui"
@@ -83,7 +88,7 @@ class InstalledSkillTest(ScratchCase):
         self.assertEqual(receipt["controls"]["expense_cents"], 500)
         self.assertTrue(self.write(request)["replayed"])
         self.assertEqual(self.query()["total"], 3)
-        (self.root / "reports").mkdir(mode=0o700)
+        self.assertFalse((self.root / "reports").exists())
         report = self.cli("query", "--view", "summary", "--start", "2032-11-01", "--end", "2032-12-01",
                           "--report", "summary.json")
         self.assertEqual(report["data"]["totals"]["expense"], 4500)
@@ -93,7 +98,9 @@ class InstalledSkillTest(ScratchCase):
         self.reject(self.request("record", purchase("1"), purchase(None)), "invalid_amount")
         self.assertEqual(self.query()["total"], 3)
         target = self.root / "restored.sqlite"
-        self.cli("restore", "--stdin", db=target, stdin=self.snapshot())
+        self.assertFalse((self.root / "backups").exists())
+        name = self.cli("backup")["backup"]
+        self.cli("restore", "--stdin", db=target, stdin=(self.root / "backups" / name).read_bytes())
         self.assertEqual(self.query(db=target), self.query())
         self.assertTrue(self.write(request, db=target)["replayed"])
         for old in ("proposal", "extension", "metadata-migrate", "schema", "history", "record",

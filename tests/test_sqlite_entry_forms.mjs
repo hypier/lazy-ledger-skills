@@ -74,3 +74,15 @@ test('only the selected import row changes and issuer is explicitly supplied', (
   assert.deepEqual(importOptions(form({ accounts: '' })), {});
   assert.deepEqual(importOptions(form({ issuer: 'demo', accounts: 'card=H' })), { issuer: 'demo', accounts: { card: 'H' } });
 });
+
+test('manual row decisions and plain edits keep allocation and evidence actions separate', () => {
+  const original = { action: 'record', items: [{ amount: '1.00' }, { amount: '2.00' }] };
+  const updated = decide(original, { row: 2, candidates: ['payment'] }, 'distinct');
+  assert.deepEqual(updated.items, [original.items[0], { amount: '2.00', distinct_from: ['payment'] }]);
+  const fields = form({ tx_id: 'T', amount: '3.17', kind: 'expense', account_id: 'H',
+    note: 'corrected', ref: '0001', namespace: 'credit/test', part: 'main', purpose: 'expense', share: '3.17' });
+  const row = { id: 'T', cents: 317, kind: 'expense', account_id: 'H', note: 'old' };
+  assert.deepEqual(formPayload('edit', fields, sample, row).items, [{ tx_id: 'T', note: 'corrected' }]);
+  assert.deepEqual(formPayload('link', form({ tx_id: 'T', ref: '0001', namespace: 'credit/test' })).items,
+    [{ tx_id: 'T', refs: [{ ref: '0001', namespace: 'credit/test' }] }]);
+});

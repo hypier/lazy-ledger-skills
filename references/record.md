@@ -6,6 +6,8 @@
 账户含糊时先核对。内部转账和还款本金必须有真实两端，手续费另列。
 
 `edit/link/split/settle` 用条目内的 `tx_id` 定位。已有出款补核销只改分配。
+普通编辑只提交更改过的流水字段，保留已有分配和凭证。补充凭证单独用 `link`，
+不要在 `edit` 中重发 `allocations` 或 `refs`。
 更正旧关联要提供完整 `previous_allocations`、新 `allocations` 和 `evidence`，
 分项去掉 tx_id，先预览再确认。不可清空引用绕过依赖。
 

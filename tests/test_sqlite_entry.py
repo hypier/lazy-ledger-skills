@@ -2,7 +2,6 @@
 from contextlib import closing, redirect_stderr, redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from zoneinfo import ZoneInfo
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from io import BytesIO, StringIO
@@ -17,6 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
@@ -131,8 +131,10 @@ class Entry(unittest.TestCase):
             self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             reader.execute("BEGIN")
             self.assertEqual(db.revision(reader), 7)
+
             def call(body):
                 return self.http(body, expected=(200, 400))
+
             outcomes = list(pool.map(call, [first, second]))
             self.assertEqual(sum(r["saved"] for r in outcomes), 1)
             self.assertEqual(db.revision(reader), 7)
@@ -190,6 +192,13 @@ class Entry(unittest.TestCase):
         self.assertEqual(result, self.cli(["write", "--stdin"], req, 2))
         self.assertEqual(result["conflicts"][0]["code"], "stale_revision")
 
+    def test_database_failure_is_redacted(self):
+        # Corrupt only this disposable book, after the last connection closed.
+        self.db.write_bytes(b"PRIVATE" * 200)
+        result = self.http(PREVIEW, expected=500)
+        self.assertEqual(result, self.cli(["write", "--stdin"], PREVIEW, 2))
+        self.assertEqual(result, dict(saved=False, replayed=False, conflicts=[dict(code="invalid_request")]))
+
     def test_target_and_configuration_guards(self):
         for action in ("edit", "link", "split", "settle"):
             self.http(dict(PREVIEW, action=action, items=[dict(id="T")]), expected=400)
@@ -199,7 +208,8 @@ class Entry(unittest.TestCase):
             self.http(dict(PREVIEW, action=action, items=[dict(delete=True)]), expected=400)
             req = dict(DIRECT, action=action, items=[dict(delete=True, confirm=True)])
             self.cli(["write", "--stdin", "--direct"], req, 2)
-        correction = dict(tx_id="T", previous_allocations=[dict(kind="expense", part="1", cents=317)], allocations=[dict(kind="expense", part="1", cents=317)])
+        parts = [dict(kind="expense", part="1", cents=317)]
+        correction = dict(tx_id="T", previous_allocations=parts, allocations=parts)
         self.http(dict(PREVIEW, action="settle", items=[correction]), expected=400)
         correction["evidence"] = "synthetic"
         self.http(dict(PREVIEW, action="settle", items=[correction]), expected=400)
@@ -208,6 +218,47 @@ class Entry(unittest.TestCase):
         for row, digest in ((0, DIGEST), (False, DIGEST), (1, DIGEST.upper()), (1, "bad")):
             self.http(dict(PREVIEW, action="import", items=[dict(ITEM, row=row)], controls={}, file_hash=digest),
                       expected=400)
+
+    def test_output_directories_are_private_and_never_follow_links(self):
+        other = self.folder / "elsewhere"
+        other.mkdir(mode=0o700)
+        for name, args in (("reports", ["query", "--view", "summary", "--report", "probe.json"]),
+                           ("backups", ["backup"])):
+            target = self.folder / name
+            target.symlink_to(other, target_is_directory=True)
+            self.assertEqual(self.cli(args, b"", 2)["conflicts"][0]["code"], "unsafe_path")
+            self.assertFalse(list(other.iterdir()))
+            target.unlink()
+            target.mkdir()
+            target.chmod(0o755)
+            self.assertEqual(self.cli(args, b"", 2)["conflicts"][0]["code"], "unsafe_path")
+            self.assertFalse(list(target.iterdir()))
+            target.rmdir()
+            self.cli(args, b"")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+            output, = target.iterdir()
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+
+    def test_offline_confirmation_table_cannot_overwrite_a_ledger_or_follow_a_link(self):
+        import bill_screenshot
+        table = self.folder / "rows.tsv"
+        for bad in (self.db, self.folder / "ledger.json", "relative.tsv"):
+            with self.assertRaisesRegex(ValueError, "unsafe_path"):
+                bill_screenshot.write_tsv(bad, [])
+        table.symlink_to(self.db)
+        with self.assertRaisesRegex(ValueError, "unsafe_path"):
+            bill_screenshot.write_tsv(table, [])
+        self.assertEqual(self.revision(), 7)
+
+    def test_edit_retains_allocation_and_evidence(self):
+        item = dict(ITEM, refs=[dict(namespace="credit/test", ref="0001")],
+                    allocations=[dict(kind="expense", part="1", cents=211, member_id="M1"),
+                                 dict(kind="expense", part="2", cents=106)])
+        row = self.save("initial", items=[item])["rows"][0]
+        updated = self.save("edit", "edit", items=[dict(tx_id=row["id"], note="corrected")])["rows"][0]
+        self.assertEqual(updated, dict(row, note="corrected"))
+        self.assertEqual(self.http(path="/api/query?view=transactions", method="GET")["data"]["rows"][0]
+                         ["allocations"], row["allocations"])
 
     def test_offline_file_commands_delegate_to_kernel(self):
         query = ["query", "--view", "summary", "--report"]
@@ -390,12 +441,15 @@ class Entry(unittest.TestCase):
         with closing(db.connect(self.db, readonly=True)) as conn:
             ops = list(conn.execute("SELECT * FROM operations WHERE revision>? ORDER BY revision", (rev,)))
             self.assertEqual([o["action"] for o in ops], [
-                "record", "record", "edit", "link", "delete", "undo", "import", "reconcile", "settings", "budget", "record", "budget",
+                "record", "record", "link", "edit", "delete", "undo", "import", "reconcile", "settings", "budget", "record", "budget",
             ])
             self.assertEqual(ops[4]["op_id"], ops[5]["undo_of"])
             receipts = [json.loads(o["receipt"]) for o in ops]
             self.assertNotEqual(receipts[0]["rows"][0]["id"], receipts[1]["rows"][0]["id"])
+            edited = receipts[3]["rows"][0]
+            self.assertEqual(edited, dict(receipts[2]["rows"][0], note="changed"))
             restored = receipts[5]["rows"][0]
+            self.assertEqual(restored, edited)
             self.assertEqual((restored["id"], restored["note"]), (receipts[0]["rows"][0]["id"], "changed"))
             self.assertEqual(restored["refs"], [dict(namespace="bank/test", ref="0002")])
             self.assertEqual([d["status"] for d in receipts[6]["dispositions"]], ["link", "cancelled"])

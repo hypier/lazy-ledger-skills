@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 import json
+import os
+import stat
 from pathlib import Path
 import sys
 
@@ -54,7 +56,12 @@ def build_parser():
 def output_dir(path, name):
     directory = path.parent / name
     try:
-        directory.mkdir(mode=0o700, exist_ok=True)
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                commands.reject("unsafe_path")
     except OSError:
         commands.reject("unsafe_path")
     return directory

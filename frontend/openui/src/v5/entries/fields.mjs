@@ -42,7 +42,7 @@ export function formPayload(action, form, data, row) {
   if (field('day_order')) item.day_order = Number(field('day_order'));
   if (item.occurred_at) item.date_only = /^\d{4}-\d\d-\d\d$/.test(item.occurred_at);
   if (action === 'record') item.source = 'manual';
-  if (field('ref') || field('namespace')) item.refs = [optional('namespace', 'ref')];
+  if (action !== 'edit' && (field('ref') || field('namespace'))) item.refs = [optional('namespace', 'ref')];
   if (action === 'edit') {
     // Send only edited cash fields. Allocation and evidence changes have
     // their own actions and must not rewrite a linked payment implicitly.

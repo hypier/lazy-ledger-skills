@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import hashlib
-import os
+import tempfile
 import re
 import subprocess
 import sys
@@ -15,17 +15,16 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SWIFT_SRC = SCRIPT_DIR / "ocr_bill.swift"
-OCR_BIN = Path(os.environ.get("LAZY_LEDGER_OCR_BIN", "/tmp/lazy-ledger-ocr-bill"))
 sys.path.insert(0, str(SCRIPT_DIR))
 from ledger_core.services.interpretation import infer_category  # noqa: E402
-from ledger_core.storage.documents import write_text_secure  # noqa: E402
+from ledger_core.adapters.commands import scratch_file  # noqa: E402
+from ledger_core.backup import write_report  # noqa: E402
 
 DATE_RE = re.compile(r"^(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})$")
 DATE_COMPACT_RE = re.compile(r"^(\d{1,2})月(\d{1,2})日(\d{1,2}):(\d{2})$")
 AMOUNT_RE = re.compile(r"^([+-])\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)$")
 HEADER_MONTH_RE = re.compile(r"(\d{4})年(\d{1,2})月")
 HEADER_TOTALS_RE = re.compile(r"支出\s*¥?\s*([0-9,]+(?:\.\d+)?)\s*收入\s*¥?\s*([0-9,]+(?:\.\d+)?)")
-TIMESTAMP_RE = re.compile(r"(20\d{6}\d{6})")
 TRUNC_RE = re.compile(r"[.…⋯]{1,}$|。{2,}$|\.{2,}$")
 
 CHROME = {
@@ -88,79 +87,24 @@ def image_size(path):
 
 
 def find_original_image(path):
-    path = Path(path).expanduser().resolve()
-    if not path.exists():
-        raise SystemExit(f"Image not found: {path}")
+    # The offline helper must not search for a larger image in personal folders.
+    path = scratch_file(path, (".jpg", ".jpeg", ".png", ".webp", ".heic"))
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("unsafe_path", {})
     width, height = image_size(path)
-    info = {"path": path, "width": width, "height": height, "replaced": False, "reason": None}
-    if width and width >= 400:
-        return info
-    needle = TIMESTAMP_RE.search(path.name)
-    names = [path.name]
-    if needle:
-        names.append(needle.group(1))
-    stem = re.sub(r"-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "", path.stem)
-    search_dirs = [
-        Path.home() / "Downloads",
-        Path.home() / "Desktop",
-        Path.home() / "Pictures",
-        path.parent,
-    ]
-    candidates = []
-    for folder in search_dirs:
-        if not folder.is_dir():
-            continue
-        for child in folder.iterdir():
-            if not child.is_file() or child.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".heic"}:
-                continue
-            if child.resolve() == path:
-                continue
-            if any(token in child.name for token in names) or stem and stem in child.name:
-                try:
-                    cw, ch = image_size(child)
-                except (subprocess.CalledProcessError, ValueError):
-                    continue
-                if cw and cw > (width or 0):
-                    candidates.append((cw * (ch or 1), child, cw, ch))
-    if candidates:
-        candidates.sort(reverse=True)
-        _, better, cw, ch = candidates[0]
-        info.update(
-            {
-                "path": better.resolve(),
-                "width": cw,
-                "height": ch,
-                "replaced": True,
-                "reason": f"chat thumbnail {width}x{height} replaced with {cw}x{ch}",
-            }
-        )
-        return info
-    info["reason"] = f"image is only {width}x{height}; OCR will likely fail"
-    return info
-
-
-def ensure_ocr_bin():
-    if sys.platform != "darwin":
-        raise SystemExit("Screenshot OCR uses macOS Vision. Run this on a Mac.")
-    src_mtime = SWIFT_SRC.stat().st_mtime
-    if OCR_BIN.exists() and OCR_BIN.stat().st_mtime >= src_mtime:
-        return OCR_BIN
-    OCR_BIN.parent.mkdir(parents=True, exist_ok=True)
-    compile_result = subprocess.run(
-        ["swiftc", "-O", "-o", str(OCR_BIN), str(SWIFT_SRC)],
-        capture_output=True,
-        text=True,
-    )
-    if compile_result.returncode != 0:
-        raise SystemExit(compile_result.stderr.strip() or "swiftc failed")
-    return OCR_BIN
+    return {"path": path, "width": width, "height": height, "replaced": False, "reason": None}
 
 
 def run_ocr(image_path):
     if sys.platform != "darwin":
-        raise SystemExit("Built-in screenshot OCR requires macOS Vision; use a verified host OCR adapter")
-    binary = ensure_ocr_bin()
-    result = subprocess.run([str(binary), str(image_path)], capture_output=True)
+        raise SystemExit("Built-in screenshot OCR requires macOS Vision")
+    with tempfile.TemporaryDirectory(dir=image_path.parent) as scratch:
+        binary = Path(scratch) / "ocr-bill"
+        compile_result = subprocess.run(["swiftc", "-O", "-o", str(binary), str(SWIFT_SRC)],
+                                        capture_output=True, text=True)
+        if compile_result.returncode != 0:
+            raise SystemExit(compile_result.stderr.strip() or "swiftc failed")
+        result = subprocess.run([str(binary), str(image_path)], capture_output=True)
     if result.returncode != 0:
         err = result.stderr.decode("utf-8", errors="replace").strip()
         raise SystemExit(err or "ocr failed")
@@ -394,16 +338,15 @@ def render_markdown(header, rows):
 
 
 def write_tsv(path, rows):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = scratch_file(path, (".tsv",))
     lines = ["\t".join(TSV_FIELDS)]
     for row in rows:
         lines.append("\t".join(str(row.get(field) or "") for field in TSV_FIELDS))
-    write_text_secure(path, "\n".join(lines) + "\n")
-    return path.resolve()
+    return write_report(path.parent, path.name, "\n".join(lines) + "\n")
 
 
 def prepare(image, output=None, json_out=False, *, account="", method="wechat", bill_label="微信账单截图"):
+    tsv_path = scratch_file(output, (".tsv",))
     info = find_original_image(image)
     ocr = run_ocr(info["path"])
     items = ocr.get("items") or []
@@ -427,7 +370,6 @@ def prepare(image, output=None, json_out=False, *, account="", method="wechat", 
         classified.append(item)
     if not classified:
         raise SystemExit("No complete bill rows (merchant + date + amount) were recognized.")
-    tsv_path = Path(output) if output else Path.cwd() / "wechat-bill-rows.tsv"
     write_tsv(tsv_path, classified)
     markdown = render_markdown(header, classified)
     payload = {
@@ -449,7 +391,7 @@ def prepare(image, output=None, json_out=False, *, account="", method="wechat", 
             print(f"已改用更清晰的原图：{info['path']}（{info['width']}x{info['height']}）\n")
         print(markdown)
         print(f"TSV: {tsv_path}")
-        print("确认前不要 import-tsv。用户说「可以导入」后再写入账本。")
+        print("仅作核对，未写入账本。核实各行后再走统一预览和确认流程。")
     return payload
 
 
@@ -458,7 +400,7 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     p_prepare = sub.add_parser("prepare", help="Recognize rows and write TSV; do not import")
     p_prepare.add_argument("--image", required=True)
-    p_prepare.add_argument("--output", default=None, help="TSV path; default ./wechat-bill-rows.tsv")
+    p_prepare.add_argument("--output", required=True, help="New TSV inside a private scratch directory")
     p_prepare.add_argument("--json", action="store_true")
     p_prepare.add_argument("--account", default="", help="Funding account for recognized rows")
     p_prepare.add_argument("--method", default="wechat", help="Payment method for recognized rows")

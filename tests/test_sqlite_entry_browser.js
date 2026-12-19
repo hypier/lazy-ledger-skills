@@ -82,12 +82,12 @@ async function editUnique(mode) {
   action.dispatchEvent(new Event('change', { bubbles: true }));
   await tick();
 }
-await editUnique('edit');
-fill('note', 'changed');
-await save();
 await editUnique('link');
 fill('namespace', 'bank/test');
 fill('ref', '0002');
+await save();
+await editUnique('edit');
+fill('note', 'changed');
 await save();
 await editUnique('delete');
 await save(true, '确认删除');

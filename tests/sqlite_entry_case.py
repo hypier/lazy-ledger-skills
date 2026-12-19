@@ -31,7 +31,7 @@ class ScratchCase(unittest.TestCase):
     scripts = ROOT / "scripts"
 
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir="/tmp")
+        scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
         self.env = dict(HOME=str(self.root), TMPDIR=str(self.root),

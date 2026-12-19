@@ -1,12 +1,12 @@
 # 账单导入与核对
 
-使用受信任的本机输入。以下为虚构文件示例，格式与来源须由解析器支持。
+使用受信任的本机输入。以下为虚构文件示例，输入只支持 CSV 或 TSV，来源可取 wechat、alipay、bank、credit 或 normalized。
 
 ```sh
 scripts/ledger parse --db "$db" --stdin --format csv --provider bank --issuer demo --account-id H --source-tz Asia/Shanghai < "$scratch/statement.csv"
 ```
 
-也可用 `--accounts '{"card":"H"}'` 指定账户映射。网页仅上传文件字节，
+也可用 `--accounts '{"card":"H"}'` 指定来源名称到有效账户编号的映射。网页仅上传文件字节，
 `POST /api/parse?provider=bank&format=csv`，Content-Type 为 application/octet-stream。
 可在 X-Ledger-Options 传 URL 编码的 JSON 对象，字段限 issuer、account_id、accounts、
 source_tz。上传在隔离目录内暂存，解析结束即清理。单次请求上限 5,000,000 字节。

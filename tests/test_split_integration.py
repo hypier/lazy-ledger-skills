@@ -40,7 +40,9 @@ class SplitIntegration(Fixture):
         self.assertTrue(self.write(confirmed)["replayed"])
         self.assertEqual(self.query()["total"], 1)
         stale = self.request("record", outgoing(identity), expected_revision=0)
-        self.assertEqual(self.http("POST", "write", stale)["conflicts"][0]["code"], "stale_revision")
+        conflict = self.http("POST", "write", stale, 400)
+        self.assertFalse(conflict["saved"])
+        self.assertEqual(conflict["conflicts"], [{"code": "stale_revision"}])
         paid, = self.record(outgoing(identity))
         refund = purchase("1", kind="refund", occurred_at="2033-01-01", original_id=paid["id"],
                           account_id="H", work_source="org", excluded_from_totals=True,
