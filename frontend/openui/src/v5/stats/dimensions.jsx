@@ -135,12 +135,12 @@ export function Members() {
     <Section title="成员收入">
       <Bars rows={Object.entries(data.by_income_member).map(([member, value]) => ({ label: member, value,
         name: '查看' + member + '的收入流水', filters: { basis: 'income', member } })).sort(descending)} />
-      <p className="ls-note">家庭收入包含工作走账调整。原流水收入 {money(data.raw_income)}。</p>
+      <p className="ls-note">拆分流水只计工作所得，缺少归属的所得列为未分配。原流水收入 {money(data.raw_income)}。</p>
       {work?.count > 0 && <>
         <button type="button" className="ls-link" onClick={() => open({ basis: 'work' })}>
           查看工作结算依据 · {work.count} 笔
         </button>
-        <p className="ls-note">工作收款 {money(work.inflow)} · 净走账扣减 {money(work.outflow)} · 工作净所得 {money(work.net)}</p>
+        <p className="ls-note">计入工作收入 {money(work.inflow)} · 净走账扣减 {money(work.outflow)} · 工作净所得 {money(work.net)}</p>
       </>}
     </Section>
     <Section title="成员支出">
@@ -173,10 +173,10 @@ export function NeutralSummary({ onDetail }) {
         <small>{title}</small><strong>{money(value)}</strong><small>{count} 笔</small>
       </button>)}
     </div>
-    <p className="ls-note">以上流水不计入家庭收支与结余。
+    <p className="ls-note">以上金额不计入家庭收支与结余。拆分流水仅列代管部分。
       {transfer.income_adjusted_count > 0 && <button type="button" className="ls-link"
         onClick={() => open({ basis: 'income', type: 'transfer' })}>
-        另有 {transfer.income_adjusted_count} 笔转账 {money(transfer.income_adjusted_total)} 已计入家庭收入
+        {transfer.income_adjusted_count} 笔转账中有 {money(transfer.income_adjusted_total)} 计入家庭收入
       </button>}</p>
   </Section>;
 }

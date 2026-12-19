@@ -6,12 +6,11 @@ currency. A page only limits evidence, never the rows used for calculation.
 from datetime import date, timedelta
 import re
 
-from ..domain.metrics import (budget_progress, category_parent_map, check_currencies,
+from ..domain.metrics import (budget_progress, category_parent_map, check_currencies, expense_amount,
                               json_numbers, summarize, tx_day)
 from ..domain.money import decimal_amount, money_sum
-from ..domain.semantics import counts_as
 from ..storage.repository import Ledger
-from . import analysis, checkup, reporting_basis, workbench
+from . import analysis, checkup, reporting_basis, workbench, work_funds
 from .common import local_today
 from .evidence import sources_for
 
@@ -60,9 +59,11 @@ def _period(params, default="all"):
     return analysis.resolve_period(range_name=name, now=today)
 
 
-def _accounts(book, params):
+def _accounts(book, params, period=None):
     check_currencies(book["accounts"], book["currency"])
-    accounts, groups = workbench.account_view(book)
+    as_of = (period or {}).get("end")
+    all_accounts, groups = workbench.account_view(work_funds.through(book, as_of))
+    accounts = all_accounts
     requested = params.get("account") or params.get("id")
     if requested:
         accounts = [a for a in accounts if requested in (a["id"], a["name"])]
@@ -70,11 +71,10 @@ def _accounts(book, params):
             raise ValueError("Unknown account")
     # Observations are point-in-time evidence and may cover only part of an
     # account. Aggregate current book balances, including overdrawn assets.
-    balances = [decimal_amount(a["balance"]) for a in accounts]
-    totals = {"assets": money_sum(b for b in balances if b > 0),
-              "liabilities": money_sum(-b for b in balances if b < 0), "net_assets": money_sum(balances)}
-    result = {"accounts": accounts, "totals": totals, "basis": "book_balance",
-              "unknown_openings": [a["id"] for a in accounts if not a["opening_confirmed"]]}
+    result = {"accounts": accounts, "totals": work_funds.household_totals(accounts), "basis": "book_balance",
+              "unknown_openings": [a["id"] for a in accounts if not a["opening_confirmed"] and a.get("role") != "work"]}
+    if period is not None:
+        result["work_funds"] = work_funds.project(book, start=period["start"], as_of=as_of, accounts=all_accounts)
     if not requested:
         result["account_balance_groups"] = groups
     return result
@@ -86,7 +86,7 @@ def _select(book, params, period, parents):
                                         category_parents=parents, method=params.get("method"))
     rows = reporting_basis.attributed_rows(rows, book.profile)
     if params.get("member"):
-        rows = [r for r in rows if (r.get("x_member") or "未标注") == params["member"]]
+        rows = [r for r in rows if reporting_basis.matches_member(r, params["member"], "未标注")]
     if params.get("merchant"):
         aliases = book.get("preferences", {}).get("merchant_aliases", {})
         merchant = aliases.get(params["merchant"], params["merchant"])
@@ -148,14 +148,16 @@ def _transactions(book, params, rows, parents, *, default=workbench.PAGE_SIZE, c
     details = _flag(params, "details")
     names = {item["id"]: item["name"] for item in book["accounts"]}
     evidence = _income(page["rows"], book.profile, parents)
+    outgoing = set() if compact else work_funds.outgoing_ids(book, page["rows"])
     output = []
     for tx in page["rows"]:
-        row = workbench.transaction_row(tx, sources_for(tx), evidence.get(tx["id"]), names)
+        row = workbench.transaction_row(tx, sources_for(tx), evidence.get(tx["id"]), names,
+                                        member=params.get("member"), outgoing=tx["id"] in outgoing)
         row.update({k: tx[k] for k in ("relation", "related_transaction_id", "advance", "balance_effect")
                     if k in tx})
         if compact:
             row = {k: row[k] for k in ("id", "occurred_at", "type", "amount", "category", "merchant",
-                                        "member", "income_effect") if row.get(k) is not None}
+                                        "member", "income_effect", "expense_effect") if row.get(k) is not None}
         elif params.get("id") or details:
             row = {**checkup._row(tx), **row}
         output.append(row)
@@ -163,8 +165,9 @@ def _transactions(book, params, rows, parents, *, default=workbench.PAGE_SIZE, c
     return page
 
 
-def _metrics(book, rows, period, parents):
-    return reporting_basis.apply(summarize(rows, period=period, category_parents=parents), rows, book.profile)
+def _metrics(book, rows, period, parents, member):
+    return reporting_basis.apply(summarize(rows, period=period, category_parents=parents),
+                                 rows, book.profile, member=member)
 
 
 def _change(current, previous):
@@ -193,9 +196,9 @@ def _compare(book, params, period, parents, rows, metrics, *, yoy):
     if period.get("kind") == "this-month" and previous["end"][-2:] < period["end"][-2:]:
         current_period["end"] = period["month"] + "-" + previous["end"][-2:]
         rows = [r for r in rows if tx_day(r) <= current_period["end"]]
-        metrics = _metrics(book, rows, current_period, parents)
+        metrics = _metrics(book, rows, current_period, parents, params.get("member"))
     earlier = _select(book, params, previous, parents)
-    prior = _metrics(book, earlier, previous, parents)
+    prior = _metrics(book, earlier, previous, parents, params.get("member"))
     changes = {k + "_change_pct": _change(metrics["totals"][k], prior["totals"][k])
                if earlier and rows else None for k in ("income", "expense", "net")}
     if yoy:
@@ -211,15 +214,15 @@ def _compare(book, params, period, parents, rows, metrics, *, yoy):
 
 
 def _summary(book, params, period, rows, parents):
-    metrics = _metrics(book, rows, period, parents)
+    metrics = _metrics(book, rows, period, parents, params.get("member"))
     evidence = workbench.income_evidence(metrics, rows)
     work, work_ids = workbench.work_summary(rows, evidence, book.profile)
-    expenses = [r for r in rows if counts_as(r, "expense")]
+    expenses = [r for r in rows if expense_amount(r) is not None]
     refunds = [r for r in rows if workbench.is_report_refund(r)]
     members = {}
     for tx in expenses:
         member = tx.get("x_member") or "未标注"
-        members[member] = members.get(member, 0) + decimal_amount(tx["amount"])
+        members[member] = members.get(member, 0) + expense_amount(tx)
     basis = params.get("basis") or params.get("type") or "expense"
     totals = metrics["totals"]
     if basis == "income":
@@ -355,7 +358,7 @@ def execute_read(action, params, *, ledger, profile):
     if not isinstance(action, str) or not isinstance(params, dict) or not isinstance(profile, dict):
         raise ValueError("Expected parameter and profile objects")
     action = action.replace("-", "_")
-    if action not in {"transactions", "accounts", "summary", "overview", "todos", "checkup", "group", "month_check"}:
+    if action not in {"transactions", "accounts", "work_funds", "summary", "overview", "todos", "checkup", "group", "month_check"}:
         raise ValueError("Unsupported read action")
     params = {k: v.strip() if isinstance(v, str) else v for k, v in params.items() if v is not None}
     if "id" in params and not params["id"]:
@@ -371,9 +374,17 @@ def execute_read(action, params, *, ledger, profile):
     if "merchant_aliases" in profile:
         book["preferences"] = {**book.get("preferences", {}), "merchant_aliases": profile["merchant_aliases"]}
     header = {"revision": book["revision"], "currency": book["currency"], "read_only": True}
-    if action == "accounts":
-        return json_numbers({**header, **_accounts(book, params)})
     try:
+        if action in {"accounts", "work_funds"}:
+            period = _period(params)
+            if "as_of" in params:
+                as_of = workbench.day_filter(params["as_of"])
+                if not as_of or (period["start"] and as_of < period["start"]):
+                    raise ValueError("Invalid as_of date")
+                period["end"] = min(as_of, period["end"] or as_of)
+            if action == "accounts":
+                return json_numbers({**header, **_accounts(book, params, period)})
+            return {**header, **work_funds.project(book, start=period["start"], as_of=period["end"])}
         monthly = action in {"overview", "month_check"} or _flag(params, "compare") or _flag(params, "yoy")
         default = "this-month" if monthly and not params.get("day") else "all"
         period = _period(params, default)
@@ -400,7 +411,10 @@ def execute_read(action, params, *, ledger, profile):
                 result = _summary(book, params, period, rows, parents)
                 if action == "overview":
                     accounts = _accounts(book, {})
+                    # Existing account totals are current. Work funds follow the overview period.
+                    funds = work_funds.project(book, start=period["start"], as_of=period["end"])
                     result.update(accounts=accounts["accounts"], account_totals=accounts["totals"],
+                                  work_funds=funds,
                                   unknown_openings=accounts["unknown_openings"], todos=_todos(book, {}, period))
         return json_numbers({**header, "period": period, **result})
     except (SystemExit, OverflowError) as exc:

@@ -5,13 +5,42 @@ from datetime import datetime
 from decimal import Decimal
 from .model import ensure_accounts
 from .money import decimal_amount
-from .semantics import counts_as, nature_of, settlement_of
+from .semantics import counts_as
 from .sources import category_confirmed
 
 WEEKDAY_LABELS = ("一", "二", "三", "四", "五", "六", "日")
 
 def safe_amount(value):
     return decimal_amount(value, default=0)
+
+
+def income_splits(tx, member=None):
+    """Explicit attribution has no fallback to the transfer's own member."""
+    for part in tx.get("splits") or ():
+        if part["kind"] == "income" and (not member or (part.get("member_id") or "未分配") == member):
+            yield part
+
+
+def custody_paid(tx):
+    return sum((decimal_amount(link["amount"]) for link in tx.get("custody_settlements") or ()), Decimal(0))
+
+
+def remaining_payment(tx):
+    """Only the unmatched part can still be spending or a legacy adjustment."""
+    amount = safe_amount(tx.get("amount"))
+    if tx.get("custody_settlements"):
+        amount -= custody_paid(tx)
+        if amount < 0:
+            raise ValueError("Custody settlements exceed payment")
+    return amount
+
+
+def expense_amount(tx):
+    if not counts_as(tx, "expense"):
+        return None
+    amount = remaining_payment(tx)
+    return None if tx.get("custody_settlements") and not amount else amount
+
 
 def json_numbers(value):
     if isinstance(value, Decimal):
@@ -59,6 +88,7 @@ def account_balances(ledger):
         opening = safe_amount(account.get("opening_balance"))
         state[account_id] = {
             "id": account_id,
+            **({"role": account["role"]} if account.get("role") else {}),
             "name": account.get("name"),
             "type": account.get("type"),
             "archived": bool(account.get("archived")),
@@ -155,9 +185,9 @@ def budget_progress(ledger, transactions, period=None):
     by_category = defaultdict(Decimal)
     category_parents = category_parent_map(ledger)
     for tx in transactions:
-        if not counts_as(tx, "expense"):
+        amount = expense_amount(tx)
+        if amount is None:
             continue
-        amount = safe_amount(tx.get("amount"))
         expense_total += amount
         category = tx.get("category")
         if not isinstance(category, str) or not category:
@@ -269,10 +299,25 @@ def summarize(transactions, period=None, previous_transactions=None, previous_pe
     needs_review = []
     excluded_count = 0
     invalid_count = 0
+    split_income_count = 0
     for tx in transactions:
         if not isinstance(tx, dict):
             invalid_count += 1
             continue
+        if tx.get("splits"):
+            # A split is evidence about one receipt, never another cash row.
+            parts = list(income_splits(tx))
+            if parts:
+                split_income_count += 1
+            for part in parts:
+                value = decimal_amount(part["amount"])
+                totals["income"] += value
+                by_income_member[part.get("member_id") or "未分配"] += value
+                by_income_merchant[tx.get("merchant") or "未填来源"] += value
+                by_income_day[tx_day(tx) or "未知"] += value
+            if tx.get("type") == "income":
+                type_counts["split"] += 1
+                continue
         if tx.get("excluded_from_totals"):
             excluded_count += 1
             continue
@@ -280,12 +325,12 @@ def summarize(transactions, period=None, previous_transactions=None, previous_pe
         if not isinstance(tx_type, str) or not tx_type:
             invalid_count += 1
             continue
-        amount = safe_amount(tx.get("amount"))
-        # Ask the rule table instead of re-deriving the conditions here.
-        nature = nature_of(tx)
-        settlement = settlement_of(tx)
-        if not counts_as(tx, "expense") and tx_type == "expense":
-            type_counts["advance"] += 1
+        amount = expense_amount(tx) if tx_type == "expense" else safe_amount(tx.get("amount"))
+        if amount is None:
+            if tx.get("custody_settlements"):
+                excluded_count += 1
+            else:
+                type_counts["advance"] += 1
             continue
         if not counts_as(tx, "income") and tx_type == "income":
             type_counts["advance_returned"] = type_counts.get("advance_returned", 0) + 1
@@ -342,11 +387,12 @@ def summarize(transactions, period=None, previous_transactions=None, previous_pe
         median = sorted(expenses)[len(expenses) // 2]
         threshold = max(median * 3, 200)
         for tx in transactions:
-            if not counts_as(tx, "expense"):
+            amount = expense_amount(tx)
+            if amount is None:
                 continue
-            amount = safe_amount(tx.get("amount"))
             if amount >= threshold:
                 item = compact_candidate(tx)
+                item["amount"] = float(amount)
                 item["reason"] = f"偏大支出（阈值 {threshold:.2f}）"
                 outliers.append(item)
     result = {
@@ -377,7 +423,7 @@ def summarize(transactions, period=None, previous_transactions=None, previous_pe
         "count": sum(type_counts.values()),
         "excluded_count": excluded_count,
         "invalid_count": invalid_count,
-        "income_count": type_counts["income"],
+        "income_count": type_counts["income"] + split_income_count,
         "refund_count": type_counts["refund"],
         "daily_average": daily_average,
         "needs_review": needs_review[:20],

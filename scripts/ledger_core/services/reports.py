@@ -3,7 +3,7 @@ import html
 import json
 import uuid
 from ..domain.model import now_iso
-from ..domain.metrics import summarize, budget_progress, account_balances, category_parent_map
+from ..domain.metrics import summarize, budget_progress, account_balances, category_parent_map, expense_amount
 from ..domain.semantics import counts_as
 from ..storage import repository
 from ..storage.documents import atomic_write_json, write_text_secure, read_json
@@ -26,13 +26,15 @@ def from_ledger(ledger, *, start, end, history_state=None):
     period = {"label": f"{start} 至 {end}", "start": start, "end": end,
               "month": start[:7] if start[:7] == end[:7] else None}
     metrics = summarize(rows, period=period, category_parents=category_parent_map(ledger))
-    from . import reporting_basis
+    from . import reporting_basis, work_funds
     reporting_basis.apply(metrics, rows, ledger.profile)
     metrics["budgets"] = budget_progress(ledger, rows, period)
     metrics["accounts"] = account_balances(ledger)
-    evidence = {kind: [r["id"] for r in rows if counts_as(r, kind)] for kind in ("expense", "income", "refund")}
+    metrics["work_funds"] = work_funds.project(ledger, start=start, as_of=end)
+    evidence = {kind: [r["id"] for r in rows if counts_as(r, kind)] for kind in ("income", "refund")}
+    evidence["expense"] = [r["id"] for r in rows if expense_amount(r) is not None]
     if metrics.get("income_evidence") is not None:
-        evidence["income"] = [e["transaction_id"] for e in metrics["income_evidence"]]
+        evidence["income"] = list(dict.fromkeys(e["transaction_id"] for e in metrics["income_evidence"]))
     report = {"version": 1, "id": "report_" + uuid.uuid4().hex, "generated_at": now_iso(),
               "context": context_token(ledger), "currency": ledger["currency"], "period": period,
               "metrics": metrics, "evidence": evidence, "transactions": rows,
@@ -92,7 +94,16 @@ def render(report, format="markdown", *, layout=None):
     if report["metrics"].get("income_basis"):
         lines.insert(4, "收入口径：" + report["metrics"]["income_basis"]["label"] + "；原流水收入 " + str(report["metrics"]["raw_totals"]["income"]) + "，仅供核对，不重复相加。")
         lines.extend(["### 收入加项与扣减", ""])
-        lines.extend(f"- {e['transaction_id']} · {e['label']} · {e['contribution']:+.2f}" for e in report["metrics"]["income_evidence"])
+        for entry in report["metrics"]["income_evidence"]:
+            label = entry["label"]
+            if "split_id" in entry:
+                label += f" · {entry['split_id']} · {entry['member']}"
+            lines.append(f"- {entry['transaction_id']} · {label} · {entry['contribution']:+.2f}")
+    funds = report["metrics"].get("work_funds")
+    if funds and (funds["custody"] or funds["work_accounts"]):
+        lines.extend(["", f"### 工作资金（截至 {funds['as_of']}）", "",
+                      f"- 期间工作所得 {funds['income']:.2f}，代管待转 {funds['pending']:.2f}。",
+                      f"- 家庭账面净资产 {funds['household_balance']:.2f}，家庭自有净额 {funds['available']:.2f}。"])
     for kind, label in (("expense", "支出"), ("income", "收入"), ("refund", "退款")):
         lines.append(f"- {label}依据：" + ("、".join(report["evidence"][kind]) or "无"))
     if report["metrics"]["budgets"]:
@@ -101,7 +112,8 @@ def render(report, format="markdown", *, layout=None):
             lines.append(f"- {budget['category']}：已用 {budget['spent']:.2f} / {budget['limit']:.2f}，剩余 {budget['remaining']:.2f}。")
     lines.extend(["", "## 账户余额（生成报告时的流水余额）", ""])
     for account in report["metrics"]["accounts"]:
-        lines.append(f"- {account['name']}：{account['balance']:.2f}" + ("（期初未确认）" if not account['opening_confirmed'] else ""))
+        role = "（工作账户）" if account.get("role") == "work" else ""
+        lines.append(f"- {account['name']}{role}：{account['balance']:.2f}" + ("（期初未确认）" if not account['opening_confirmed'] else ""))
     if report.get("review"):
         lines.extend(["", "## 待复核", ""])
         lines.extend("- " + str(item.get("detail") or item.get("code")) for item in report["review"])

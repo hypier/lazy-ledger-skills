@@ -63,6 +63,8 @@ function Records({ rows, adjust, busy, excluded, basis }) {
           <span className="ls-record-amount"><span>{money(row.amount)}</span>
             {basis === 'income' && row.income_effect != null &&
               <small>{row.income_label || '计入收入'} <span>{money(row.income_effect)}</span></small>}
+            {row.expense_effect != null &&
+              <small>计入支出 <span>{money(row.expense_effect)}</span></small>}
           </span>
         </button>
         {adjust && <button type="button" className="ls-link" disabled={busy}
