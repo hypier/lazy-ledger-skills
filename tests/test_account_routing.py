@@ -1,87 +1,103 @@
 """Confirmed payment facts never change because another account is richer."""
-
-import json
-import subprocess
-import sys
-import tempfile
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "scripts"
-WRAPPER = SCRIPTS / "ledger"
-
-sys.path.insert(0, str(SCRIPTS))
-from ledger_core.domain.model import empty_ledger  # noqa: E402
-from ledger_core.services.habits import affordable_account  # noqa: E402
+from sqlite_entry_case import LedgerCase, account, purchase
+from ledger_core.domain.model import empty_ledger
+from ledger_core.services.habits import affordable_account
+from ledger_core.services.interpretation import parse_text_transaction
+from ledger_voice import describe_row
 
 
-def run(*args, cwd, check=True):
-    result = subprocess.run([str(WRAPPER), *args], cwd=str(cwd), text=True, capture_output=True)
-    if check and result.returncode != 0:
-        raise AssertionError(f"{result.args}\n{result.stdout}\n{result.stderr}")
-    return result
-
-
-class LargeExpenseAccountTest(unittest.TestCase):
+class LargeExpenseAccountTest(LedgerCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.cwd = self.tmp.name
-        self.ledger = Path(self.cwd) / "data" / "ledgers" / "default" / "ledger.json"
-        run("init", cwd=self.cwd)
-        run("account", "update", "--id", "acc_wechat", "--opening", "2000", cwd=self.cwd)
-        run("account", "update", "--id", "acc_bank", "--opening", "20000", cwd=self.cwd)
-        # A default requires an explicit user setting.
-        run("account", "update", "--id", "acc_wechat", "--default", cwd=self.cwd)
-        run("record", "--text", "星巴克38", cwd=self.cwd)
+        super().setUp()
+        self.save("account", account("W", name="微信零钱", type="wechat", opening_cents=200000, default=True),
+                  account("B", name="银行卡", opening_cents=2000000))
+        self.record(purchase("38", merchant="星巴克", account_id="W", channel="wechat"))
 
-    def tearDown(self):
-        self.tmp.cleanup()
+    def draft(self, text):
+        # Retain the old explanation check separately from the SQLite decision.
+        ledger = empty_ledger()
+        ledger["accounts"] = [dict(a, opening_balance=a["opening_cents"] / 100)
+                              for a in self.query("accounts")["rows"]]
+        default, = self.sql("SELECT default_account_id FROM meta")
+        ledger["preferences"].update(default)
+        return parse_text_transaction(text, ledger=ledger)
 
-    def parse(self, text):
-        return json.loads(run("parse", "--text", text, cwd=self.cwd).stdout)
+    def default_purchase(self, merchant, amount, note):
+        draft = self.draft(note)
+        self.assertEqual((draft["account"], draft["account_id"], draft["method"]), ("微信零钱", "W", "wechat"))
+        self.assertIn("已确认", draft["account_reason"])
+        return purchase(amount, merchant=merchant, note=note, account_id=draft["account_id"], channel=draft["method"])
 
     def test_small_purchase_keeps_the_confirmed_account(self):
-        payload = self.parse("美团外卖45")
-        self.assertEqual(payload["account"], "微信零钱")
-        self.assertIn("已确认", payload["account_reason"])
+        req = self.request("record", self.default_purchase("美团外卖", "45", "美团外卖45"))
+        preview = self.write(req)
+        self.assertEqual(preview["balance_delta"], {"W": -4500})
+        self.assertEqual(self.commit(self.confirmed(req))["rows"][0]["account_id"], "W")
+        # Without confirmed routing evidence a missing account remains a gap.
+        unknown, = self.record(purchase("46", merchant="小店"))
+        self.assertIsNone(unknown["account_id"])
+        self.assertEqual(self.query("accounts")["unknown_count"], 1)
 
     def test_large_purchase_keeps_confirmed_account(self):
-        payload = self.parse("京东买了台电脑8000")
-        self.assertEqual(payload["account"], "微信零钱")
-        # The payment method has to follow, or the row says a bank card paid by WeChat.
-        self.assertEqual(payload["method"], "wechat")
-        self.assertIn("已确认", payload["account_reason"])
+        draft = self.draft("京东买了台电脑8000")
+        self.assertEqual((draft["account"], draft["method"]), ("微信零钱", "wechat"))
+        self.assertIn("已确认", draft["account_reason"])
+        self.save("rule", dict(match_key="京东", account_id="W", method="wechat", confirm=True))
+        result = self.save("record", purchase("8000", merchant="京东", note="京东买了台电脑8000"))
+        row, = result["rows"]
+        self.assertEqual((row["account_id"], row["channel"]), ("W", "wechat"))
+        self.assertEqual(result["balance_delta"], {"W": -800000})
 
     def test_amount_never_changes_account(self):
-        # Both amounts use the user-confirmed account.
-        self.assertEqual(self.parse("京东买了台显示器3000")["account"], "微信零钱")
-        self.assertEqual(self.parse("超市囤货1500")["account"], "微信零钱")
+        small = self.default_purchase("超市", "1500", "超市囤货1500")
+        large = self.default_purchase("京东", "3000", "京东买了台显示器3000")
+        rows = self.record(small, large)
+        self.assertEqual([(r["cents"], r["account_id"]) for r in rows], [(150000, "W"), (300000, "W")])
+        self.assertEqual(self.query("transactions", "--account-id", "B")["total"], 0)
 
     def test_reply_does_not_invent_a_different_payment_account(self):
-        out = run("record", "--text", "京东买了台电脑8000", cwd=self.cwd).stdout
+        row, = self.record(self.default_purchase("京东", "8000", "京东买了台电脑8000"))
+        payer, = self.query("accounts", "--account-id", row["account_id"])["rows"]
+        out = describe_row(dict(row, account=payer["name"], amount=row["cents"] / 100), "CNY")
+        self.assertIn("¥8,000.00", out)
         self.assertNotIn("银行卡", out)
         self.assertIn("微信零钱", out)
         self.assertNotIn("余额不够", out)
 
     def test_negative_book_balance_is_not_hidden_by_reassignment(self):
-        run("record", "--text", "京东买了台电脑8000", cwd=self.cwd)
-        summary = json.loads(run("summary", "--range", "this-month", "--json", cwd=self.cwd).stdout)
-        wechat = next(a for a in summary["accounts"] if a["name"] == "微信零钱")
-        self.assertEqual(wechat["balance"], -6038)
+        self.record(self.default_purchase("京东", "8000", "京东买了台电脑8000"))
+        accounts = self.query("accounts")
+        self.assertEqual({a["name"]: a["balance"] for a in accounts["rows"]},
+                         {"微信零钱": -603800, "银行卡": 2000000})
+        self.assertEqual(accounts["totals"]["liabilities"], 603800)
 
     def test_explicit_account_is_never_overridden(self):
-        # The user said WeChat paid; even if that overdraws it, that is their
-        # statement of fact and the brief's negative-balance detector will say so.
-        payload = self.parse("微信买了台电脑8000")
-        self.assertEqual(payload["account"], "微信零钱")
-        self.assertIsNone(payload.get("account_reason"))
+        self.save("settings", dict(default_account_id="B"))
+        self.save("rule", dict(match_key="京东", account_id="B", method="bank", confirm=True))
+        draft = self.draft("微信买了台电脑8000")
+        self.assertEqual(draft["account"], "微信零钱")
+        self.assertIsNone(draft.get("account_reason"))
+        row, = self.record(purchase("8000", merchant="京东", note="微信买了台电脑8000",
+                                    account_id="W", channel="wechat"))
+        self.assertEqual((row["account_id"], row["channel"]), ("W", "wechat"))
+        self.assertEqual(self.sql("SELECT default_account_id FROM meta"), [{"default_account_id": "B"}])
+        self.assertEqual(self.query("transactions", "--account-id", "B")["total"], 0)
 
     def test_advance_is_not_rerouted(self):
-        # An advance is money that comes back; moving it silently would hide the
-        # fact that the wallet was used.
-        payload = self.parse("给公司垫付差旅3000")
-        self.assertEqual(payload["account"], "微信零钱")
+        # Open advances are pending review in Stage 0. Never turn one into
+        # spending on a better-funded account or a payment without custody.
+        text = "给公司垫付差旅3000"
+        self.assertEqual(self.draft(text)["advance"], "open")
+        pending = self.default_purchase("公司", "3000", text)
+        before = self.snapshot()
+        self.reject(self.request("record", dict(pending, advance="open")), "invalid_request")
+        self.reject(self.request("record", dict(pending, work_source="company", excluded_from_totals=1,
+                    allocations=[dict(kind="pay", part="p", cents=300000,
+                                      parent_tx="missing", parent_part="c")])), "invalid_reference")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.query("summary")["totals"]["expense"], 3800)
 
 
 class AffordabilityHelperTest(unittest.TestCase):

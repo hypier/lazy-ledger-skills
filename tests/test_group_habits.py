@@ -1,18 +1,10 @@
 """Checks for read-only event discovery and evidence-backed category suggestions."""
-import contextlib
 import copy
-import io
-import json
-import sys
-import tempfile
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import ledger_tool
+from sqlite_entry_case import LedgerCase, account, purchase as expense
 from ledger_core.domain.model import empty_ledger
 from ledger_core.services import checkup, habits
-from ledger_core.storage import repository
 
 
 def purchase(key, when, **fields):
@@ -88,8 +80,9 @@ class EventCandidatesTest(unittest.TestCase):
         self.assertEqual((item["by"], item["value"], item["count"]), ("query", "杭州", 2))
 
 
-class CategorySuggestionsTest(unittest.TestCase):
+class CategorySuggestionsTest(LedgerCase):
     def setUp(self):
+        super().setUp()
         self.ledger = empty_ledger()
         self.rows = self.ledger["transactions"]
 
@@ -145,31 +138,36 @@ class CategorySuggestionsTest(unittest.TestCase):
         self.assertCountEqual(suggestion["evidence_ids"], ["a", "d"])
 
     def test_habit_set_is_the_only_step_that_persists_a_category(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "synthetic.json"
-            parser = ledger_tool.build_parser()
+        self.save("account", account("W", type="wechat"))
+        first, = self.record(expense("38", merchant="星巴克", occurred_at="2032-10-31",
+                                     account_id="W", channel="wechat"))
+        corrected, = self.save("edit", dict(tx_id=first["id"], category="餐饮"))["rows"]
+        second, = self.record(expense("38", merchant="星巴克", category="餐饮",
+                                      account_id="W", channel="wechat"))
+        # Feed only the two explicit choices to the read-only suggestion helper.
+        for choice in (corrected, second):
+            self.add(choice["id"], category=choice["category"], merchant=choice["merchant"],
+                     occurred_at=choice["day"], amount=choice["cents"] / 100)
+        suggestion, = habits.category_suggestions(self.ledger)
+        self.assertCountEqual(suggestion["evidence_ids"], [first["id"], second["id"]])
+        self.assertEqual((suggestion["phrase"], suggestion["category"]), ("星巴克", "餐饮"))
+        self.assertEqual(self.sql("SELECT match_key FROM merchant_rules"), [])
+        next_item = expense("26", merchant="星巴克")
+        self.assertIsNone(self.write(self.request("record", next_item))["rows"][0]["category"])
 
-            def run(*args):
-                parsed = parser.parse_args([*args, "--ledger", str(path)])
-                output = io.StringIO()
-                with contextlib.redirect_stdout(output):
-                    parsed.func(parsed)
-                if args[0] != "init":
-                    return json.loads(output.getvalue())
-
-            run("init", "--git-mode", "off")
-            first = run("record", "--json", "--text", "昨天微信星巴克38")["added"][0]
-            run("update", "--id", first["id"], "--category", "餐饮")
-            second = run("record", "--json", "--text", "微信星巴克38", "--category", "餐饮")
-            suggestion, = second["category_suggestions"]
-            self.assertCountEqual(suggestion["evidence_ids"], [first["id"], second["added"][0]["id"]])
-            self.assertNotEqual(run("parse", "--text", "星巴克26")["category"], "餐饮")
-            run("habit", "set", "--phrase", suggestion["phrase"], "--category", suggestion["category"])
-            self.assertFalse(habits.category_suggestions(repository.load(path)))
-            row = run("parse", "--text", "星巴克26")
-            self.assertEqual((row["category"], row["amount"]), ("餐饮", 26))
-            self.assertNotIn("account_id", row)
-            self.assertNotIn("method", row)
-            self.assertNotIn("category_suggestions", run("record", "--json", "--text", "星巴克26"))
-            with self.assertRaisesRegex(SystemExit, "Amount is required"):
-                run("record", "--json", "--text", "星巴克")
+        rule = dict(match_key=suggestion["phrase"], category=suggestion["category"])
+        self.reject(self.request("rule", rule), "confirmation_required")
+        confirmed = self.confirmed(self.request("rule", dict(rule, confirm=True)))
+        self.assertEqual(self.sql("SELECT match_key FROM merchant_rules"), [])
+        self.commit(confirmed)
+        stored, = self.sql("SELECT match_key, category FROM merchant_rules")
+        self.assertEqual(stored, rule)
+        self.ledger["preferences"]["merchant_categories"] = {stored["match_key"]: stored["category"]}
+        self.assertFalse(habits.category_suggestions(self.ledger))
+        receipt = self.save("record", next_item)
+        row, = receipt["rows"]
+        self.assertEqual((row["category"], row["cents"]), ("餐饮", 2600))
+        self.assertIsNone(row["account_id"])
+        self.assertIsNone(row["channel"])
+        self.assertNotIn("category_suggestions", receipt)
+        self.reject(self.request("record", expense(None, merchant="星巴克")), "invalid_amount")
