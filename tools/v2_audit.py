@@ -264,6 +264,8 @@ def native_baseline(book, profile, old):
     work = funds.project(original, as_of=last, accounts=balances)
     seen = latest_observations(original, include_unavailable=True)
     return dict(rows=len(rows), months=months,
+                account_labels={a["id"]: {k: a[k] for k in ("owner_id", "owner", "x_member") if k in a}
+                                for a in book["accounts"]},
                 accounts={a["id"]: money(a["balance"]) for a in balances},
                 pending=money(work["pending"]), available=money(work["available"]),
                 custody=[[p["incoming_id"], p["split_id"], money(p["settled"]), money(p["pending"])]

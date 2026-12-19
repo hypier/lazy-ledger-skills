@@ -1,5 +1,6 @@
 """Native, fictional v2 output. Exercise the public Python and command-line readers."""
 from contextlib import closing
+from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -302,6 +303,195 @@ class NativeMigration(unittest.TestCase):
         self.facts["issuer_domains"]["dated"] = {"bank": "issuer2"}
         self.update()
         self.reject("reference_conflict")
+
+    def fees(self, provider):
+        reference = "交易单号" if provider == "wechat" else "交易号"
+        csv = self.root / (provider + ".csv")
+        when = "2032-01-10T09:01:02+08:00"
+        csv.write_text(f"交易时间,{reference},收/支,金额,交易对方,account_id,to_account_id\n"
+                       f"{when},A001,支出,10.03,信用卡还款,H,K\n", encoding="utf-8")
+        file_hash = digest(csv)
+        raw = {"交易时间": when, reference: "A001", "收/支": "支出", "金额": "10.03", "交易对方": "信用卡还款",
+               "account_id": "H", "to_account_id": "K"}
+        pay = dict(provider=provider, file_hash=file_hash, row=2, transaction_id="A001", raw=raw)
+        bank = dict(provider="bank", transaction_id="B01", row=3, file_hash="a"*64,
+                    raw={"流水号": "B01", "金额": "10.00"})
+        derived = dict(pay, provider="derived", transaction_id=provider + ":A001:fee")
+        main = dict(id="move", account_id="H", to_account_id="K", type="transfer", amount=10,
+                    payment_channel=provider, sources=[pay, bank], source="import", occurred_at=when)
+        charge = dict(id="fee", account_id="H", type="expense", category="手续费", note="还款手续费",
+                      amount="0.03", sources=[derived], source="import", occurred_at=when)
+        self.book.update(transactions=[main, charge], accounts=[dict(id="H", name="home", type="bank"),
+            dict(id="K", name="other", type="credit")], imports=[dict(file_hash=file_hash, provider=provider,
+            count=1, source_total="10.03", coverage={"min": when, "max": when}, reconciliation=[
+                dict(row=2, transaction_id="A001", state="new", amount="10.03", type="transfer")])])
+        self.facts.clear()
+        self.facts.update(issuer_domains={"move": {"bank": "issuer1"}})
+        shard = self.folder / "change-history" / "temporary"
+        key = save(shard, dict(id="created", revision=1, changes=[
+            dict(id=r["id"], collection="transactions", before=None, after=r) for r in (main, charge)]))
+        shard.rename(shard.with_name(key + ".json"))
+        self.book["changes"] = dict(storage="sha256-json-v1", files=[key])
+        self.update()
+        return csv
+
+    def test_fee_proof_and_gross_statement_replay(self):
+        for provider in ("wechat", "alipay"):
+            csv = self.fees(provider)
+            self.db = self.root / (provider + ".db")
+            ready = self.cli(False, "--preflight")
+            self.assertTrue(ready["ok"], ready)
+            self.assertEqual(ready["coverage"]["derived_fees"], 1)
+            expected = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+            receipt = expected["receipt"]
+            self.assertEqual(receipt["original_v2"]["accounts"], {"H": -1003, "K": 1000})
+            self.assertEqual(receipt["original_v2"]["rows"], 2)
+            self.assertEqual(receipt["original_v2"]["months"]["2032-01"]["totals"]["expense"], 3)
+            self.assertEqual(receipt["imports"][0]["total_cents"], 1003)
+            self.assertEqual(receipt["derived_fees"][0]["derived_ref"], provider + ":A001:fee")
+            self.assertEqual(expected["refs"]["row/" + digest(csv), "2"], "move")
+            self.assertNotIn("fee", expected["refs"].values())
+            self.assertTrue(self.cli()["ok"])
+            self.assertTrue(self.cli(True)["ok"])
+            parsed = match.parse_statement(csv, provider=provider, options={"account_id": "H", "to_account_id": "K"})
+            with closing(db.connect(self.db)) as conn:
+                for attempt in ("replay", "retry"):
+                    result = write.write(dict(book_id="candidate", op_id=attempt, action="import", expected_revision=1,
+                                              mode="preview", **parsed), True, conn=conn)
+                    self.assertEqual(result["conflicts"][0]["code"], "source_conflict", result)
+                    self.assertEqual(conn.execute("SELECT count(*) FROM transactions").fetchone()[0], 2)
+                    self.assertEqual(db.revision(conn), 1)
+
+    def test_fee_rejects_unproven_or_colliding_physical_lines(self):
+        for change, check in (("prefix", "fee_identity"), ("suffix", "fee_identity"), ("wrong_platform", "fee_identity"),
+                              ("unrelated", "fee_link"), ("two_strong", "row_owner"), ("op", "fee_creation"),
+                              ("duplicate", "row_owner"), ("gross", "fee_total"), ("principal", "fee_principal"),
+                              ("batch", "fee_disposition")):
+            with self.subTest(change=change):
+                self.fees("wechat")
+                main, fee = self.book["transactions"]
+                ev = fee["sources"][0]
+                if change == "prefix":
+                    ev["transaction_id"] = "wechat:XA001:fee"
+                if change == "suffix":
+                    ev["transaction_id"] = "wechat:A001X:fee"
+                if change == "wrong_platform":
+                    ev["transaction_id"] = "alipay:A001:fee"
+                if change == "unrelated":
+                    fee["note"] = "other"
+                if change == "two_strong":
+                    ev.update(provider="wechat", transaction_id="B900")
+                if change == "op":
+                    self.book["changes"] = []
+                if change == "duplicate":
+                    self.book["transactions"].append(dict(fee, id="second"))
+                if change == "gross":
+                    fee["amount"] = "0.04"
+                if change == "principal":
+                    main["sources"][1]["raw"]["金额"] = "9.99"
+                if change == "batch":
+                    self.book["imports"][0]["reconciliation"][0]["transaction_id"] = "B900"
+                if change in ("gross", "principal"):
+                    self.book["changes"] = [dict(id="op", revision=1, changes=[dict(id=r["id"], before=None,
+                         after=r, collection="transactions") for r in (main, fee)])]
+                self.update()
+                self.reject(check)
+
+    def test_direction_decimal_and_signed_evidence(self):
+        sale = self.book["transactions"][0]
+        evidence = sale["field_evidence"]
+        evidence["amount"]["value"] = "3.17"
+        evidence["type"]["value"] = "支出"
+        self.update()
+        self.assertTrue(self.cli(False, "--preflight")["ok"])
+        for amount in ("3.16", "3.171", True, "NaN", "Infinity"):
+            evidence["amount"]["value"] = amount
+            self.update()
+            self.reject("field_conflict|cents|decimal")
+        evidence["amount"]["value"] = "3.17"
+        evidence["type"]["value"] = "收入"
+        self.update()
+        self.reject("field_conflict")
+        evidence["type"]["value"] = "支出"
+        source = sale["sources"][0]
+        source["raw"]["金额"] = "-3.17"
+        self.update()
+        self.reject("statement_sign")
+        fmt = dict(provider="wechat", negative="income")
+        self.facts["amount_formats"] = {source["file_hash"]: fmt}
+        self.reject("statement_sign")
+        fmt["negative"] = "expense"
+        self.assertTrue(self.cli()["ok"])
+        self.assertTrue(self.cli(True)["ok"])
+
+    def test_account_labels_do_not_assign_an_owner_from_transactions(self):
+        self.fees("wechat")
+        account = self.book["accounts"][0]
+        account["x_member"] = "label"
+        self.book["transactions"][1]["x_member"] = "other"
+        self.update()
+        want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        self.assertIsNone(want["accounts"]["H"]["owner_id"])
+        self.assertEqual(want["receipt"]["original_v2"]["account_labels"]["H"], {"x_member": "label"})
+        self.facts.update(members={"M": "label", "X": "label"})
+        self.reject("owner_ambiguous")
+        self.facts.update(members={"M": "label", "X": "other"}, member_ids={"other": "X"})
+        account["owner_id"] = "X"
+        self.update()
+        self.reject("owner")
+        account["owner_id"] = "M"
+        self.update()
+        want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        self.assertEqual(want["accounts"]["H"]["owner_id"], "M")
+        self.assertEqual(want["parts"]["fee", "main"].member, "X")
+        self.assertTrue(self.cli()["ok"])
+        self.assertTrue(self.cli(True)["ok"])
+
+    def test_two_verified_corrections_preserve_original_and_final_amounts(self):
+        sale = self.book["transactions"][0]
+        original = sale["sources"][0]["raw"]
+        original.update(account_id="W", 金额="3.15")
+        batch = self.book["imports"][0]
+        batch["source_total"] = "3.15"
+        batch["reconciliation"][0].update(amount="3.15", account_id="W")
+        self.book["accounts"].append(dict(id="Y", name="prior", type="credit"))
+        self.facts["accounts"]["Y"] = dict(owner_id=None, role="household")
+        sale.update(amount=3.15, account_id="W")
+        self.book["changes"] = []
+        self.book["revision"] = self.seal["snapshot"]["revision"] = 3
+        with baseline(self.root):
+            from ledger_core.services.proposals import mark_corrections
+            for revision, value, account in [(2, 3.16, "Y"), (3, 3.17, "H")]:
+                before = deepcopy(sale)
+                sale.update(amount=value, account_id=account)
+                mark_corrections(before, sale, {"reason": "verified"})
+                self.book["changes"].append(dict(id="operation" + str(revision), revision=revision,
+                    changes=[dict(id="sale", collection="transactions", before=before, after=deepcopy(sale))]))
+        self.update()
+        want = check_v2.oracle(self.path, digest(self.path), self.root, **self.options())
+        self.assertEqual(want["cash"]["sale"]["cents"], 317)
+        self.assertEqual(want["cash"]["sale"]["account_id"], "H")
+        self.assertEqual(want["receipt"]["imports"][0]["total_cents"], 315)
+        self.assertEqual(want["receipt"]["coverage"]["historical_lines"], 1)
+        whole = deepcopy(self.book["changes"])
+        for what in ("gap", "order", "field", "other", "end"):
+            events = self.book["changes"]
+            if what == "gap":
+                events[1]["changes"][0]["before"]["account_id"] = "W"
+            elif what == "field":
+                events[0]["changes"][0]["after"]["field_evidence"]["account_id"]["field"] = "to_account_id"
+            elif what == "order":
+                events[0]["revision"] = 3
+            elif what == "other":
+                events[0]["changes"][0]["before"]["id"] = "fee"
+            else:
+                events[1]["changes"][0]["after"]["amount"] = 3.18
+            self.update()
+            self.reject("correction_")
+            self.book["changes"] = deepcopy(whole)
+        self.update()
+        self.assertTrue(self.cli()["ok"])
+        self.assertTrue(self.cli(True)["ok"])
 
     def test_materials_identity_digest_and_redaction(self):
         snapshot = self.seal["snapshot"]

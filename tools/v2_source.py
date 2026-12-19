@@ -219,7 +219,7 @@ def refs(row, domains):
     return result - {None}
 
 
-def controls(entries, owners, rows):
+def controls(entries, owners, rows, historical=None, fees=None):
     result = []
     index = defaultdict(set)
     for (ns, ref), owner in owners.items():
@@ -249,10 +249,12 @@ def controls(entries, owners, rows):
             if state == "excluded":
                 require(owner is None, "excluded_row", "control_mismatch")
             else:
-                require(owner in rows and cents(rows[owner]["amount"]) == amount
-                        and rows[owner]["type"] == item["type"]
-                        and all(rows[owner].get(k) == item[k] for k in ("account_id", "to_account_id")
-                                if item.get(k)), "destination", "control_mismatch")
+                targets = [rows.get(owner), (historical or {}).get((entry["file_hash"], number))]
+                fee = (fees or {}).get((entry["file_hash"], number), {})
+                require(owner in rows and any(target and cents(target["amount"]) + fee.get("charge", 0) == amount
+                        and target["type"] == item["type"]
+                        and all(target.get(k) == item[k] for k in ("account_id", "to_account_id")
+                                if item.get(k)) for target in targets), "destination", "control_mismatch")
             lines[number] = [state, owner, kind, amount]
             totals[kind] += amount
             states[state] += 1
@@ -428,7 +430,8 @@ class Source:
         ids = {k: self.losses.get(self.resolve(k), self.resolve(k)) for k in self.rows.keys() | self.alias.keys()}
         self.receipt = dict(source_ledger_id=b["ledger_id"], source_revision=b["revision"], package_sha256=sha256,
                             id_map=ids, corrections=self.changes,
-                            imports=controls(pkg.get("statements", b.get("imports", [])), self.owners, self.rows))
+                            imports=controls(pkg.get("statements", b.get("imports", [])), self.owners, self.rows,
+                                             pkg.get("historical"), pkg.get("fees")))
 
     def source_row(self, original, index):
         return dict(original)

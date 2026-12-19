@@ -8,7 +8,8 @@ from zoneinfo import ZoneInfo
 
 from tools.v2_audit import native_baseline
 from tools.v2_baseline import BASE
-from tools.v2_evidence import raw_evidence, statements
+from tools.v2_corrections import same, versions
+from tools.v2_evidence import direction, raw_evidence, statements
 from tools.v2_source import (DIGEST, OBSERVED, TIMESTAMP, Rejected, Source, canonical, cents, checked_input, day,
                              decode, evidence_time, flag, read_package, read_verified, refs, require, text, timestamp,
                              validate_book)
@@ -76,15 +77,17 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
     validate_book(book, sealed["book_id"], history, native=True)
     facts = literal_facts(book, settings, sealed["confirmed"])
     validate_facts(book, facts)
-    aliases = account_aliases(book, history, facts)
+    aliases, revisions = history_evidence(book, history, facts)
     original = native_baseline(book, settings, old)
-    controls, coverage, errors = statements(book, facts, snapshot, Path(manifest).parent)
+    controls, coverage, errors, fees = statements(book, facts, snapshot, Path(manifest).parent, revisions)
+    coverage["derived_fees"] = len(fees)
     tz = ZoneInfo(text(sealed["tz"]))
-    prepared, supplementary = [], []
+    prepared, supplementary, historical = [], [], {}
     for i, row in enumerate(book["transactions"], 1):
         try:
             with checked_input():
-                item = native_row(dict(row), facts, tz, i, book["currency"], supplementary)
+                trail = versions(row, revisions.get(row["id"], []), facts["accounts"], tz)
+                item = native_row(dict(row), facts, tz, i, book["currency"], supplementary, trail, historical, fees)
                 evidence_time(item, facts["rows"].get(item["id"], {}), tz)
                 prepared.append(item)
         except Rejected as exc:
@@ -101,9 +104,10 @@ def read_source(path, sha256, old, *, manifest=None, manifest_sha256=None):
         raise Rejected(check, code, checks=dict(errors), coverage=coverage)
     source = NativeSource(dict(book_id=sealed["book_id"], tz=sealed["tz"], ledger=book, aliases=aliases,
                                profile=settings, runtime=capabilities, confirmed=facts, statements=controls,
-                               prepared=prepared, observations=balances), sha256, old)
+                               prepared=prepared, observations=balances, historical=historical, fees=fees), sha256, old)
+    coverage["historical_lines"] = len(historical)
     source.receipt.update(original_v2=original, snapshot=dict(snapshot, manifest_sha256=manifest_sha256),
-                          coverage=coverage, supplementary=supplementary)
+                          coverage=coverage, supplementary=supplementary, derived_fees=list(fees.values()))
     validate_statements(source)
     return source
 
@@ -124,19 +128,22 @@ class NativeSource(Source):
         return self.pkg["observations"]
 
 
-def account_aliases(book, history, facts):
-    """Only signed names or a rename of the same account in verified history."""
+def history_evidence(book, history, facts):
+    """Read verified account renames and collect transaction changes by stable ID."""
+    revisions = {}
     events = (decode(history[k]) for k in book["changes"]["files"]) if history else book.get("changes", [])
     names = {}
     ids = {a["id"] for a in book["accounts"]}
     for account in book["accounts"]:
         names.setdefault(account["name"], set()).add(account["id"])
     aliases = dict(facts.get("account_aliases", {}))
-    for event in events:
+    for ordinal, event in enumerate(events):
         require(event.get("ledger_id", book["ledger_id"]) == book["ledger_id"]
                 and type(event["revision"]) is int and 0 <= event["revision"] <= book["revision"]
                 and isinstance(event["changes"], list), "history_binding", "control_mismatch")
         for change in event["changes"]:
+            if change.get("collection") == "transactions":
+                revisions.setdefault(change["id"], []).append((event["revision"], event.get("at"), change, ordinal))
             if change.get("collection") != "accounts" or not change.get("before") or not change.get("after"):
                 continue
             before, after = change["before"], change["after"]
@@ -146,7 +153,7 @@ def account_aliases(book, history, facts):
                 require(aliases.setdefault(before["name"], key) == key, "account_alias", "invalid_reference")
     for name, key in aliases.items():
         require(text(name) and key in ids and names.get(name, {key}) == {key}, "account_alias", "invalid_reference")
-    return aliases
+    return aliases, revisions
 
 
 def literal_facts(book, profile, confirmed):
@@ -178,9 +185,20 @@ def literal_facts(book, profile, confirmed):
     for a in book["accounts"]:
         item = {} if declared is None else dict(declared[a["id"]])
         item.setdefault("role", a.get("role", "household"))
-        owner = a.get("owner_id")
-        retain(owner)
+        owner = a.get("owner_id") or a.get("owner")
+        if owner is not None:
+            retain(owner)
         item.setdefault("owner_id", aliases.get(owner, owner))
+        # x_member is a custom label. Only a declared account owner gives it
+        # ownership meaning. Never derive ownership from a transaction label.
+        label = a.get("x_member")
+        if label is not None:
+            text(label)
+            matches = [k for k, name in members.items() if name == label or k == label]
+            require(len(matches) <= 1, "owner_ambiguous", "invalid_reference")
+            if item["owner_id"] is not None:
+                identity = aliases.get(label, matches[0] if matches else label)
+                require(identity == item["owner_id"], "owner", "control_mismatch")
         accounts[a["id"]] = item
     return dict(facts, members=members, accounts=accounts)
 
@@ -189,7 +207,7 @@ def validate_facts(book, facts):
     required = {"accounts", "members", "member_ids", "rows", "work_sources"}
     require(isinstance(facts, dict) and required <= facts.keys() <= required | {
         "changes", "scopes", "issuer_domains", "merge", "preferences", "original_ids", "observations",
-        "account_aliases", "statements"
+        "account_aliases", "statements", "amount_formats"
     } and all(isinstance(facts[k], dict) for k in facts.keys() - {"changes", "preferences"}), "confirmation_fields")
     if "preferences" in facts:
         flag(facts["preferences"])
@@ -204,7 +222,7 @@ def validate_facts(book, facts):
             "role", "owner_id", "recon_group"}, "account_confirmation")
         if item.get("recon_group") is not None:
             text(item["recon_group"])
-        for key in ("owner_id", "owner", "x_member"):
+        for key in ("owner_id", "owner"):
             if account.get(key) is not None:
                 owner = account[key]
                 require(facts["member_ids"].get(owner, owner) == item["owner_id"], "owner", "control_mismatch")
@@ -221,11 +239,21 @@ def validate_facts(book, facts):
     require(len(set(budgets)) == len(budgets), "duplicate_budget")
 
 
-def native_row(row, facts, tz, index, currency, supplementary):
+def native_row(row, facts, tz, index, currency, supplementary, history, targets, fees):
     """Read evidence before resolving aliases. Do not mutate the original v2 document."""
     key = row["id"]
     row.setdefault("currency", currency)
-    raw_time, nested = raw_evidence(row, tz)
+    fee = None
+    for source in row.get("sources", []):
+        pair = fees.get((source.get("file_hash"), source.get("row")))
+        if pair and pair["fee_id"] == key:
+            require(fee in (None, pair), "fee_duplicate")
+            fee = pair
+            row["sources"] = [e for e in row["sources"] if e != source]
+    raw_time, nested = raw_evidence(row, tz, history, facts.get("amount_formats", {}), targets, fees)
+    if fee and fee["time"]:
+        require(not raw_time or timestamp(raw_time, tz) == timestamp(fee["time"], tz), "source_time_conflict")
+        raw_time = fee["time"]
     if nested:
         require(row.get("related_transaction_id") in (None, nested), "refund_conflict", row=index)
         row["related_transaction_id"] = nested
@@ -245,7 +273,17 @@ def native_row(row, facts, tz, index, currency, supplementary):
     for field in ("occurred_at", "amount", "type", "account_id", "to_account_id", "related_transaction_id"):
         info = evidence.get(field, {})
         if "value" in info:
-            require(info["value"] == row.get(field), "field_conflict", "control_mismatch", row=index)
+            value = info["value"]
+            if field == "type" and info.get("kind") == "source":
+                value = direction({"type": value})
+                if row["type"] == "transfer" and value in ("income", "expense"):
+                    from ledger_core.domain.sources import transfer_hint
+                    from ledger_core.services.imports import cell
+                    raw_cells = info.get("raw", {})
+                    if transfer_hint(" ".join((cell(raw_cells, "note"), cell(raw_cells, "merchant"),
+                                               raw_cells.get("交易类型") or ""))):
+                        value = "transfer"
+            require(same(field, value, row.get(field)), "field_conflict", "control_mismatch", row=index)
     for info in evidence.values():
         if isinstance(info, dict) and info.get("kind") == "source" and info.get("file_hash"):
             require(any(all(source.get(k) == info.get(k) for k in ("provider", "file_hash", "row", "transaction_id"))
@@ -298,7 +336,7 @@ def native_row(row, facts, tz, index, currency, supplementary):
         row["sources"] = primary
     tokens = refs(row, domains)
     if row["source"] == "import":
-        require(tokens, "import_reference", "invalid_reference", row=index)
+        require(tokens or fee, "import_reference", "invalid_reference", row=index)
     used = {namespace.split("/")[0] for namespace, _ in tokens if "/" in namespace and not namespace.startswith("row/")}
     used.update(item["provider"] for item in row.get("sources", [])
                 if item["provider"] in ("bank", "credit"))
@@ -406,6 +444,9 @@ def validate_statements(source):
             if not evidence.get("file_hash") or evidence.get("row") is None:
                 continue
             digest, line = evidence["file_hash"], evidence["row"]
+            pair = source.pkg["fees"].get((digest, line))
+            if pair and pair["fee_id"] == key:
+                continue
             if digest not in entries:
                 # An isolated v2 file locator proves identity, not a complete import batch.
                 source.receipt["coverage"]["unbatched_rows"] += 1
