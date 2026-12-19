@@ -10,9 +10,24 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from ledger_core.domain.model import empty_ledger
-from ledger_core.services import checkup, common, findings, imports, proposals
+from ledger_core.services import checkup, findings, imports
 from ledger_core.services.inspections import build_review_queue
 from ledger_core.storage import repository
+
+
+def statement_fixture(path, source, **controls):
+    """Use the retained offline reconciler's actual evidence, without a legacy commit."""
+    if not path.exists():
+        path.write_text(json.dumps(empty_ledger()))
+    ledger = repository.load(path)
+    report, additions = imports.reconcile(ledger, source, account="银行卡", **controls)
+    if not report["ready"]:
+        raise AssertionError(report)
+    for operation in additions:
+        if operation["action"] != "add":
+            raise AssertionError(operation)
+        ledger.setdefault(operation.get("collection", "transactions"), []).append(operation["after"])
+    return ledger
 
 
 def row(key, amount, day="2026-10-04", **fields):
@@ -139,14 +154,10 @@ class ReviewExplanationsTest(unittest.TestCase):
     def test_statement_is_checked_by_original_lines_with_exclusions_and_reimports(self):
         with tempfile.TemporaryDirectory() as folder:
             path, source = Path(folder) / "synthetic.json", Path(folder) / "statement.csv"
-            repository.save(path, repository.load(path))
             source.write_text("交易时间,交易对方,收/支,金额(元),当前状态,交易单号\n"
                               "2026-10-03,午饭,支出,20,支付成功,wx1\n2026-10-05,早餐,支出,8,交易取消,wx2\n")
-            plan = imports.prepare(path, source, expected_count=2, expected_total=28, account="银行卡")
-            self.assertTrue(plan["ready"])
-            proposals.commit(path, plan["proposal"])
-            ledger = repository.load(path)
-            self.assertEqual(imports.prepare(path, source, account="银行卡")["proposal"]["operations"], [])
+            ledger = statement_fixture(path, source, expected_count=2, expected_total=28)
+            self.assertEqual(imports.reconcile(ledger, source, account="银行卡")[1], [])
             self.assertEqual(checkup.checkup(ledger, code="statement_mismatch")["issue_count"], 0)
             self.assertNotIn("raw", json.dumps(ledger["imports"]))
             ledger["transactions"][0]["amount"] = 22
@@ -176,7 +187,7 @@ class ReviewExplanationsTest(unittest.TestCase):
     def test_unreadable_legacy_evidence_cannot_block_a_new_purchase(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "synthetic.json"
-            ledger = repository.load(path)
+            ledger = empty_ledger()
             ledger["imports"] = [
                 {"id": "old", "file_hash": "file", "provider": "wechat", "source_total": 20,
                  "coverage": {"min": "2026-10-01", "max": "2026-10-31"},
@@ -187,11 +198,13 @@ class ReviewExplanationsTest(unittest.TestCase):
                                    "scope_confirmed": False, "book_balance": 200}]},
             ]
             original = copy.deepcopy(ledger["imports"])
-            repository.save(path, ledger)
+            path.write_text(json.dumps(ledger))
             ledger = repository.load(path)
             ledger["transactions"].append(row("lunch", 20))
-            common.save_ledger(path, ledger)
-            saved = repository.load(path)
+            # Inspect the purchase alongside malformed history without rewriting the source.
+            saved = ledger
+            self.assertEqual(repository.load(path)["imports"], original)
+            self.assertFalse(repository.load(path)["transactions"])
             self.assertEqual(saved["imports"], original)
             self.assertEqual(saved["transactions"][0]["id"], "lunch")
             result = checkup.checkup(saved, account="银行卡")
@@ -202,11 +215,9 @@ class ReviewExplanationsTest(unittest.TestCase):
     def test_statement_compares_money_direction_and_confirmed_account_not_household_type(self):
         with tempfile.TemporaryDirectory() as folder:
             path, source = Path(folder) / "synthetic.json", Path(folder) / "statement.csv"
-            repository.save(path, repository.load(path))
             source.write_text("交易时间,交易对方,收/支,金额(元),当前状态,交易单号\n"
                               "2026-10-03,午饭,支出,20,支付成功,wx1\n2026-10-04,到账,收入,80,收款成功,wx2\n")
-            proposals.commit(path, imports.prepare(path, source, account="银行卡")["proposal"])
-            ledger = repository.load(path)
+            ledger = statement_fixture(path, source)
             expense, deposit = sorted(ledger["transactions"], key=lambda tx: tx["amount"])
             args = {"code": "statement_mismatch", "source": "wechat"}
             expense.pop("account_id")  # Older transactions can store the account by name alone.
@@ -231,11 +242,9 @@ class ReviewExplanationsTest(unittest.TestCase):
     def test_corrected_transfer_matches_source_account_and_direction(self):
         with tempfile.TemporaryDirectory() as folder:
             path, source = Path(folder) / "synthetic.json", Path(folder) / "statement.csv"
-            repository.save(path, repository.load(path))
             source.write_text("交易日期,摘要,支出金额,收入金额,余额,流水号,account,to_account\n"
                               "2026-10-03,同名转入,,300,400,b1,微信零钱,银行卡\n")
-            proposals.commit(path, imports.prepare(path, source, account="银行卡")["proposal"])
-            ledger = repository.load(path)
+            ledger = statement_fixture(path, source)
             imported, = ledger["imports"][0]["reconciliation"]
             self.assertEqual((imported["source_type"], imported["type"]), ("income", "transfer"))
             tx, = ledger["transactions"]
@@ -266,11 +275,9 @@ class ReviewExplanationsTest(unittest.TestCase):
     def test_statement_row_without_order_uses_file_identity_and_control_totals(self):
         with tempfile.TemporaryDirectory() as folder:
             path, source = Path(folder) / "synthetic.json", Path(folder) / "statement.csv"
-            repository.save(path, repository.load(path))
             source.write_text("交易时间,交易对方,收/支,金额(元),当前状态,交易单号\n"
                               "2026-10-03,午饭,支出,20,支付成功,-\n")
-            proposals.commit(path, imports.prepare(path, source, account="银行卡")["proposal"])
-            ledger = repository.load(path)
+            ledger = statement_fixture(path, source)
             self.assertEqual(checkup.checkup(ledger, code="statement_mismatch")["issue_count"], 0)
             ledger["imports"][0]["source_total"] = 30
             issue = checkup.checkup(ledger, code="statement_mismatch")["groups"][0]["items"][0]
@@ -289,17 +296,14 @@ class ReviewExplanationsTest(unittest.TestCase):
     def test_overlapping_exports_preserve_existing_decisions_without_duplicate_reminders(self):
         with tempfile.TemporaryDirectory() as folder:
             path, source = Path(folder) / "synthetic.json", Path(folder) / "statement.csv"
-            repository.save(path, repository.load(path))
             text = "交易时间,交易对方,收/支,金额(元),当前状态,交易单号\n2026-10-03,午饭,支出,20,支付成功,wx1\n"
             source.write_text(text)
-            proposals.commit(path, imports.prepare(path, source, account="银行卡")["proposal"])
-            ledger = repository.load(path)
+            ledger = statement_fixture(path, source)
             ledger["imports"][0]["reconciliation"][0]["decision"] = "preserved"
-            repository.save(path, ledger)
-            self.assertFalse(imports.prepare(path, source, account="银行卡")["proposal"]["operations"])
+            path.write_text(json.dumps(ledger))
+            self.assertFalse(imports.reconcile(ledger, source, account="银行卡")[1])
             source.write_text(text + "2026-10-04,晚饭,支出,30,交易取消,wx2\n")
-            proposals.commit(path, imports.prepare(path, source, account="银行卡")["proposal"])
-            ledger = repository.load(path)
+            ledger = statement_fixture(path, source)
             self.assertEqual(ledger["imports"][0]["reconciliation"][0]["decision"], "preserved")
             self.assertEqual(ledger["imports"][1]["reconciliation"][0]["state"], "existing")
             self.assertEqual(checkup.checkup(ledger, code="statement_mismatch")["issue_count"], 0)

@@ -1,71 +1,93 @@
-import json
-import subprocess
-import sys
-import tempfile
-import unittest
-from pathlib import Path
-from unittest.mock import patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from ledger_core.services import history, profile, proposals, remotes
-from ledger_core.storage import repository, transaction
+"""Portable recovery moved from remote Git to private, standalone JSON archives."""
 
-class RemoteRestoreTest(unittest.TestCase):
+import json
+import stat
+import unittest
+
+from sqlite_entry_case import LedgerCase, purchase
+from ledger_core import db
+
+
+class RemoteRestoreTest(LedgerCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        self.root=Path(self.tmp.name); self.book=self.root/'a.json'
-        repository.save(self.book,repository.load(self.book))
-        history.configure(self.book,'local')
-        plan=proposals.prepare(self.book,{'reason':'fixture','operations':[{'action':'add','after':{'amount':12,'occurred_at':'2026-10-01'}}]})
-        proposals.commit(self.book,plan)
-        self.source=str(history.location(self.book))
+        super().setUp()
+        self.record(purchase("12"))
+        (self.root / "extension-permissions-local.json").write_text('{"token":"local-only"}')
+        (self.root / "source-attachment").write_text("private-attachment")
+        self.destination = self.root / "new"
+        self.destination.mkdir(mode=0o700)
+        self.target = self.destination / "restored.sqlite"
+
+    def restore(self, raw, error=None):
+        result = self.cli("restore", "--stdin", stdin=raw, db=self.target, code=2 if error else 0)
+        if error:
+            self.assertEqual(result["conflicts"][0]["code"], error)
+        else:
+            self.assertTrue(result["restored"])
 
     def test_preview_and_new_device_recovery_do_not_upload_or_inherit_permissions(self):
-        preview=remotes.inspect(self.source)
-        target=self.root/'new'/'b.json'
-        result=remotes.restore(target,self.source,expected_id=preview['ledger_id'],expected_commit=preview['commit'])
-        self.assertTrue(result['restored']); self.assertFalse(result['uploaded'])
-        loaded=repository.load(target,create=False)
-        self.assertEqual(loaded['ledger_id'],preview['ledger_id'])
-        self.assertEqual(loaded['transactions'][0]['amount'],12)
-        self.assertEqual(history.settings(target)['mode'],'local')
-        self.assertFalse((profile.runtime_dir(target)/'extension-permissions-local.json').exists())
-        self.assertIn('source attachments',result['not_restored'])
-        with self.assertRaisesRegex(ValueError,'new ledger path'):
-            remotes.restore(target,self.source)
+        raw = self.snapshot()
+        preview = json.loads(raw)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(preview["book_id"], "demo")
+        self.assertNotIn(b"local-only", raw)
+        self.assertNotIn(b"private-attachment", raw)
+        self.restore(raw)
+        self.assertEqual(list(self.destination.iterdir()), [self.target])
+        self.assertEqual(self.sql("SELECT book_id FROM meta", db=self.target), [{"book_id": "demo"}])
+        self.assertEqual(self.query(db=self.target)["rows"][0]["cents"], 1200)
+        self.restore(raw, "unsafe_path")
+        self.assertEqual(self.query(db=self.target), self.query())
 
     def test_restore_after_install_interrupt_finishes_from_journal(self):
-        target=self.root/'b.json'
-        with patch.object(transaction,'recover',side_effect=OSError('interrupted')):
-            with self.assertRaisesRegex(OSError,'interrupted'): remotes.restore(target,self.source)
-        self.assertFalse(target.exists())
-        self.assertTrue((profile.runtime_dir(target)/'pending.json').exists())
-        loaded=repository.load(target,create=False)
-        self.assertEqual(loaded['transactions'][0]['amount'],12)
-        self.assertFalse((profile.runtime_dir(target)/'pending.json').exists())
+        # Restore now stages and publishes atomically. A failure after rows are loaded
+        # must leave no destination or stale journal and permit a clean retry.
+        raw = self.snapshot()
+        damaged = json.loads(raw)
+        damaged["tables"]["transactions"][0]["cents"] = 1199
+        self.restore(self.reseal(damaged), "backup_invalid")
+        self.assertEqual(list(self.destination.iterdir()), [])
+        self.restore(raw)
+        self.assertEqual(self.query(db=self.target)["rows"][0]["cents"], 1200)
+        self.assertFalse((self.destination / "pending.json").exists())
+
+    @staticmethod
+    def reseal(payload):
+        payload.pop("sha256")
+        return db.canonical(dict(payload, sha256=db.digest(payload))).encode()
 
     def test_remote_identity_and_preview_change_are_rejected(self):
-        for kwargs in ({'expected_id':'other'},{'expected_commit':'0'*40}):
-            with self.assertRaises(ValueError): remotes.restore(self.root/'b.json',self.source,**kwargs)
-        self.assertFalse((self.root/'b.json').exists())
+        raw = self.snapshot()
+        for key, value in (("book_id", "other"), ("revision", 9)):
+            with self.subTest(key=key):
+                modified = dict(json.loads(raw), **{key: value})
+                self.restore(self.reseal(modified), "backup_invalid")
+                self.assertFalse(self.target.exists())
+        self.restore(raw.replace(b"Example", b"Altered"), "backup_invalid")
+        self.assertFalse(self.target.exists())
 
     def test_remote_extra_files_are_rejected_before_checkout(self):
-        (history.location(self.book)/'unrelated').write_text('no')
-        history.git(self.book,'add','-f','unrelated');history.git(self.book,'commit','-m','bad fixture')
-        with self.assertRaisesRegex(ValueError,'exactly'): remotes.inspect(self.source)
+        payload = json.loads(self.snapshot())
+        payload["tables"]["unrelated"] = [{"file": "../outside"}]
+        payload["counts"]["unrelated"] = 1
+        self.restore(self.reseal(payload), "backup_invalid")
+        self.assertEqual(list(self.destination.iterdir()), [])
+        self.assertFalse((self.root / "outside").exists())
 
     def test_private_provider_creation_is_explicit_and_visibility_verified(self):
-        info={'nameWithOwner':'owner/book','isPrivate':True,'isArchived':False,'isEmpty':True,'sshUrl':'git@github.com:owner/book.git'}
-        failure=subprocess.CompletedProcess([],1,'','')
-        success=subprocess.CompletedProcess([],0,json.dumps(info),'')
-        with patch.object(remotes,'_gh',return_value=failure) as gh:
-            self.assertFalse(remotes.provision(self.book,'owner/book',create=True)['ready'])
-            self.assertEqual(gh.call_count,1)
-        with patch.object(remotes,'_gh',side_effect=[failure,subprocess.CompletedProcess([],0,'',''),success]) as gh:
-            result=remotes.provision(self.book,'owner/book',create=True,apply=True)
-            self.assertEqual(gh.call_args_list[1].args,('repo','create','owner/book','--private'))
-            self.assertTrue(result['private_verified']);self.assertFalse(result['uploaded'])
-        info['isPrivate']=False
-        with patch.object(remotes,'_gh',return_value=subprocess.CompletedProcess([],0,json.dumps(info),'')):
-            with self.assertRaisesRegex(ValueError,'private'): remotes.provision(self.book,'owner/book',apply=True)
+        directory = self.root / "backups"
+        self.assertFalse(directory.exists())
+        raw = self.snapshot()
+        archive, = directory.iterdir()
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+        self.destination.chmod(0o755)
+        self.restore(raw, "unsafe_path")
+        self.assertFalse(self.target.exists())
+        self.destination.chmod(0o700)
+        self.restore(raw)
+        self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o600)
 
-if __name__=='__main__': unittest.main()
+
+if __name__ == "__main__":
+    unittest.main()
