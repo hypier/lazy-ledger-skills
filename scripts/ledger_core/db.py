@@ -216,9 +216,18 @@ class _ReadCursor:
         conn = self.connection._current()
         if self._cursor.connection is not conn:
             self._cursor = conn.cursor()
-        self._cursor.execute(sql, parameters)
-        self.connection._check()
+        self._step(self._cursor.execute, sql, parameters)
         return self
+
+    def _step(self, operation, *args):
+        # A foreign checkpoint can invalidate a cursor between calls or
+        # while SQLite steps it. Check even on errors and end of iteration:
+        # an invalidated snapshot can otherwise look like a corrupt database.
+        self.connection._check()
+        try:
+            return operation(*args)
+        finally:
+            self.connection._check()
 
     def __getattr__(self, name):
         return getattr(self._cursor, name)
@@ -227,24 +236,16 @@ class _ReadCursor:
         return self
 
     def __next__(self):
-        row = next(self._cursor)
-        self.connection._check()
-        return row
+        return self._step(next, self._cursor)
 
     def fetchone(self):
-        row = self._cursor.fetchone()
-        self.connection._check()
-        return row
+        return self._step(self._cursor.fetchone)
 
     def fetchall(self):
-        rows = self._cursor.fetchall()
-        self.connection._check()
-        return rows
+        return self._step(self._cursor.fetchall)
 
     def fetchmany(self, *args):
-        rows = self._cursor.fetchmany(*args)
-        self.connection._check()
-        return rows
+        return self._step(self._cursor.fetchmany, *args)
 
 
 class _ColdReader:
@@ -318,9 +319,11 @@ def connect(path, *, readonly=False):
             return _checked(path, True)
         with path.open("rb") as stream:
             versions = stream.read(20)[18:20]
-        conn = scope.enter_context(closing(_checked(path, True, cold=True)))
+        try:
+            conn = scope.enter_context(closing(_checked(path, True, cold=True)))
+        finally:
+            require(before == _generation(path), "busy")
         require(versions == b"\x02\x02")
-        require(before == _generation(path), "busy")
         if _has_journal(path):
             return _checked(path, True)
         reader = _ColdReader(path, conn, before, directory)

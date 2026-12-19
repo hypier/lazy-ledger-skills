@@ -26,7 +26,11 @@ def inspect_files(path):
     result = {}
     for name in path.parent.iterdir():
         info = name.stat()
-        result[name.name] = [info.st_ino, info.st_size, info.st_mtime_ns, sha256(name.read_bytes()).hexdigest()]
+        data = name.read_bytes()
+        result[name.name] = [info.st_ino, info.st_size, info.st_mtime_ns, sha256(data).hexdigest()]
+        if name.name.endswith("-shm"):
+            # WalCkptInfo.aReadMark[1..4] may be claimed by SQLite readers.
+            result[name.name].append(sha256(data[:104] + data[120:]).hexdigest())
     return result
 
 
@@ -110,7 +114,7 @@ class DirectRead(unittest.TestCase):
                 conn.execute("UPDATE meta SET book_id='other'")
             db.check_integrity(conn)
 
-    def assert_same_files(self, before):
+    def assert_same_files(self, before, *, active=False):
         after = self.files()
         self.assertEqual(after.keys(), before.keys())
         for name, details in before.items():
@@ -118,6 +122,8 @@ class DirectRead(unittest.TestCase):
                 # SQLite owns read marks and rebuilds the volatile WAL index
                 # when a persistent WAL is reopened. Keep its inode and size.
                 self.assertEqual(after[name][:2], details[:2])
+                if active:
+                    self.assertEqual(after[name][4], details[4])
             else:
                 self.assertEqual(after[name], details)
 
@@ -156,14 +162,20 @@ class DirectRead(unittest.TestCase):
 
     def test_interleaved_wal_commit_rollback_and_restart(self):
         initial = self.files()[self.path.name]
-        self.send("open", "record", "pending")
+        self.send("open", "record")
+        active = self.files()
+        with closing(db.connect(self.path, readonly=True)) as first:
+            self.assertEqual(self.amounts(first), [317])
+            self.assert_same_files(active, active=True)
+        self.assert_same_files(active, active=True)
+        self.send("pending")
         before = self.files()
         self.assertEqual(initial, before[self.path.name])
         self.assertGreater(before[self.path.name + "-wal"][1], 0)
         with closing(db.connect(self.path, readonly=True)) as reader:
             self.assertEqual(self.amounts(reader), [317])
             self.verify_entries([317])
-            self.assert_same_files(before)
+            self.assert_same_files(before, active=True)
             self.send("rollback")
             with db.transaction(reader, readonly=True):
                 self.assertEqual(db.revision(reader), 1)
@@ -212,6 +224,41 @@ class DirectRead(unittest.TestCase):
                 reader.execute("SELECT book_id FROM meta")
         with closing(db.connect(path, readonly=True)) as fresh:
             self.assertEqual(fresh.execute("SELECT book_id FROM meta").fetchone()[0], "outside")
+
+    def test_external_checkpoint_during_multi_page_fetch_is_retryable(self):
+        path = self.path.with_name("pages.db")
+        with db.new_database(path) as seed:
+            seed.execute("INSERT INTO meta VALUES(1,'pages',1,'CNY','UTC',NULL,'{}')")
+            seed.executemany(
+                "INSERT INTO transactions(id,kind,cents,day,precision,source,excluded_from_totals,note) "
+                "VALUES (?,'expense',1,'2032-03-07',-2,'manual',0,?)",
+                ((str(i), "A" * 1900) for i in range(3000)))
+        with closing(db.connect(path, readonly=True)) as reader:
+            reader.execute("PRAGMA cache_size=8")
+            reader.execute("BEGIN")
+            cursor = reader.execute("SELECT cents FROM transactions")
+            self.assertEqual([r[0] for r in cursor.fetchmany(13)], [1] * 13)
+            # Force a real checkpoint outside the cooperative writer. Some
+            # SQLite versions now raise SQLITE_CORRUPT while stepping the
+            # invalidated cursor, before it can return the next batch.
+            checkpoints = []
+
+            def checkpoint():
+                if not checkpoints:
+                    with closing(sqlite3.connect(path, isolation_level=None)) as client:
+                        client.execute("UPDATE transactions SET cents=2, note=replace(note,'A','B')")
+                        checkpoints.append(client.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0])
+                return 0
+
+            reader.set_progress_handler(checkpoint, 10)
+            with self.assertRaisesRegex(ValueError, "busy"):
+                cursor.fetchall()
+            self.assertEqual(checkpoints, [0])
+            with self.assertRaisesRegex(ValueError, "busy"):
+                cursor.fetchone()
+        with closing(db.connect(path, readonly=True)) as fresh:
+            db.check_integrity(fresh)
+            self.assertEqual(self.amounts(fresh), [2] * 3000)
 
     def test_wal_appears_during_sqlite_open(self):
         self.race("open", "record", "close")
