@@ -74,24 +74,28 @@
   & .ls-trends { grid-template-columns: 1.6fr 1fr; }
   & .ls-hero {
     display: grid;
-    grid-template-columns: 1fr 2fr;
+    grid-template-columns: minmax(min-content, 1fr) 2fr;
     padding: 30px clamp(20px, 3.4vw, 56px);
     background: linear-gradient(100deg, #eaf8f2, #edf1ff);
     border-radius: 20px;
   }
   & .ls-net { font-weight: 600; font-size: 1.1em; padding-right: 14px; }
-  & .ls-net strong { display: block; font-size: clamp(30px, 3.2cqi, 54px); line-height: 1.25; margin: 8px 0; }
+  & .ls-net strong { display: block; font-size: clamp(30px, 3.2cqi, 54px); line-height: 1.25; margin: 8px 0; white-space: nowrap; }
   & .ls-net small { font-size: .8em; font-weight: 400; }
   & .ls-metrics, & .ls-daily, & .ls-neutral {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: flex;
+    flex-wrap: wrap;
     gap: 16px;
     align-items: start;
   }
+  /* Let a whole metric move to the next line if its amount cannot fit. */
+  & :is(.ls-metrics, .ls-daily, .ls-neutral) button { flex: 1 0 0; min-width: min-content; }
   & .ls-metrics { align-items: center; border-left: 1px solid #d6dfeb; padding-left: 4cqi; }
   & .ls-metrics button > span { display: flex; align-items: center; gap: 8px; color: var(--ls-muted); }
+  & .ls-metrics button > span, & .ls-daily small { white-space: nowrap; }
   & .ls-metrics strong, & .ls-daily strong, & .ls-neutral strong {
     display: block;
+    white-space: nowrap;
     font-size: clamp(18px, 1.9cqi, 32px);
     font-weight: 600;
     margin: 4px 0;
@@ -116,7 +120,7 @@
   & .ls-legend button i { border-top: 2px dashed #748fff; }
   & .ls-plot {
     position: relative;
-    margin: 28px 16px 40px 72px;
+    margin: 28px 16px 40px 11ch;
     height: clamp(170px, 18cqi, 260px);
     color: var(--ls-muted);
     font-size: 13px;
@@ -150,13 +154,18 @@
   & .ls-point .ls-current { width: 12px; height: 12px; border: 2px solid white; box-shadow: 0 0 0 3px #08775930; }
   & .ls-select-day { margin: 18px 0 8px; }
   & .ls-daily strong { font-size: 1.15em; }
-  & .ls-bars { display: grid; gap: 4px; }
+  /* Share the widest value column so equal-length tracks retain the same scale. */
+  & .ls-bars {
+    display: grid;
+    gap: 4px 12px;
+    grid-template-columns: minmax(5.5em, 22%) 1fr minmax(max-content, 30%);
+  }
   & .ls-bar {
     display: grid;
     width: 100%;
     padding: 6px 0;
-    gap: 12px;
-    grid-template-columns: minmax(5.5em, 22%) 1fr minmax(6em, 30%);
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
     align-items: center;
   }
   & .ls-bar:hover:enabled, & .ls-records li:hover, & button.ls-pair:hover:enabled { background-color: #f6faf9; }
@@ -165,19 +174,24 @@
     font-weight: 400;
     font-size: .84em;
   }
-  &.ls-private .ls-bar { grid-template-columns: 1fr auto; }
+  &.ls-private .ls-bars { grid-template-columns: 1fr auto; }
   &.ls-private .ls-track { display: none; }
-  & .ls-value { font-weight: 550; text-align: right; }
+  & .ls-value { font-weight: 550; text-align: right; white-space: nowrap; }
   & .ls-track, & .ls-track > span { display: block; height: 11px; border-radius: 6px; }
   & .ls-negative { background-image: repeating-linear-gradient(135deg, transparent 0 4px, #ffffff99 4px 7px); }
   & .ls-composition { display: grid; grid-template-columns: 1fr 1.6fr; gap: 24px; align-items: center; }
   & .ls-donut, & .ls-donut > span { aspect-ratio: 1; border-radius: 50%; display: grid; place-items: center; }
-  & .ls-donut { width: min(76%, 240px); justify-self: center; }
+  & .ls-donut { width: clamp(190px, 76%, 240px); justify-self: center; }
   & .ls-donut > span { width: 70%; background: white; align-content: center; font-size: .94em; text-align: center; }
+  & .ls-accounts {
+    display: grid;
+    grid-template-columns: .8fr repeat(2, minmax(min-content, 1fr));
+    column-gap: 20px;
+  }
   & .ls-accounts [role="row"] {
     display: grid;
-    grid-template-columns: .8fr 1fr 1fr;
-    gap: 20px;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
     padding: 14px 0;
     border-top: 1px solid var(--ls-line);
   }
@@ -185,8 +199,7 @@
   & .ls-accounts button { display: block; width: 100%; font-weight: 550; }
   & .ls-accounts .ls-track { margin: 8px 0; }
   & .ls-accounts .ls-link { font-size: .9em; min-height: 32px; }
-  & .ls-scroll { overflow-x: auto; }
-  & .ls-scroll table { min-width: 690px; }
+  & .ls-accounts button:first-child, & .ls-money { white-space: nowrap; }
   & table { border-collapse: collapse; width: 100%; font-size: .94em; }
   & td { white-space: nowrap; }
   & td, & th { padding: 8px 4px; text-align: right; border-bottom: 1px solid var(--ls-line); font-weight: 500; }
@@ -230,11 +243,28 @@
   @container (max-width: 850px) {
     & .ls-columns { grid-template-columns: 1fr; }
     & .ls-columns > div + div { margin-top: 22px; }
-    & .ls-net { border-bottom: 1px solid #d6dfeb; padding-bottom: 16px; }
+    & .ls-net { border-bottom: 1px solid #d6dfeb; padding: 0 0 16px; }
     & .ls-hero { grid-template-columns: 1fr; gap: 16px; }
     & .ls-metrics { border: 0; padding: 0; }
     & .ls-tabs button { font-size: 15px; padding: 6px 12px; }
-    & .ls-bar { grid-template-columns: minmax(5.5em, 24%) 1fr minmax(6em, 32%); }
+    & .ls-bars { grid-template-columns: minmax(5.5em, 24%) 1fr minmax(max-content, 32%); }
+  }
+  @container (max-width: 690px) {
+    & .ls-history thead { display: none; }
+    & .ls-history table, & .ls-history tbody { display: block; }
+    & .ls-history tr {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(min-content, 1fr));
+      gap: 6px 12px;
+      padding: 12px 0;
+      align-items: center;
+      border-top: 1px solid var(--ls-line);
+    }
+    & .ls-history :is(th, td) { padding: 0; border: 0; text-align: left; }
+    & .ls-history td { line-height: 40px; }
+    & .ls-history td::before { content: attr(data-label); display: block; line-height: 1.55; color: var(--ls-muted); }
+    & .ls-history td:last-child { grid-area: 1 / 2; text-align: right; }
+    & .ls-history td:last-child::before { display: inline; margin-right: 6px; }
   }
   @container (max-width: 540px) {
     & .ls-hero { padding: 18px 14px; border-radius: 16px; }
@@ -242,7 +272,7 @@
     & .ls-period > span > span { display: block; }
     & .ls-period > span > span::before { content: none; }
     & .ls-net { font-size: 16px; }
-    & .ls-metrics, & .ls-daily, & .ls-neutral { gap: 8px; font-size: 14px; }
+    & .ls-metrics, & .ls-daily, & .ls-neutral { gap: min(2cqi, 8px); font-size: 14px; }
     & .ls-metrics button > span { gap: 4px; }
     & .ls-metrics strong, & .ls-neutral strong { font-size: clamp(14px, 4.3cqi, 20px); }
     & .ls-coin { width: 21px; height: 21px; }
@@ -252,10 +282,10 @@
     & .ls-section { padding: 20px 0; }
     & h2 { font-size: 1.13em; }
     & .ls-composition { grid-template-columns: 1fr; }
-    & .ls-plot { margin-left: 54px; margin-right: 14px; font-size: 11px; }
+    & .ls-plot { margin-right: 14px; font-size: 11px; }
     & .ls-legend { gap: 4px 12px; font-size: 14px; }
     & .ls-legend i { width: 18px; }
-    & .ls-accounts [role="row"] { gap: 8px; font-size: 14px; }
+    & .ls-accounts { column-gap: 8px; font-size: 14px; }
     & .ls-records li { font-size: 14px; }
     & .ls-dialog { padding: 16px; }
     & table { font-size: 14px; }

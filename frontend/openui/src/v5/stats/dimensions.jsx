@@ -73,7 +73,8 @@ function TransferRows({ account }) {
   return <>
     {t.account && <p className="ls-note"><button type="button" className="ls-link"
       onClick={() => open({ basis: 'transfer', account: t.account.id })}>{t.account.name} 涉及的转账</button>
-      {' '}流入 {money(t.inflow)} · 流出 {money(t.outflow)} · 净流入 {money(t.net)}</p>}
+      {' '}流入 <span className="ls-money">{money(t.inflow)}</span> · 流出 <span className="ls-money">{money(t.outflow)}</span>
+      {' '}· 净流入 <span className="ls-money">{money(t.net)}</span></p>}
     <Bars rows={t.by_category.map(row => ({ label: row.category, value: row.total, count: row.count,
       filters: { basis: 'transfer', category: row.category } }))} empty="该月暂无账户转账。" />
     <p className="ls-note">参考账户只区分转入与转出。排除的转账可在「走账与转账」核对。</p>
@@ -118,7 +119,7 @@ export function Accounts() {
           </button>
           {i === 1 && ['expense', 'refund'].map(key => row.counts[key] > 0 &&
             <button type="button" className="ls-link" key={key} onClick={() => open({ basis: key, account_scope: row.id })}>
-              {metrics[key]} {money(row[key])}（{row.counts[key]} 笔）
+              {metrics[key]} <span className="ls-money">{money(row[key])}</span>（{row.counts[key]} 笔）
             </button>)}
         </div>)}
       </div>)}
