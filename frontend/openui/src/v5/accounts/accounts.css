@@ -76,6 +76,8 @@
   & .fa-group { background: #f5f8fb; color: var(--fa-muted); }
   & .fa-group strong, & .fa-group th { color: var(--fa-ink); font-weight: 600; }
   & .fa-group strong { margin-left: 8px; }
+  & .fa-account[aria-current="true"] { background: var(--fa-soft); }
+  & .fa-target { margin-top: 8px; color: var(--fa-green); font-weight: 500; }
   & .fa-account button, & .fa-category { padding-left: 0; color: var(--fa-ink); text-align: left; justify-content: flex-start; gap: 12px; }
   & .fa-account button > svg, & .fa-category > svg { color: var(--fa-muted); width: 16px; }
   & .fa-symbol { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; flex: none; background: var(--fa-soft); color: var(--fa-green); }
@@ -154,6 +156,8 @@
     & .fa-open .fa-group { grid-template-columns: auto 1fr; padding-inline: 8px; }
     & .fa-open :is(th, td) { display: block; border: none; padding: 5px 0; }
     & .fa-open .fa-group td:empty { display: none; }
+    & .fa-open .fa-account[aria-current="true"] { padding-inline: 10px; }
+    & .fa-open .fa-account small { text-wrap: balance; }
     & .fa-open .fa-account td { position: relative; padding-left: 76px; }
     & .fa-open .fa-account td::before { content: attr(data-label); position: absolute; left: 0; color: var(--fa-muted); font-size: 14px; }
   }

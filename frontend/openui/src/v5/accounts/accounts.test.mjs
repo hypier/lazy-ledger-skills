@@ -22,10 +22,15 @@ before(async () => {
           const [month, setMonth] = useState('2026-11');
           const [hidden, hide] = useState(false);
           const [version, refresh] = useState(0);
+          const [filters, setFilters] = useState(window.initialFilters);
           window.changeMonth = setMonth;
+          window.changeFilters = setFilters;
+          window.refreshPage = () => refresh(v => v + 1);
           const Page = location.hash === '#accounts' ? Accounts : Budget;
           return <main className="ll-v5">
+            {window.shellPrivacy && <button onClick={() => hide(!hidden)}>{hidden ? '显示金额' : '隐藏金额'}</button>}
             <Page month={month} privateMode={hidden} refreshKey={version} onMonthChange={setMonth}
+              filters={filters} hidePrivacyToggle={window.shellPrivacy}
               onPrivacyChange={hide} navigate={(page, options) => window.destination = {page, ...options}}
               onChanged={receipt => { window.receipts.push(receipt); refresh(v => v + 1); }} />
           </main>;
@@ -49,10 +54,10 @@ const button = (page, name) => page.getByRole('button', { name, exact: true });
 const dialog = page => page.getByRole('dialog');
 const changeMonth = (page, month) => page.evaluate(value => window.changeMonth(value), month);
 const budgets = async book => JSON.parse(await readFile(book.file, 'utf8')).budgets;
-const capture = async (page, name) => {
+const capture = async (page, name, viewportOnly = false) => {
   if (!process.env.V5_ACCOUNTS_SHOTS) return;
   const size = page.viewportSize();
-  if (!await dialog(page).isVisible()) {
+  if (!viewportOnly && !await dialog(page).isVisible()) {
     const height = await page.evaluate(() => document.documentElement.scrollHeight);
     await page.setViewportSize({ ...size, height });
   }
@@ -361,4 +366,153 @@ test('loading an older period cannot replace a new one, and all-month entry neve
   await expect(dialog(page).getByLabel('预算月份')).toHaveValue('2026-11');
   await button(page, '取消').click();
   await expect(dialog(page)).toHaveCount(0);
+});
+
+test('account target opens reconciliation after loading, switches by exact ID and survives refresh', async t => {
+  const { page, open } = await setup(t);
+  await page.addInitScript(() => { window.initialFilters = { account: 'acc_fixture_cash' }; });
+  await narrow(page, 320);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/view?*', async route => {
+    await held;
+    await route.continue();
+  }, { times: 1 });
+  await open('accounts');
+  await expect(page.getByRole('status')).toContainText('正在读取账户');
+  release();
+  const toggle = button(page, '核对详情');
+  const table = page.getByRole('table', { name: '账户余额' });
+  const selected = table.locator('tr[aria-current="true"]');
+  const bank = button(table, '查看测试储蓄卡流水');
+  await expect(table).toBeVisible();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  await expect(selected).toContainText('测试银行确认余额');
+  await expect(bank).toBeFocused();
+  await expect(bank).toBeInViewport({ ratio: 1 });
+  await expect(table).toContainText('测试工作账户');
+  await expect(page.locator('.fa-credit summary')).toBeVisible();
+  await toggle.press('Enter');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+  await page.evaluate(() => window.changeFilters({ account: 'acc_fixture_credit' }));
+  const credit = button(table, '查看测试信用卡流水');
+  await expect(selected).toHaveCount(1);
+  await expect(selected).toContainText('测试信用卡确认余额');
+  await expect(page.locator('details.fa-credit')).toHaveJSProperty('open', true);
+  await expect(credit).toBeFocused();
+  await expect(credit).toHaveAccessibleDescription('当前核对账户');
+  await expect(credit).toBeInViewport({ ratio: 1 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await capture(page, 'credit-focus-320', true);
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await page.evaluate(() => window.destination),
+    { page: 'entries', month: 'all', filters: { account: 'acc_fixture_credit' } });
+  await page.keyboard.press('Tab');
+  await expect(button(table, '查看测试工作账户流水')).toBeFocused();
+
+  await page.evaluate(() => window.changeFilters({ account: 'acc_icbc_work' }));
+  await expect(selected).toContainText('测试工作账户');
+  await expect(selected).toContainText('历史期初已确认');
+  await toggle.press('Enter');
+  await page.evaluate(() => window.refreshPage());
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(button(table, '查看测试工作账户流水')).toBeFocused();
+  await expect(selected).toBeInViewport();
+  await page.route('**/api/view?*', async route => {
+    const data = await (await route.fetch()).json();
+    data.accounts = data.accounts.filter(a => a.id !== 'acc_icbc_work');
+    for (const group of data.account_balance_groups) {
+      group.account_ids = group.account_ids.filter(id => id !== 'acc_icbc_work');
+    }
+    await route.fulfill({ json: data });
+  }, { times: 1 });
+  await page.evaluate(() => window.refreshPage());
+  await expect(page.getByText('未找到对应账户，已显示全部账户。')).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(selected).toHaveCount(0);
+  await expect(credit).toBeVisible();
+  await expect(credit).not.toBeFocused();
+  await capture(page, 'missing-target');
+});
+
+test('the latest target wins during loading and late totals leave manual focus and folds alone', async t => {
+  const { page, open } = await setup(t);
+  let releaseRows, releaseTotals;
+  const rows = new Promise(resolve => { releaseRows = resolve; });
+  const totals = new Promise(resolve => { releaseTotals = resolve; });
+  const requests = [];
+  await page.route('**/api/view?*', async route => {
+    requests.push(new URL(route.request().url()).search);
+    await rows;
+    const data = await (await route.fetch()).json();
+    data.accounts.find(a => a.id === 'acc_fixture_cash').observed.evidence = { matched_statement_rows: 7 };
+    await route.fulfill({ json: data });
+  });
+  await page.route('**/api/accounts', async route => {
+    await totals;
+    await route.continue();
+  });
+  await open('accounts');
+  await expect(page.getByRole('status')).toContainText('正在读取账户');
+  await page.evaluate(() => window.changeFilters({ account: 'acc_fixture_credit' }));
+  await page.evaluate(() => window.changeFilters({ account: 'acc_fixture_cash' }));
+  releaseRows();
+  const selected = page.locator('tr[aria-current="true"]');
+  await expect(button(selected, '查看测试储蓄卡流水')).toBeFocused();
+  await expect(page.locator('details.fa-credit')).toHaveJSProperty('open', false);
+  await expect(selected.getByText('已匹配 7 笔银行流水')).toBeVisible();
+  await capture(page, 'bank-focus', true);
+  await page.keyboard.press('Tab');
+  const summary = selected.locator('summary');
+  await expect(summary).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(selected.locator('details')).toHaveJSProperty('open', false);
+  releaseTotals();
+  await expect(page.locator('.fa-net dd')).toHaveText('¥2,708.99');
+  await page.evaluate(() => window.changeFilters({ account: 'acc_fixture_cash', q: 'ignored' }));
+  await expect(summary).toBeFocused();
+  await expect(selected.locator('details')).toHaveJSProperty('open', false);
+  assert.deepEqual(requests, ['?month=2026-11']);
+});
+
+test('missing or unknown account target never chooses an account by name or position', async t => {
+  const { page, open } = await setup(t);
+  await open('accounts');
+  const table = page.getByRole('table');
+  const toggle = button(page, '核对详情');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await page.evaluate(() => window.changeFilters({ account: 'acc_fixture_cash' }));
+  await expect(table).toContainText('测试银行确认余额');
+  for (const filters of [{ account: '测试储蓄卡' }, { account: 'acc_fixture' }, { account: ['acc_fixture_cash'] }, { account: '' }, {}, null]) {
+    await page.evaluate(value => window.changeFilters(value), filters);
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(table.locator('[aria-current="true"], :focus')).toHaveCount(0);
+    await expect(table).not.toContainText('测试银行确认余额');
+    await expect(table).toContainText('测试储蓄卡');
+    await expect(table).toContainText('测试工作账户');
+  }
+  await toggle.press('Space');
+  await expect(table).toContainText('测试信用卡确认余额');
+});
+
+for (const name of ['accounts', 'budget']) test(name + ' page delegates privacy to the shell without duplicate controls', async t => {
+  const { page, open } = await setup(t);
+  await page.addInitScript(() => {
+    window.shellPrivacy = true;
+    window.initialFilters = { account: 'acc_fixture_cash' };
+  });
+  await open(name);
+  const panel = page.locator('.v5-finance');
+  await expect(panel).toContainText('¥');
+  assert.equal(await button(page, '隐藏金额').count(), 1);
+  await button(page, '隐藏金额').click();
+  await expect(panel.locator('button.fa-eye, [role="progressbar"]')).toHaveCount(0);
+  await expect(panel).not.toContainText('¥');
+  assert.doesNotMatch(await panel.ariaSnapshot(), /¥|1,301\.55|87\.65|35\.00|%/);
+  await expect(button(page, '显示金额')).toBeFocused();
+  await capture(page, name + '-shell-private');
+  await button(page, '显示金额').click();
+  await expect(panel).toContainText('¥');
+  await expect(button(page, '隐藏金额')).toBeFocused();
 });
