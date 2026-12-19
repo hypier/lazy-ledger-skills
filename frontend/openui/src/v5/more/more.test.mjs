@@ -271,6 +271,244 @@ test('all months basic checks, deep checks, temporary groups and latest monthly 
   assert.equal(await snapshot(book), original);
 });
 
+const searches = [
+  { title: '证据追溯', label: '查找证据', submit: '查找', endpoint: '/api/view' },
+  { title: '临时归集', label: '归集内容', submit: '归集', endpoint: '/api/group' },
+];
+
+async function searchRequest(page, tool, action, query, key = 'query') {
+  const [request] = await Promise.all([
+    page.waitForRequest(req => new URL(req.url()).pathname === tool.endpoint),
+    action.click(),
+  ]);
+  if (tool.endpoint === '/api/view') {
+    assert.equal(request.method(), 'GET');
+    assert.equal(new URL(request.url()).searchParams.get('query'), query);
+  } else {
+    assert.equal(request.method(), 'POST');
+    assert.equal(request.postDataJSON()[key], query);
+  }
+}
+
+for (const width of [390, 1536]) for (const entry of ['more', 'checkup']) for (const tool of searches) {
+  test('private query before and after ' + entry + ' ' + tool.title + ' at ' + width, async t => {
+    const original = await snapshot(book);
+    const page = await open(t, width);
+    await change(page, { page: entry, privateMode: true });
+    await button(page, tool.title).click();
+    const panel = dialog(page, tool.title);
+    const input = panel.getByLabel(tool.label);
+    if (tool.endpoint === '/api/view') await expect(panel).toContainText('全部月份');
+    const raw = '1210.25';
+    await input.pressSequentially(raw);
+    const observations = [];
+    for (const stage of ['before', 'after']) {
+      if (stage === 'after') {
+        await searchRequest(page, tool, button(panel, tool.submit), raw);
+        await expect(panel).toContainText(/没有符合条件的流水|已归入 0 笔/);
+      }
+      await capture(page, entry + '-' + tool.title + '-' + stage);
+      observations.push({ stage, field: await input.inputValue(), spoken: (await panel.ariaSnapshot()).includes(raw),
+        markup: (await panel.innerHTML()).includes(raw) });
+    }
+    assert.deepEqual(observations, ['before', 'after'].map(stage =>
+      ({ stage, field: '•'.repeat(raw.length), spoken: false, markup: false })));
+    assert.equal(await snapshot(book), original);
+  });
+}
+
+// Exercise paste and selection replacement without reading or writing the system clipboard.
+async function paste(input, text) {
+  await input.evaluate((field, data) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', data);
+    if (field.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))) {
+      field.setRangeText(data, field.selectionStart, field.selectionEnd, 'end');
+      field.dispatchEvent(new InputEvent('input', { data, inputType: 'insertFromPaste', bubbles: true }));
+    }
+  }, text);
+}
+
+for (const tool of searches) test('private edits, IME, retries and toggling for ' + tool.title, async t => {
+  const original = await snapshot(book);
+  const page = await open(t);
+  await button(page, tool.title).click();
+  const group = tool.endpoint === '/api/group';
+  const panel = dialog(page, tool.title);
+  const input = panel.getByLabel(tool.label);
+  if (group) await panel.getByLabel('归集方式').selectOption('merchant');
+  else await expect(panel).toContainText('全部月份');
+  await input.fill('1200.25');
+  await change(page, { privateMode: true });
+  await expect(input).toHaveValue('•••••••');
+  await expect(input).toHaveAccessibleDescription(/隐藏/);
+  await input.evaluate(field => field.setSelectionRange(2, 4));
+  await paste(input, '19');
+  await input.press('Backspace');
+  await input.press('0');
+  await input.evaluate(field => field.setSelectionRange(0, 0));
+  const ime = await page.context().newCDPSession(page);
+  // During composition Chrome owns the preedit string. Inspect its native
+  // accessibility tree here, then also check the DOM snapshot after commit.
+  for (const text of ['dian', 'dianxin', '点心']) {
+    await ime.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+    const { nodes } = await ime.send('Accessibility.getFullAXTree');
+    const field = nodes.find(node => node.name?.value === tool.label && node.role.value === 'textbox');
+    assert.equal(field.value.value, '•'.repeat(text.length + 7));
+    if (text === '点心') await capture(page, 'composing-' + tool.title);
+  }
+  await ime.send('Input.insertText', { text: '点心' });
+  await ime.detach();
+  assert.doesNotMatch(await panel.ariaSnapshot(), /dian|点心|1210/);
+  const raw = '点心1210.25';
+  async function masked() {
+    await expect(input).toHaveValue('•'.repeat(raw.length));
+    assert.doesNotMatch(await panel.ariaSnapshot(), /点心|1210|1200/);
+    assert.doesNotMatch(await panel.innerHTML(), /点心|1210|1200/);
+  }
+  await masked();
+  await page.route('**' + tool.endpoint + '**', route => route.abort(), { times: 1 });
+  for (const name of [tool.submit, '重试']) {
+    await searchRequest(page, tool, button(panel, name), raw, group ? 'merchant' : 'query');
+    if (name === '重试') await expect(panel).toContainText(/没有符合条件的流水|已归入 0 笔/);
+    else await expect(panel.getByRole('alert')).toBeVisible();
+    await masked();
+  }
+  await change(page, { privateMode: false });
+  await expect(input).toHaveValue(raw);
+  await change(page, { privateMode: true });
+  await masked();
+  await page.keyboard.press('Escape');
+  await button(page, tool.title).click();
+  await expect(input).toHaveValue('');
+  if (!group) await expect(panel).toContainText('全部月份');
+  await change(page, { privateMode: false });
+  await input.fill('十一月交通');
+  await searchRequest(page, tool, button(panel, tool.submit), '十一月交通');
+  await expect(panel.getByRole('listitem')).toHaveCount(1);
+  await expect(input).toHaveValue('十一月交通');
+  assert.equal(await snapshot(book), original);
+});
+
+test('private amounts in evidence, group results, review and details are hidden without changing records', async t => {
+  const fixture = await startWorkbench({ empty: true });
+  t.after(fixture.close);
+  const page = await open(t, 390, fixture);
+  const view = await (await page.request.get(fixture.origin + '/api/view')).json();
+  const items = [
+    ['点心三十六元', '１２３．４５元', 36.56],
+    ['早餐２８．４５元', '二十八元', 28.45],
+    ['咖啡 87.52 元', '支付87.52', 87.52],
+    ['退货十八元', '十八元退还', 18.99],
+    ['零食壹拾贰元叁角肆分', '找零三角', 12.34],
+    ['晚餐￥３５元六角8分', '现金', 35.68],
+  ].map(([merchant, note, amount], i) => ({ merchant, note, amount, type: i === 3 ? 'refund' : 'expense',
+    date: '2026-11-' + (19 - i), category: '外食', account: 'acc_cash' }));
+  const result = await page.request.post(fixture.origin + '/api/record', { data: { items,
+    operation_id: 'privacy-samples', expected_revision: view.revision, context_token: view.write_token } });
+  assert.equal(result.status(), 200);
+  const original = await snapshot(fixture);
+  const leaks = [];
+  const sensitive = /三十六|１２３|４５|２８|二十八|87\.52|十八|36\.56|28\.45|18\.99|壹拾贰|叁角|肆分|３５|六角|8分|[¥￥]/g;
+  async function inspect(name, scope) {
+    await capture(page, 'privacy-' + name);
+    for (const content of [await scope.innerText(), await scope.ariaSnapshot()]) {
+      if (content.match(sensitive)) leaks.push([name, ...content.match(sensitive)]);
+    }
+  }
+  await change(page, { refreshKey: 1, privateMode: true });
+  await button(page, '证据追溯').click();
+  const evidence = dialog(page, '证据追溯');
+  await expect(evidence).toContainText('全部月份 · 6 笔');
+  await expect(evidence).toContainText('2026-11-19');
+  await expect(evidence).toContainText('外食');
+  await inspect('evidence', evidence);
+  await expect(evidence).toContainText('流水编号 ••••');
+  await change(page, { privateMode: false });
+  for (const item of items) await expect(evidence).toContainText(item.merchant);
+  await page.keyboard.press('Escape');
+  await change(page, { privateMode: true });
+  await button(page, '临时归集').click();
+  const group = dialog(page, '临时归集');
+  await group.getByLabel('归集内容').fill('点心');
+  await button(group, '归集').click();
+  await expect(group.getByRole('listitem')).toHaveCount(1);
+  await inspect('group', group);
+  await page.keyboard.press('Escape');
+  await button(page, '待核对').click();
+  await page.getByLabel('核对类型').selectOption('unmatched_refund');
+  await expect(button(page, '核对详情')).toBeVisible();
+  await inspect('review', page.locator('body'));
+  await button(page, '核对详情').click();
+  await expect(evidence).toContainText('2026-11-16');
+  await inspect('detail', evidence);
+  await change(page, { privateMode: false });
+  await expect(evidence).toContainText('退货十八元');
+  await expect(evidence).toContainText('十八元退还');
+  assert.equal(await snapshot(fixture), original);
+  assert.deepEqual(leaks, []);
+});
+
+test('private source filters, references, suggestions and checkup advice keep dates and context', async t => {
+  const page = await open(t);
+  const original = await snapshot(book);
+  const sensitive = /三点五|３７|８５|叁拾|肆角|五分|３角|21\.09|二十八|￥/;
+  async function masked(scope, context) {
+    await expect(scope).toContainText(context);
+    assert.doesNotMatch(await scope.innerText(), sensitive);
+    assert.doesNotMatch(await scope.ariaSnapshot(), sensitive);
+  }
+  await page.route('**/api/view?**', async route => {
+    const data = await (await route.fetch()).json();
+    if (data.coverage) data.coverage.sources[0].label = '微信三点五元';
+    const [row] = data.transactions.rows;
+    if (row) row.sources = [{ label: '账单叁拾元肆角五分', ref: '小票３角' }];
+    await route.fulfill({ json: data });
+  });
+  await change(page, { refreshKey: 1, privateMode: true });
+  await button(page, '导入覆盖').click();
+  await masked(dialog(page, '导入覆盖'), '微信');
+  await button(page, /查看微信.*来源流水/).click();
+  const panel = dialog(page, '证据追溯');
+  await masked(panel, '小票');
+  await paste(panel.getByLabel('查找证据'), '￥３７．８５');
+  await searchRequest(page, searches[0], button(panel, '查找'), '￥３７．８５');
+  await masked(panel, '没有符合条件的流水');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await page.route('**/api/group', async route => {
+    const data = await (await route.fetch()).json();
+    data.suggestions = [{ by: 'tag', value: '出行二十八块', count: 2 }];
+    await route.fulfill({ json: data });
+  }, { times: 1 });
+  await button(page, '临时归集').click();
+  await button(page, '查看归集建议').click();
+  const group = dialog(page, '临时归集');
+  await masked(group, '出行');
+  await searchRequest(page, searches[1], button(group, /出行/), '出行二十八块', 'tag');
+  await masked(group, '已归入');
+  await group.getByLabel('归集方式').selectOption('member');
+  await group.getByLabel('归集内容').fill('合成成员');
+  await searchRequest(page, searches[1], button(group, '归集'), '合成成员', 'member');
+  await expect(group.getByRole('heading', { name: '归集结果' })).toBeVisible();
+  assert.doesNotMatch(await group.ariaSnapshot(), /合成成员/);
+  await page.keyboard.press('Escape');
+  await page.route('**/api/checkup?**', async route => {
+    const data = await (await route.fetch()).json();
+    data.groups[0].items[0].detail = '2026-11-06 12:45:00 十一月交通 ￥３７．８５，耗时三分钟';
+    data.groups[0].items[0].action = '2026-11 对账，11月6日 核实退款 21.09 或人民币叁拾';
+    await route.fulfill({ json: data });
+  });
+  await button(page, '账目体检').click();
+  await button(page, '检查账目').click();
+  await masked(page.locator('body'), '2026-11-06 12:45:00 十一月交通');
+  await expect(page.locator('body')).toContainText('耗时三分钟');
+  await expect(page.locator('body')).toContainText('2026-11 对账，11月6日 核实退款');
+  await change(page, { privateMode: false });
+  await expect(page.locator('body')).toContainText('￥３７．８５');
+  assert.equal(await snapshot(book), original);
+});
+
 test('legacy HTML reports open locally and are unavailable while amounts are hidden', async t => {
   const page = await open(t, 1280);
   const original = await snapshot(book);
