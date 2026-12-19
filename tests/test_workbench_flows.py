@@ -1,116 +1,101 @@
-"""Exercise the local workbench HTTP boundary with an isolated synthetic book."""
-from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
-import json
-from pathlib import Path
-import sys
-import tempfile
-from threading import Thread
-import unittest
+"""The fixed workbench uses /query, /parse and /write on an explicit SQLite book.
+
+Keep the original flow names for traceability. The former save-clear and resume
+commands have no pending store. Complete the batch and review it again, or
+choose an explicit skip on the particular import row.
+"""
 from urllib.parse import urlencode
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from ledger_core.storage import repository
-from ledger_server import make_handler
+from sqlite_entry_case import purchase
+from test_round3_api import Fixture
 
 
-class WorkbenchFlowsTest(unittest.TestCase):
+class WorkbenchFlowsTest(Fixture):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.book = Path(folder.name) / "fixture.json"
-        ledger = repository.load(self.book)
-        for i, (day, amount) in enumerate([("2025-04-20", 75), ("2025-05-01", 15), ("2025-05-02", 20)]):
-            ledger["transactions"].append({
-                "id": f"row-{i}", "occurred_at": day, "type": "expense", "amount": amount,
-                "currency": "CNY", "category": "交通", "merchant": f"出租车{i}", "tags": ["出差"],
-            })
-        repository.save(self.book, ledger)
-        handler = make_handler(self.book)
-        handler.log_message = lambda *args: None
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.addCleanup(self.server.server_close)
-        thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-        thread.start()
-        self.addCleanup(self.server.shutdown)
-
-    def request(self, path="", data=None, expected=200, origin=None):
-        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
-        try:
-            headers = {"Content-Type": "application/json"}
-            if origin:
-                headers["Origin"] = origin
-            body = None if data is None else json.dumps(data).encode()
-            connection.request("GET" if data is None else "POST", "/api/workbench" + path, body, headers)
-            response = connection.getresponse()
-            payload = json.loads(response.read())
-            self.assertEqual(response.status, expected, payload)
-            return payload
-        finally:
-            connection.close()
-
-    def version(self, op):
-        view = self.request()
-        return {"operation_id": op, "expected_revision": view["revision"], "context_token": view["write_token"]}
+        super().setUp()
+        self.rows = self.record(*(
+            purchase(amount, occurred_at=day, category="交通", merchant=f"出租车{i}")
+            for i, (day, amount) in enumerate([("2025-04-20", "75"), ("2025-05-01", "15"), ("2025-05-02", "20")])
+        ))
 
     def test_view_uses_all_ids_and_checks_origin_and_period(self):
-        before = self.book.read_bytes()
-        params = urlencode({"month": "2025-05", "include": ["row-1", "row-2"]}, doseq=True)
-        group = self.request("/group?" + params)
-        self.assertEqual(group["personal_spending"], 35)
-        self.assertEqual(len(group["confirmed"]), 2)
-        params = urlencode({"month": "2025-05", "exclude": ["row-1", "row-2"]}, doseq=True)
-        self.assertEqual(self.request("/month-check?" + params)["totals"]["expense"], 0)
-        self.assertEqual(self.request("/group?" + params + "&merchant=test")["confirmed"], [])
-        self.request("/group?month=2025-05&start=2025-05-01", expected=400)
-        self.request("/group?include=row-1&exclude=row-1", expected=400)
-        self.request("/month-check?month=all", expected=400)
-        for path in ("/month-check?month=2025-05", "/group"):
-            self.request(path, expected=403, origin="http://localhost:9999")
-        self.assertEqual(self.book.read_bytes(), before)
+        before = self.snapshot()
+        period = urlencode(dict(start="2025-05-01", end="2025-06-01", category="交通"))
+        items = "query?view=transactions&" + period
+        totals = "query?view=summary&" + period
+        detail = self.http("GET", items)
+        self.assertEqual(detail["revision"], self.revision)
+        self.assertEqual(detail["data"]["total"], 2)
+        self.assertEqual({r["id"]: r["cents"] for r in detail["data"]["rows"]},
+                         {self.rows[1]["id"]: 1500, self.rows[2]["id"]: 2000})
+        summary = self.http("GET", totals)["data"]
+        self.assertEqual((summary["count"], summary["totals"]["expense"]), (2, 3500))
+        self.assertEqual(self.http("GET", "query?view=summary&start=2025-05-03&end=2025-06-01")
+                         ["data"]["totals"]["expense"], 0)
+        # ID selection is now local to the page. Unknown or repeated filters
+        # must never be silently ignored and broaden a report.
+        for extra in ("month=all", "include=a&exclude=a", "merchant=test", "start=2025-04-01"):
+            self.http("GET", items + "&" + extra, status=400)
+        self.http("GET", "query?view=summary&start=2025-05-01&end=2025-05-01", status=400)
+        for path in (items, totals):
+            self.http("GET", path, status=403, Origin="http://localhost:9999")
+        for route in ("workbench/group", "workbench/month-check"):
+            self.http("GET", route, status=404)
+        self.assertEqual(self.snapshot(), before)
 
     def test_partial_writes_are_opt_in_versioned_and_never_allow_overrides(self):
-        before = self.book.read_bytes()
-        text = "2025-07-12 午饭18，咖啡忘了多少钱"
-        base = {**self.version("first"), "text": text}
-        self.assertTrue(self.request("/preview", {"text": text})["can_save_clear"])
-        self.request("/transactions", base, 400)
-        for fields in ({"save_clear": "true"}, {"save_clear": True, "amount": 15},
-                       {"save_clear": True, "allow_duplicate": True}, {"save_clear": True, "context_token": ""},
-                       {"save_clear": True, "text": "分摊午饭18，咖啡忘了多少钱"}):
-            self.request("/transactions", {**base, **fields}, 400)
-        self.assertEqual(self.book.read_bytes(), before)
-        request = {**base, "save_clear": True}
-        first = self.request("/transactions", request)
-        saved = self.book.read_bytes()
-        self.assertEqual([row["line"] for row in first["pending"]], [2])
-        self.assertTrue(self.request("/transactions", request)["replayed"])
-        follow = {**self.version("next"), "resume_operation": "first"}
-        for answer in ({"line": 2, "skip": 1}, {"line": 2, "skip": False},
-                       {"line": 2, "amount": True}, {"line": 2, "amount": 18, "skip": True},
-                       {"line": True, "amount": 18}, {"line": 2, "amount": 8, "category": "交通"}):
-            self.request("/transactions", {**follow, "answers": [answer]}, 400)
-        reply = {**follow, "answers": [{"line": 2, "amount": 17}]}
-        self.request("/transactions", {**reply, "text": "重复15"}, 400)
-        self.request("/transactions", {**reply, "allow_duplicate": True}, 400)
-        self.request("/transactions", {**reply, "context_token": "stale"}, 409)
-        self.assertEqual(self.book.read_bytes(), saved)
-        self.assertEqual(self.request("/transactions", reply)["count"], 1)
-        saved = self.book.read_bytes()
-        self.assertTrue(self.request("/transactions", reply)["replayed"])
-        self.request("/transactions", {**reply, **self.version("repeated-answer")}, 400)
-        self.assertEqual(self.book.read_bytes(), saved)
-        self.assertFalse(self.request()["pending_entries"])
+        before = self.snapshot()
+        first = purchase("18", occurred_at="2025-07-12")
+        missing = purchase(None, occurred_at="2025-07-12", merchant="待补")
+        base = self.request("record", first, missing)
+        result = self.http("POST", "write", base, status=400)
+        self.assertEqual(result["conflicts"], [{"code": "invalid_amount", "row": 2}])
+        self.assertFalse(result["saved"])
+        self.assertIsNone(result["result_hash"])
+        for route in ("workbench/preview", "workbench/transactions", "record/resume"):
+            self.http("POST", route, base, status=404)
+        complete = dict(base, items=[first, dict(missing, amount="17")])
+        for fields in ({"save_clear": "true"}, {"save_clear": True}, {"amount": 15}, {"allow_duplicate": True},
+                       {"context_token": ""}, {"text": "重复15"}, {"resume_operation": base["op_id"]}):
+            self.http("POST", "write", dict(complete, **fields), status=400)
+        for answer in ({"skip": 1}, {"skip": False}, {"amount": True}, {"skip": True, "amount": "17"},
+                       {"line": True, "amount": "17"}, {"answers": [{"line": 2, "amount": "17"}]}):
+            invalid = dict(complete, items=[first, dict(complete["items"][1], **answer)])
+            self.http("POST", "write", invalid, status=400)
+        confirmed = self.confirmed(complete)
+        for changes, code in ((dict(expected_revision=0), "stale_revision"),
+                              (dict(items=[first, dict(missing, amount="16")]), "result_mismatch")):
+            error = self.http("POST", "write", dict(confirmed, **changes), status=400)
+            self.assertEqual(error["conflicts"][0]["code"], code)
+        self.assertEqual(self.snapshot(), before)
+        _, saved = self.http_save(complete)
+        self.assertEqual([row["cents"] for row in saved["rows"]], [1800, 1700])
+        after = self.snapshot()
+        self.assertTrue(self.http("POST", "write", confirmed)["replayed"])
+        self.assertEqual(self.http("GET", "query?view=transactions&start=2025-07-01")["data"]["total"], 2)
+        self.assertEqual(self.snapshot(), after)
 
     def test_duplicate_resume_rolls_back_a_parallel_skip(self):
-        first = {**self.version("first"), "save_clear": True,
-                 "text": "2025-06-05 早餐12，测试茶店忘了多少钱，午饭忘了多少钱"}
-        self.request("/transactions", first)
-        self.request("/transactions", {**self.version("other"), "items": [
-            {"date": "2025-06-05", "note": "测试茶店", "type": "expense", "amount": 18}]})
-        follow = {**self.version("next"), "resume_operation": "first",
-                  "answers": [{"line": 2, "amount": 18}, {"line": 3, "skip": True}]}
-        before = self.book.read_bytes()
-        self.assertEqual(self.request("/transactions", follow, 409)["error"], "likely_duplicate")
-        self.assertEqual(self.book.read_bytes(), before)
-        self.assertEqual(len(self.request()["pending_entries"][0]["pending"]), 2)
+        # A real source row can be skipped. A different unresolved row must
+        # prevent saving even the clear rows or consuming the operation ID.
+        raw = (b"occurred_at,type,amount,merchant\n2025-06-05,expense,12,A\n"
+               b"2025-06-05,expense,18,B\n2025-06-05,expense,21,C\n")
+        existing, = self.record(purchase("18", occurred_at="2025-06-05", merchant="B"))
+        before = self.snapshot()
+        parsed = self.http("POST", "parse?provider=normalized&format=csv", raw)
+        req = self.request("import", **parsed)
+        req["items"][2]["skip"] = True
+        conflict = self.http("POST", "write", req, status=400)
+        self.assertEqual(conflict["conflicts"], [dict(code="likely_duplicate", row=3, candidates=[existing["id"]])])
+        self.assertEqual([(r["row"], r["status"]) for r in conflict["dispositions"]],
+                         [(2, "new"), (3, "pending"), (4, "skipped")])
+        self.assertFalse(conflict["saved"])
+        self.assertIsNone(conflict["result_hash"])
+        self.assertEqual(self.snapshot(), before)
+        req["items"][1]["link_to"] = existing["id"]
+        confirmed, saved = self.http_save(req)
+        self.assertEqual([r["status"] for r in saved["dispositions"]], ["new", "link", "skipped"])
+        self.assertEqual(saved["dispositions"][1]["id"], existing["id"])
+        self.assertTrue(self.http("POST", "write", confirmed)["replayed"])
+        rows = self.http("GET", "query?view=transactions&start=2025-06-05")["data"]["rows"]
+        self.assertEqual(sorted(r["cents"] for r in rows), [1200, 1800])
