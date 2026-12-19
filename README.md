@@ -47,7 +47,9 @@ python3 -IB -m unittest discover -s tests -p 'test_sqlite_entry.py' -k same_prev
 发布时另查 `python3 -IB scripts/package_skill.py --validate-only` 和 `tests/test_installed_skill.py`。
 迁移测试需要本地固定基线 Git 对象。
 
-页面源码位于 `frontend/openui/src`。仓库包含浏览器资源与 `assets/openui/build.json`
-摘要。常规构建需要工作树内已有锁定版本依赖，在 `frontend/openui` 运行 `node build.mjs`。
+页面源码位于 `frontend/openui/src`。仓库保留工作台的 JS、CSS 和完整构建摘要
+`assets/openui/build.json`，可直接运行和打包。使用锁定版本的依赖，在
+`frontend/openui` 运行 `node build.mjs` 可重建全部资源。旧版渲染器的
+`renderer.js`、`renderer.css` 和 `validate.cjs` 仅在本地生成，不随工作台分发。
 请将构建产物与同版本的 Python 查询接口一起验收。日用包另有实例选择和 `which`，
 不能直接用隔离版覆盖。发布前可在隔离实例核对选库、身份和版本。
