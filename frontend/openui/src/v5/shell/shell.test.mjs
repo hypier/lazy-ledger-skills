@@ -1,0 +1,361 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { build } from 'esbuild';
+import { chromium, expect } from '@playwright/test';
+import { startWorkbench } from '../../../test/workbench-fixture.mjs';
+
+// Substitute only the entry bundle in the isolated /app. No generated assets on disk.
+const entry = `
+  import React, { useState } from 'react';
+  import { createRoot } from 'react-dom/client';
+  import { Shell, Overview, normalizeRoute, routeUrl, useShellRoute } from './index.jsx';
+  function App() {
+    const route = useShellRoute('2026-11');
+    const [privateMode, onPrivacyChange] = useState(false);
+    const [refreshKey, change] = useState(0);
+    const props = { ...route, privateMode, onPrivacyChange, refreshKey,
+      onRecord: () => window.recorded = true, onChanged: () => change(k => k + 1) };
+    Object.assign(window, { route, normalizeRoute, routeUrl, changed: props.onChanged });
+    return <Shell {...props} data={window.testSnapshot} onRefresh={window.testSnapshot && props.onChanged}>
+      {props.page === 'overview' ? <Overview {...props} /> : <p id="destination">{props.page}</p>}
+    </Shell>;
+  }
+  createRoot(document.getElementById('ledger-workbench')).render(<App />);
+`;
+let browser, book, script, css, source;
+
+before(async () => {
+  const result = await build({
+    stdin: { contents: entry, loader: 'jsx', resolveDir: fileURLToPath(new URL('.', import.meta.url)) },
+    write: false, bundle: true, outfile: 'workbench.js', define: { 'process.env.NODE_ENV': '"production"' },
+  });
+  script = result.outputFiles.find(file => file.path.endsWith('.js')).text;
+  css = result.outputFiles.find(file => file.path.endsWith('.css')).text;
+  book = await startWorkbench();
+  source = await readFile(book.file);
+  browser = await chromium.launch({ channel: process.env.OPENUI_TEST_BROWSER || 'chrome', headless: true,
+    args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
+});
+after(async () => {
+  try {
+    if (book && source) assert.deepEqual(await readFile(book.file), source);
+  } finally {
+    await browser?.close();
+    await book?.close();
+  }
+});
+
+async function makePage(t, width = 1536) {
+  const page = await browser.newPage({ viewport: { width, height: width === 1536 ? 1024 : 844 },
+    hasTouch: width <= 390, serviceWorkers: 'block' });
+  const errors = [];
+  page.setDefaultTimeout(5000);
+  page.on('pageerror', err => errors.push(err.message));
+  page.on('console', msg => { if (msg.type() === 'error' && msg.text().includes('Content Security Policy')) errors.push(msg.text()); });
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== book.origin || route.request().method() !== 'GET') {
+      errors.push('Unexpected request ' + url.pathname);
+      return route.abort();
+    }
+    if (url.pathname === '/app/workbench.js') return route.fulfill({ contentType: 'application/javascript', body: script });
+    if (url.pathname === '/app/workbench.css') return route.fulfill({ contentType: 'text/css', body: css });
+    return route.continue();
+  });
+  t.after(async () => {
+    await page.close();
+    assert.deepEqual(errors, []);
+  });
+  return page;
+}
+
+const button = (page, name) => page.getByRole('button', { name, exact: true });
+const ready = page => expect(page.getByRole('slider')).toBeVisible();
+const state = page => page.evaluate(() => {
+  const { page, month, filters } = window.route;
+  return { page, month, filters };
+});
+async function capture(page, name) {
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  if (process.env.OPENUI_SCREENSHOT_DIR) await page.screenshot({
+    path: path.join(process.env.OPENUI_SCREENSHOT_DIR, name + '-' + page.viewportSize().width + '.png'), fullPage: true,
+  });
+}
+
+test('legacy hash routes, keyboard navigation, global search and browser history keep filters off disk', async t => {
+  const page = await makePage(t);
+  await page.goto(book.origin + '/app#book');
+  await expect(page.locator('#destination')).toHaveText('accounts');
+  const aliases = {
+    overview: 'overview', transactions: 'entries', ledger: 'entries', accounts: 'accounts', book: 'accounts',
+    reports: 'stats', bill: 'stats', charts: 'stats', statistics: 'stats', reconcile: 'checkup', checkup: 'checkup',
+    review: 'review', monthly: 'monthly', more: 'more', budget: 'budget', constructor: 'overview', unknown: 'overview',
+  };
+  assert.deepEqual(await page.evaluate(keys => Object.fromEntries(keys.map(key => [key, window.normalizeRoute('/app#' + key)])),
+    Object.keys(aliases)), aliases);
+  assert.deepEqual(await page.evaluate(() => ['entries', 'stats', 'checkup', 'merchant'].map(window.routeUrl)),
+    ['#transactions', '#reports', '#reconcile', '#overview']);
+  await button(page, '账户').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(button(page, '预算')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('main')).toBeFocused();
+  await button(page, '记一笔').click();
+  assert.equal(await page.evaluate(() => window.recorded), true);
+  await button(page, '搜索流水').click();
+  await expect(page.getByRole('searchbox')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(button(page, '搜索流水')).toBeFocused();
+  await page.keyboard.press('Control+k');
+  await page.getByRole('searchbox').fill('  商户 123.45  ');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#destination')).toHaveText('entries');
+  assert.deepEqual(await state(page), { page: 'entries', month: '2026-11', filters: { q: '商户 123.45' } });
+  assert.equal(page.url(), book.origin + '/app#transactions');
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify(history.state)), /商户|123\.45/);
+  await button(page, '上个月').click();
+  await expect(page.getByLabel('月份', { exact: true })).toHaveValue('2026-10');
+  await page.goBack();
+  await expect(page.getByLabel('月份', { exact: true })).toHaveValue('2026-11');
+  await page.goBack();
+  await expect(page.locator('#destination')).toHaveText('budget');
+  await page.goForward();
+  await expect(page.locator('#destination')).toHaveText('entries');
+  assert.deepEqual((await state(page)).filters, { q: '商户 123.45' });
+  await page.evaluate(() => { location.hash = '#charts'; });
+  await expect(page.locator('#destination')).toHaveText('stats');
+  await button(page, '流水').click();
+  assert.deepEqual((await state(page)).filters, { q: '商户 123.45' });
+  await page.getByLabel('月份', { exact: true }).selectOption('all');
+  assert.equal((await state(page)).month, 'all');
+  await button(page, '统计').click();
+  assert.equal((await state(page)).month, '2026-11');
+  await button(page, '隐藏金额').click();
+  await expect(button(page, '显示金额')).toBeVisible();
+});
+
+test('real synthetic /view + /accounts + /summary, disclosure, drills, privacy, dates and refresh', async t => {
+  const page = await makePage(t);
+  const calls = [];
+  page.on('request', request => calls.push(new URL(request.url()).pathname));
+  await page.goto(book.origin + '/app');
+  await ready(page);
+  await expect(page.locator('.v5-legend')).toContainText('¥741.00');
+  await expect(page.locator('.v5-net')).toContainText('¥70.00');
+  await expect(page.locator('.v5-net')).toContainText('-¥741.00');
+  await expect(page.locator('.v5-net')).not.toContainText('109.4%');
+  await expect(page.locator('.v5-flows')).toContainText('¥35.00');
+  await expect(page.locator('.v5-flows')).toContainText('¥5.00');
+  const { totals } = await (await page.request.get(book.origin + '/api/accounts')).json();
+  const net = Math.abs(totals.net_assets).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  await expect(page.locator('.v5-hero').first()).toContainText(net);
+  await capture(page, 'live');
+  await button(page, '本月结余').click();
+  await expect(page.getByRole('dialog')).toContainText('最近流水');
+  await page.getByRole('button', { name: /转账 .* 笔/ }).click();
+  await expect(page.locator('#destination')).toHaveText('entries');
+  assert.deepEqual((await state(page)).filters, { basis: 'transfer' });
+  await page.goBack();
+  await ready(page);
+  await page.getByRole('slider').focus();
+  await page.keyboard.press('Home');
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('slider')).toHaveAttribute('aria-valuenow', '2');
+  await page.keyboard.press('End');
+  await expect(page.getByRole('slider')).toHaveAttribute('aria-valuetext', '31日 上月 ¥0.00');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#destination')).toHaveText('entries');
+  assert.deepEqual(await state(page), { page: 'entries', month: '2026-10', filters: { basis: 'expense', day: '2026-10-31' } });
+  await page.goBack();
+  await ready(page);
+  await page.getByRole('slider').focus();
+  await page.keyboard.press('Home');
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#destination')).toHaveText('entries');
+  assert.deepEqual((await state(page)).filters, { basis: 'expense', day: '2026-11-02' });
+  await button(page, '上个月').click();
+  assert.deepEqual(await state(page), { page: 'entries', month: '2026-10', filters: { basis: 'expense' } });
+  await button(page, '总览').click();
+  await ready(page);
+  await expect(page.locator('.v5-limit')).toContainText('设置总预算');
+  await page.locator('.v5-bars button').first().click();
+  assert.deepEqual(await state(page), { page: 'entries', month: '2026-10', filters: { category: '餐饮', basis: 'expense' } });
+  await page.goBack();
+  await ready(page);
+  await page.getByLabel('月份', { exact: true }).selectOption('2026-11');
+  await expect(page.locator('.v5-legend')).toContainText('¥741.00');
+  const before = calls.filter(url => url === '/api/accounts').length;
+  await page.evaluate(() => window.changed());
+  await expect.poll(() => calls.filter(url => url === '/api/accounts').length).toBeGreaterThan(before);
+  await expect(page.locator('.v5-legend')).toContainText('¥741.00');
+  await page.getByRole('slider').focus();
+  await expect(page.locator('.v5-tip')).toBeVisible();
+  await button(page, '隐藏金额').click();
+  await expect(page.getByRole('slider')).toHaveCount(0);
+  await expect(page.locator('.v5-tip')).toHaveCount(0);
+  await button(page, '本月结余').click();
+  assert.doesNotMatch(await page.locator('.ll-v5').innerHTML(), /¥|35\.00|741\.00|70\.00/);
+  assert.doesNotMatch(await page.locator('body').ariaSnapshot(), /¥|35\.00|741\.00|70\.00/);
+  await page.keyboard.press('Escape');
+  await button(page, '显示金额').click();
+  await ready(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('.v5-legend')).toContainText('¥741.00');
+  await capture(page, 'live');
+  for (const [selector, target, filters] of [
+    ['.v5-income', 'entries', { basis: 'income' }], ['.v5-expense', 'entries', { basis: 'expense' }],
+    ['.v5-refund', 'entries', { basis: 'refund' }], ['.v5-hero', 'accounts', {}],
+    ['.v5-budget', 'budget', {}], ['.v5-pending', 'review', {}],
+  ]) {
+    await page.locator(selector).first().click();
+    await expect(page.locator('#destination')).toHaveText(target);
+    assert.deepEqual(await state(page), { page: target, month: '2026-11', filters });
+    await page.goBack();
+    await ready(page);
+  }
+  const example = await (await page.request.get(book.origin + '/api/view?month=2026-11')).json();
+  for (const [name, filters] of [
+    [/工作结算/, { basis: 'work' }],
+    [new RegExp(Object.keys(example.by_income_member)[0]), { basis: 'income', member: Object.keys(example.by_income_member)[0] }],
+    [new RegExp(example.transactions.rows[0].merchant), { id: example.transactions.rows[0].id }],
+    [/全部流水/, {}],
+  ]) {
+    await button(page, '本月结余').click();
+    await page.getByRole('dialog').getByRole('button', { name }).first().click();
+    await expect(page.locator('#destination')).toHaveText('entries');
+    assert.deepEqual((await state(page)).filters, filters);
+    await page.goBack();
+    await ready(page);
+  }
+});
+
+test('empty month, read retry and version mismatch never expose stale values or raw service errors', async t => {
+  const page = await makePage(t);
+  await page.route('**/api/view?**', route => route.fulfill({ status: 500, json: { error: 'sensitive error' } }), { times: 1 });
+  await page.route('**/api/accounts', route => route.fulfill({ json: { revision: -1, totals: { net_assets: 123456789 } } }), { times: 1 });
+  await page.goto(book.origin + '/app');
+  await expect(page.getByRole('alert')).toContainText('无法读取');
+  await button(page, '重新载入').click();
+  await expect(page.getByRole('alert')).toContainText('资产负债读取失败');
+  assert.doesNotMatch(await page.locator('body').innerText(), /123,456,789|sensitive/);
+  await button(page, '重新载入').click();
+  await ready(page);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await button(page, '上个月').click();
+  await button(page, '上个月').click();
+  await expect(page.locator('.v5-analysis')).toContainText('本月暂无支出');
+  await expect(page.getByRole('slider')).toHaveCount(0);
+});
+
+test('partial period, hidden amounts and responsive layout with eight categories', async t => {
+  const page = await makePage(t);
+  await page.clock.setFixedTime(new Date('2026-11-19T04:00:00Z'));
+  const version = { currency: 'CNY', revision: 12, write_token: 'test-only' };
+  const daily = [285, 95, 735, 220, 397, 90, 540, 1245, 330, 125, 550, 200, 350, 90, 830, 340, 500, 110, 235];
+  const prior = [150, 410, 320, 75, 585, 160, 395, 819, 615, 280, 295, 590, 330, 120, 478, 740, 218, 506, 138];
+  const byDay = (values, month) => Object.fromEntries(values.map((amount, i) => [month + '-' + String(i + 1).padStart(2, '0'), amount]));
+  const total = values => values.reduce((a, b) => a + b, 0);
+  const totals = { income: 22136, expense: total(daily), net: 22136 + 138 - total(daily), refund: 138 };
+  const previous = { expense: total(prior), net: 14185 };
+  const view = {
+    ...version, totals, month: '2026-11', by_day: byDay(daily, '2026-11'),
+    by_category: { 居家: 1652, 购物: 1423, 餐饮: 1217, 旅行: 1097, 日用: 559, 交通: 525, 娱乐: 467, 医疗: totals.expense - 6940 },
+    budgets: [{ category: '本月总额', limit: 10800, remaining: 10800 - totals.expense, pct: +(totals.expense / 108).toFixed(1) }],
+    issues: [{ code: 'duplicate_suspected' }, { code: 'balance_difference' }],
+  };
+  const comparison = {
+    period: { month: view.month, end: '2026-11-19' }, previous_period: { month: '2026-10', end: '2026-10-19' },
+    previous_count: prior.length, totals, previous_totals: previous, net_change_pct: +((totals.net / previous.net - 1) * 100).toFixed(1),
+  };
+  await page.route('**/api/view?**', route => route.fulfill({ json: route.request().url().includes('2026-10') ?
+    { ...version, month: '2026-10', totals: previous, by_day: { ...byDay(prior, '2026-10'), '2026-10-20': 555555 } } : view }));
+  await page.route('**/api/accounts', route => route.fulfill({ json: { ...version,
+    totals: { assets: 150385.12, liabilities: 7280.46, net_assets: 143104.66 } } }));
+  await page.route('**/api/summary?**', route => route.fulfill({ json: { ...version, totals, comparison } }));
+  await page.goto(book.origin + '/app');
+  await expect(page.locator('.v5-change')).toContainText(comparison.net_change_pct + '%');
+  await expect(page.locator('.v5-net')).toContainText('¥');
+  await expect(page.locator('.v5-limit')).toContainText('¥10,800.00');
+  await expect(page.locator('.v5-meters')).toContainText(view.budgets[0].pct + '%');
+  await expect(page.locator('.v5-pending')).toContainText('疑似重复');
+  await expect(page.getByRole('slider')).toHaveAttribute('aria-valuemax', '19');
+  await expect(page.locator('.v5-legend')).toContainText('上月同期');
+  await expect(page.locator('.v5-legend b').last()).toHaveText('¥' + previous.expense.toLocaleString('zh-CN') + '.00');
+  for (const width of [1536, 1280, 1024, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: width === 1536 ? 1024 : 844 });
+    const [assets, cash, trend, categories, budget, review] = await Promise.all(
+      ['.v5-panel', '.v5-cash', '.v5-analysis section', '.v5-analysis section + section', '.v5-budget', '.v5-pending']
+        .map(selector => page.locator(selector).first().boundingBox()));
+    if (width >= 1024) {
+      assert.equal(assets.y, cash.y);
+      assert.equal(trend.y, categories.y);
+      assert.equal(budget.y, review.y);
+    } else if (width <= 390) {
+      assert.ok(cash.y > assets.y && trend.y > cash.y && categories.y > trend.y && budget.y > categories.y && review.y > budget.y);
+    }
+    await capture(page, 'overview');
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await button(page, '隐藏金额').click();
+  await capture(page, 'private');
+  const content = await page.locator('body').ariaSnapshot();
+  assert.doesNotMatch(content, /¥|143,104|555555|10,800/);
+  assert.equal(await page.locator('.v5-meters i i').first().evaluate(el => el.style.width), '0%');
+  assert.deepEqual(await page.locator('.v5-bars i').evaluateAll(rows => rows.map(row => row.style.width)), Array(8).fill('40%'));
+});
+
+test('mobile tap inspection, long labels, expanded categories and header refresh', async t => {
+  const page = await makePage(t, 390);
+  const view = await (await page.request.get(book.origin + '/api/view?month=2026-11')).json();
+  const labels = ['类别名称较长的日常服务支出', '书籍', '日用', '通勤', '家居用品', '服饰', '商场', '生活服务', '快递'];
+  await page.route('**/api/view?month=2026-11', route => route.fulfill({ json: { ...view,
+    months: ['2022-03', ...view.months], by_category: Object.fromEntries(labels.map((label, i) => [label, 9 - i])),
+  } }));
+  await page.goto(book.origin + '/app');
+  await expect(page.locator('.v5-legend')).toContainText('¥741.00');
+  await expect(page.locator('option[value="2022-03"]')).toHaveCount(1);
+  await page.getByRole('button', { name: /展开/ }).tap();
+  await expect(page.locator('.v5-bars li')).toHaveCount(9);
+  const bars = await page.locator('.v5-bars i').evaluateAll(rows => rows.map(row => {
+    const { x, width } = row.getBoundingClientRect();
+    return { x, width };
+  }));
+  assert.equal(bars[0].x, bars[1].x);
+  assert.ok(bars[0].width > bars[1].width && bars.at(-1).width > 0);
+  await capture(page, 'categories');
+  await page.getByRole('slider').tap({ position: { x: 0, y: 50 } });
+  await expect(page.locator('.v5-tip')).toContainText('1日 本月');
+  await page.locator('.v5-tip').tap();
+  await expect(page.locator('#destination')).toHaveText('entries');
+  assert.equal((await state(page)).filters.day, '2026-11-01');
+  await page.goBack();
+  await ready(page);
+  await button(page, '隐藏金额').tap();
+  const request = page.waitForRequest(req => req.url().includes('/api/view?month=2026-11'));
+  await button(page, '刷新账本').tap();
+  await request;
+  await expect(button(page, '显示金额')).toBeVisible();
+  await expect(page.getByRole('slider')).toHaveCount(0);
+});
+
+test('a supplied view is reused and an earlier month from a different revision is rejected', async t => {
+  const page = await makePage(t);
+  const snapshot = await (await page.request.get(book.origin + '/api/view?month=2026-11')).json();
+  const prior = await (await page.request.get(book.origin + '/api/view?month=2026-10')).json();
+  await page.addInitScript(value => { window.testSnapshot = value; }, snapshot);
+  let currentReads = 0;
+  page.on('request', req => { if (req.url().includes('/api/view?month=2026-11')) currentReads++; });
+  await page.route('**/api/view?month=2026-10', route => route.fulfill({
+    json: { ...prior, write_token: 'stale' },
+  }), { times: 1 });
+  await page.goto(book.origin + '/app');
+  await expect(page.getByRole('alert')).toContainText('同期对比不可用');
+  await expect(page.locator('.v5-legend')).not.toContainText('741.00');
+  await button(page, '重新载入').click();
+  await expect(page.locator('.v5-legend')).toContainText('¥741.00');
+  assert.equal(currentReads, 0);
+});
