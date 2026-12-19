@@ -8,7 +8,8 @@ import { startWorkbench } from './workbench-fixture.mjs';
 let browser, fixture;
 before(async () => {
   fixture = await startWorkbench();
-  browser = await chromium.launch({ channel: process.env.OPENUI_TEST_BROWSER || 'chrome', headless: true });
+  browser = await chromium.launch({ channel: process.env.OPENUI_TEST_BROWSER || 'chrome', headless: true,
+    args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
 });
 after(async () => {
   await browser?.close();
@@ -16,7 +17,6 @@ after(async () => {
 });
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const region = (page, name) => page.getByRole('region', { name, exact: true });
-const snapshot = async page => (await page.request.get(fixture.origin + '/api/view?month=2026-11')).json();
 const ledger = async book => JSON.parse(await readFile(book.file, 'utf8'));
 async function newPage(t, width, book = fixture) {
   const page = await browser.newPage({ viewport: { width, height: width < 600 ? 844 : 960 } });
@@ -45,302 +45,235 @@ async function capture(page, name) {
   });
 }
 
-for (const width of [1280, 390]) test('five local pages without AI at ' + width + 'px', async t => {
+const month = page => page.getByLabel('月份', { exact: true });
+const rows = page => page.getByRole('table', { name: '流水明细', exact: true }).locator('tbody tr');
+const nav = (page, name) => button(page.getByRole('navigation', { name: '账本导航' }), name);
+const total = page => region(page, '全账本汇总');
+
+for (const width of [1280, 390, 320]) test('packaged daily pages, privacy and navigation at ' + width + 'px', async t => {
   const page = await newPage(t, width);
   const before = await ledger(fixture);
   await page.goto(fixture.origin + '/app');
-  await expect(page.getByRole('navigation').getByRole('button')).toHaveText(['总览', '流水', '账户', '统计', '体检']);
-  await expect(region(page, '待办')).toContainText('待核对');
-  await expect(region(page, '最近流水').getByRole('listitem')).toHaveCount(5);
-  await expect(region(page, '当前资产负债')).not.toContainText('正在读取');
+  await expect(page.getByRole('navigation').getByRole('button')).toHaveText(['总览', '流水', '账户', '预算', '统计', '更多']);
+  await expect(month(page)).toHaveValue('2026-11');
+  await expect(page.locator('.v5-net')).toContainText('¥70.00');
+  await expect(page.locator('.v5-legend')).toContainText('¥741.00');
   await capture(page, 'overview');
-  await button(page, '十一月交通').click();
-  const rows = page.getByRole('table', { name: '流水明细' }).locator('tbody tr');
-  await expect(rows).toHaveCount(1);
-  await rows.locator('summary').press('Enter');
-  await expect(rows.getByText(/流水编号 tx_fixture_november/)).toBeVisible();
-  await capture(page, 'transactions');
-  await button(page, '总览').click();
-  await expect(region(page, '最近流水').getByRole('listitem')).toHaveCount(5);
-  await button(page, '账户').click();
-  await page.locator('summary').filter({ hasText: '信用卡' }).press('Enter');
-  await expect(region(page, '当前资产负债')).toContainText('-¥20.01');
+  await button(page, '本月结余').click();
+  await page.getByRole('button', { name: /十一月交通/ }).press('Enter');
+  await expect(rows(page)).toHaveCount(1);
+  await rows(page).locator('summary').press('Enter');
+  await expect(rows(page)).toContainText('流水编号 tx_fixture_november');
+  await capture(page, 'entries');
+  await nav(page, '账户').click();
+  await expect(button(page, '隐藏金额')).toHaveCount(1);
+  await expect(region(page, '当前资产负债')).toContainText('¥2,708.99');
   await button(page, '核对详情').click();
-  await expect(page.getByRole('table', { name: '账户余额' })).toContainText('测试银行确认余额');
+  await expect(page.getByRole('table')).toContainText('测试银行确认余额');
   await capture(page, 'accounts');
-  await button(page, '统计').click();
-  await expect(region(page, '收支同环比')).toContainText('¥741.00');
-  await expect(region(page, '成员收入')).toContainText('¥100.00');
-  await expect(region(page, '预算')).toBeVisible();
+  await button(page, '查看预算').click();
+  await expect(button(page, '隐藏金额')).toHaveCount(1);
+  await expect(region(page, '预算执行')).toContainText('¥35.00');
+  await capture(page, 'budget');
+  await nav(page, '统计').click();
+  await expect(region(page, '本月收支摘要')).toContainText('¥35.00');
   await page.getByRole('tab', { name: '按日期' }).press('ArrowRight');
   await expect(page.getByRole('tab', { name: '按类型' })).toBeFocused();
   await page.getByRole('tab', { name: '按类型' }).press('Home');
-  await button(page, '在本机解读').click();
-  await expect(region(page, 'AI 分析')).toContainText('没有可用的本机 AI');
   await capture(page, 'statistics');
-  await button(page, '体检').click();
+  await button(page, '查看月报').click();
+  await page.getByText('展开月度账单').click();
+  await expect(region(page, '月度账单')).toContainText('¥70.00');
+  await capture(page, 'monthly');
+  await nav(page, '更多').click();
+  await expect(button(page, '账目体检')).toBeVisible();
+  await capture(page, 'more');
+  await button(page, '账目体检').click();
   await button(page, '检查账目').click();
-  await expect(region(page, '账目体检')).toContainText('已检查 5 笔');
-  await button(page, '查看支出变化').click();
-  await expect(region(page, '月度支出体检')).toContainText('706.00');
-  await button(page, '查看归集建议').click();
-  await expect(page.getByLabel('归集内容')).toBeVisible();
-  await expect(region(page, '待核对')).toContainText('退款待匹配');
+  await expect(region(page, '账目体检')).toContainText('5 笔');
   await capture(page, 'checkup');
+  await button(page, '待核对').click();
+  await expect(region(page, '待核对')).toContainText('退款待匹配');
+  await capture(page, 'review');
+  await button(page, '隐藏金额').click();
+  for (const [label, selector] of [['总览', '.v5-summary'], ['流水', '.ve-table'], ['账户', '.fa-totals'],
+    ['预算', '.fa-budget'], ['统计', '.ls-tabs'], ['更多', '.mt-feature']]) {
+    await nav(page, label).click();
+    await expect(page.locator(selector)).toBeVisible();
+    await expect(button(page, '显示金额')).toHaveCount(1);
+    assert.doesNotMatch(await page.locator('main').ariaSnapshot(), /¥|776\.00|741\.00|35\.00|1,248\.90|22\.45/);
+  }
+  await button(page, '旧版报告').click();
+  await expect(page.getByRole('dialog')).toContainText('隐私模式');
+  await expect(page.getByRole('dialog').getByRole('link')).toHaveCount(0);
   assert.deepEqual(await ledger(fixture), before);
 });
 
-test('empty local ledger recovers after load failure, saves once, and never falls back to unguarded deletion', async t => {
-  const empty = await startWorkbench({ empty: true });
-  t.after(empty.close);
-  const page = await newPage(t, 390, empty);
-  const deletes = [], writes = [];
-  page.on('request', request => {
-    if (request.method() === 'DELETE') deletes.push(new URL(request.url()).pathname);
-    if (request.method() === 'POST' && request.url().endsWith('/record')) writes.push(request.postDataJSON());
-  });
-  await page.route('**/api/view?**', route => route.fulfill({ status: 503, body: 'offline' }), { times: 1 });
-  await page.goto(empty.origin + '/app');
-  await expect(page.getByRole('alert')).toContainText('无法读取本地账本');
-  await button(page, '重新载入').click();
-  await expect(region(page, '最近流水')).toContainText('还没有流水');
-  await expect(region(page, '待办')).toContainText('没有待核对');
-  await capture(page, 'empty');
-  await button(page, '统计').click();
-  await expect(button(page, '在本机解读')).toBeDisabled();
-  await button(page, '记一笔').press('Enter');
-  await expect(page.getByLabel('一句话记账')).toBeFocused();
-  await page.keyboard.press('Escape');
-  await expect(button(page, '记一笔')).toBeFocused();
-  await button(page, '记一笔').click();
-  await page.getByLabel('一句话记账').fill('午餐 23');
-  await button(page, '预览流水').click();
-  await button(page, '确认记入 1 笔').evaluate(node => { node.click(); node.click(); });
-  await expect(button(page, '撤销本次操作')).toBeEnabled();
-  const afterSave = await ledger(empty);
-  assert.equal(afterSave.transactions.length, 1);
-  assert.equal(writes.length, 1);
-  assert.ok(writes[0].context_token && writes[0].operation_id);
-  await button(page, '编辑').click();
-  await button(page, '删除流水').click();
-  const dialog = page.getByRole('dialog', { name: '删除流水' });
-  await expect(dialog).toContainText('¥23.00');
-  await expect(button(dialog, '取消')).toBeFocused();
-  await capture(page, 'delete-confirmation');
-  await button(dialog, '取消').click();
-  assert.deepEqual(deletes, []);
-  await button(page, '编辑').click();
-  await button(page, '删除流水').click();
-  const pending = page.waitForResponse(response => response.request().method() === 'DELETE');
-  await button(dialog, '确认删除').click();
-  const response = await pending;
-  assert.deepEqual(deletes, ['/api/transactions/' + afterSave.transactions[0].id]);
-  assert.ok(response.ok());
-  await expect(button(page, '撤销本次操作')).toBeEnabled();
-  assert.equal((await ledger(empty)).transactions.length, 0);
-  await button(page, '撤销本次操作').click();
-  await button(page, '确认撤销').click();
-  await expect(page.getByText('本次操作已撤销。')).toBeVisible();
-  assert.deepEqual((await ledger(empty)).transactions, afterSave.transactions);
-});
-
-test('live account balances, repayment drilldown and comparable periods use one book', async t => {
-  const book = await startWorkbench({ empty: true });
-  t.after(book.close);
-  const page = await newPage(t, 390, book);
-  const api = book.origin + '/api/';
-  async function write(method, route, operation_id, params) {
-    const { revision, write_token } = await (await page.request.get(api + 'view')).json();
-    const response = await page.request.fetch(api + route, { method, data: {
-      expected_revision: revision, context_token: write_token, operation_id, ...params,
-    } });
-    assert.equal(response.status(), 200, await response.text());
-    return response.json();
-  }
-  await write('PATCH', 'accounts/acc_bank', 'opening', { opening: 670 });
-  const receipt = await write('POST', 'record', 'sample', { items: [
-    { date: '2024-11-15', type: 'income', amount: 300, account: 'acc_bank' },
-    { date: '2024-11-16', type: 'expense', amount: 100, account: 'acc_bank' },
-    { date: '2025-10-15', type: 'income', amount: 330, account: 'acc_bank' },
-    { date: '2025-11-15', type: 'income', amount: 330, account: 'acc_bank' },
-    { date: '2025-11-16', type: 'expense', amount: 120, account: 'acc_credit' },
-    { date: '2025-11-18', type: 'transfer', note: '信用卡还款', amount: 20, account: 'acc_bank', to_account: 'acc_credit' },
-  ] });
-  assert.equal(receipt.count, 6);
-  const before = await ledger(book);
-  const queries = [];
-  page.on('request', request => {
-    const url = new URL(request.url());
-    if (url.pathname.startsWith('/api/')) queries.push(url.pathname + url.search);
-  });
-  await page.goto(book.origin + '/app#book');
-  const assets = region(page, '当前资产负债');
-  await expect(assets.locator('dd')).toHaveText(['¥1,510.00', '¥100.00', '¥1,410.00']);
-  await assets.locator('summary').click();
-  await expect(assets).toContainText('-¥100.00');
-  await capture(page, 'live-accounts');
-  await button(page, '统计').click();
-  const compare = region(page, '收支同环比');
-  await expect(compare.getByRole('row').nth(1).getByRole('cell')).toHaveText(['¥330.00', '0%¥330.00', '10%¥300.00']);
-  await expect(compare.getByRole('row').nth(2).getByRole('cell')).toHaveText(['¥120.00', '不可比¥0.00', '20%¥100.00']);
-  await expect(compare).toContainText('2025-11-01 至 2025-11-30 对比 2024-11-01 至 2024-11-30');
-  await page.getByRole('tab', { name: '按类型' }).click();
-  const transfers = button(page, '查看账户转账流水');
-  await expect(transfers).toContainText('¥20.00');
-  await capture(page, 'live-statistics');
-  await transfers.click();
-  const rows = page.getByRole('table', { name: '流水明细' }).locator('tbody tr');
-  await expect(rows).toHaveCount(1);
-  await expect(rows).toContainText('信用卡还款');
-  assert.equal(queries.filter(q => q === '/api/accounts').length, 1);
-  assert.equal(queries.filter(q => q === '/api/summary?month=2025-11&compare=1&yoy=1').length, 1);
-  assert.deepEqual(await ledger(book), before);
-  t.diagnostic(JSON.stringify(queries));
-});
-
-test('contract: account and summary projections show credit, transfers, partial periods, zero and missing rates', async t => {
-  const page = await newPage(t, 390);
-  const book = await snapshot(page);
-  const { revision, write_token, currency } = book;
-  const version = { revision, write_token, currency };
-  const totals = { income: 330, expense: 120, transfer: 20, refund: 0, net: 210 };
-  const accounts = [
-    { id: 'bank', name: '银行卡', type: 'bank', balance: 1510, opening_confirmed: true },
-    { id: 'credit', name: '信用卡', type: 'credit', balance: -100, opening_confirmed: false },
-  ];
-  const report = {
-    ...book.monthly_report, month: '2025-11', totals, count: 3, by_day: [], last_recorded: null,
-    by_type: book.monthly_report.by_type.map(row => ({ ...row, amount: totals[row.id] || 0, count: totals[row.id] ? 1 : 0 })),
-    transfers: { account: null, by_category: [{ category: '信用卡还款', total: 20, count: 1 }] },
-  };
-  await page.route('**/api/view?**', route => route.fulfill({ json: {
-    ...book, month: '2025-11', months: ['2025-11'], totals, accounts, monthly_report: report,
-    coverage: { ...book.coverage, last: '2025-11-15' }, raw_income: 330, by_income_member: { 成员甲: 330 },
-    options: { ...book.options, accounts }, account_balance_groups: [{ id: 'other', label: '主账户', account_ids: ['bank', 'credit'], book_total: 1410 }],
-  } }));
-  await page.route('**/api/accounts', route => route.fulfill({ json: {
-    ...version, accounts, unknown_openings: ['credit'], totals: { assets: 1510, liabilities: 100, net_assets: 1410 },
-  } }));
-  const period = month => ({ month, start: month + '-01', end: month + '-15' });
-  const summary = {
-    ...version, totals,
-    comparison: { period: period('2025-11'), previous_period: period('2025-10'), previous_totals: { income: 330, expense: 0 },
-      income_change_pct: 0, expense_change_pct: null },
-    yoy: { current_period: period('2025-11'), period: period('2024-11'), income: 300, expense: 100, income_change_pct: 10, expense_change_pct: 20 },
-  };
-  const queries = [];
-  await page.route('**/api/summary?**', route => {
-    queries.push(Object.fromEntries(new URL(route.request().url()).searchParams));
-    return route.fulfill({ json: summary });
-  });
-  await page.goto(fixture.origin + '/app#book');
-  const assets = region(page, '当前资产负债');
-  await expect(assets.locator('dd')).toHaveText(['¥1,510.00', '¥100.00', '¥1,410.00']);
-  await assets.locator('summary').click();
-  await expect(assets).toContainText('期初未确认');
-  await expect(assets).toContainText('-¥100.00');
-  await capture(page, 'contract-accounts');
-  await button(page, '统计').click();
-  await page.getByRole('tab', { name: '按类型' }).click();
-  await expect(button(page, '查看账户转账流水')).toContainText('¥20.00');
-  await expect(button(page, '查看信用卡还款流水')).toContainText('¥20.00');
-  const compare = region(page, '收支同环比');
-  await expect(compare.getByRole('row').nth(1).getByRole('cell')).toHaveText(['¥330.00', '0%¥330.00', '10%¥300.00']);
-  await expect(compare.getByRole('row').nth(2).getByRole('cell')).toHaveText(['¥120.00', '不可比¥0.00', '20%¥100.00']);
-  await expect(compare).toContainText('2025-11-01 至 2025-11-15 对比 2025-10-01 至 2025-10-15');
-  await expect(compare).toContainText('2025-11-01 至 2025-11-15 对比 2024-11-01 至 2024-11-15');
-  assert.deepEqual(queries, [{ month: '2025-11', compare: '1', yoy: '1' }]);
-  await capture(page, 'contract-statistics');
-  summary.yoy.income_change_pct = null;
-  summary.yoy.expense_change_pct = 0;
-  await button(page, '账户').click();
-  await button(page, '统计').click();
-  await expect(compare.getByRole('row').nth(1).getByRole('cell').last()).toHaveText('不可比¥300.00');
-  await expect(compare.getByRole('row').nth(2).getByRole('cell').last()).toHaveText('0%¥100.00');
-  summary.write_token = 'changed';
-  await button(page, '账户').click();
-  await button(page, '统计').click();
-  await expect(compare.getByRole('alert')).toContainText('账本已更新');
-  await expect(compare.getByRole('table')).toHaveCount(0);
-});
-
-test('contract: guarded delete rejects unconfirmed and stale requests, retries with one ID and undoes against fresh context', async t => {
+test('direct links, aliases and hash history preserve old URLs', async t => {
   const page = await newPage(t, 1280);
-  const initial = await snapshot(page);
-  let book = initial;
-  const row = initial.transactions.rows[0];
-  const deletes = [], undos = [];
-  let release;
-  const gate = new Promise(resolve => { release = resolve; });
-  t.after(release);
-  await page.route('**/api/view?**', async route => {
-    if (book.revision === initial.revision + 2) await gate;
-    await route.fulfill({ json: book });
-  });
-  await page.route('**/api/transactions/*', route => {
-    const request = route.request();
-    const body = request.postDataJSON();
-    deletes.push({ body, method: request.method(), path: new URL(request.url()).pathname });
-    if (deletes.length === 1) return route.fulfill({ status: 400, json: { error: 'confirmation_required' } });
-    if (deletes.length === 2) {
-      book = { ...initial, revision: initial.revision + 1, write_token: 'changed' };
-      return route.fulfill({ status: 409, json: { error: 'stale_revision' } });
+  for (const [names, title] of [
+    [['transactions', 'ledger'], '流水明细'], [['accounts', 'book'], '资金账户'],
+    [['reports', 'statistics', 'charts', 'bill'], '统计分析'], [['reconcile', 'checkup'], '账目体检与核对'],
+    [['monthly'], '月度报表'], [['review'], '待核对'], [['budget'], '家庭预算'], [['more'], '更多'],
+    [['overview', 'unknown'], '家庭财务总览'],
+  ]) {
+    for (const name of names) {
+      await page.goto(fixture.origin + '/app#' + name);
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText(title);
+      assert.equal(new URL(page.url()).hash, '#' + name);
     }
-    if (deletes.length === 3) return route.abort('failed');
-    book = { ...initial, revision: initial.revision + 2, write_token: 'deleted',
-      transactions: { ...initial.transactions, rows: initial.transactions.rows.slice(1), total: 4 } };
-    return route.fulfill({ json: { operation_id: body.operation_id, revision: book.revision,
-      deleted: { id: row.id }, history: { state: 'queued' } } });
-  });
-  await page.route('**/api/undo', route => {
-    const body = route.request().postDataJSON();
-    undos.push({ method: route.request().method(), body });
-    book = { ...initial, revision: initial.revision + 3, write_token: 'restored' };
-    return route.fulfill({ json: { operation_id: body.operation_id, revision: book.revision,
-      target_operation_id: body.target_operation_id, saved: true, changed: 1 } });
-  });
-  await page.goto(fixture.origin + '/app#ledger');
-  const dialog = page.getByRole('dialog');
-  async function remove() {
-    await button(page, '编辑').first().click();
-    await button(page, '删除流水').click();
-    await expect(dialog).toContainText(row.id);
-    await button(dialog, '确认删除').click();
   }
-  await remove();
-  await expect(dialog.getByRole('alert')).toContainText('未获确认');
-  await button(dialog, '确认删除').click();
-  await expect(dialog.getByRole('alert')).toContainText('账本已更新');
-  await expect(button(dialog, '确认删除')).toBeDisabled();
-  await expect(page.locator('.wb-success')).toHaveCount(0);
-  assert.equal(deletes.length, 2);
-  assert.deepEqual(deletes[0], deletes[1]);
-  await button(dialog, '取消').click();
-  await remove();
-  await expect(dialog.getByRole('alert')).toContainText('未收到有效回执');
-  await button(dialog, '确认删除').click();
-  await expect(page.getByText(/本地快照已排队/)).toBeVisible();
-  await expect(button(page, '撤销本次操作')).toBeDisabled();
-  release();
-  await expect(button(page, '撤销本次操作')).toBeEnabled();
-  const operation = deletes[3].body.operation_id;
-  assert.ok(operation && operation !== deletes[0].body.operation_id);
-  assert.deepEqual(deletes[2], deletes[3]);
-  assert.deepEqual(deletes[3], { method: 'DELETE', path: '/api/transactions/' + row.id,
-    body: { expected_revision: initial.revision + 1, context_token: 'changed', operation_id: operation, confirm: true } });
-  await expect(page.getByText(row.merchant)).toHaveCount(0);
-  await button(page, '撤销本次操作').click();
-  await expect(dialog).toContainText(row.merchant);
+});
+
+test('real all-period totals and five latest rows ignore filters and pagination, restore the source month', async t => {
+  const page = await newPage(t, 390);
+  await page.goto(fixture.origin + '/app');
+  await month(page).selectOption('2026-10');
+  await month(page).selectOption('all');
+  await expect(page).toHaveURL(fixture.origin + '/app#transactions');
+  const summary = total(page);
+  await expect(summary).toContainText('65 笔');
+  await summary.locator('summary').click();
+  for (const value of ['¥100.00', '¥776.00', '¥5.00', '-¥671.00', '¥2,708.99', '¥20.01', '¥2,729.00',
+    '未标注', '转账 · 1 笔', '净转入 -¥40.00', '工作净所得', '全期待核对 · 3 项']) {
+    await expect(summary).toContainText(value);
+  }
+  const recent = summary.getByRole('button', { name: /2026-11-/ });
+  await expect(recent).toHaveCount(5);
+  const labels = await recent.allTextContents();
+  await capture(page, 'all');
+  await button(page, '下一页').click();
+  await expect(rows(page).first()).toContainText('午餐商户 40');
+  await expect(recent).toHaveCount(5);
+  assert.deepEqual(await recent.allTextContents(), labels);
+  const search = page.getByRole('searchbox', { name: '搜索', exact: true });
+  await search.fill('十一月交通');
+  await expect(rows(page)).toHaveCount(1);
+  await expect(summary).toContainText('¥776.00');
+  await expect(recent).toHaveCount(5);
+  assert.deepEqual(await recent.allTextContents(), labels);
+  await summary.getByRole('button', { name: /^支出/ }).click();
+  await expect(region(page, '流水筛选')).toContainText('62 笔');
+  await summary.getByRole('button', { name: /^转账/ }).click();
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page)).toContainText('十一月调拨');
+  await summary.getByRole('button', { name: /未标注/ }).click();
+  await expect(rows(page)).toContainText('十一月收入');
+  await summary.getByRole('button', { name: /十一月退款/ }).click();
+  await expect(rows(page)).toContainText('十一月退款');
+  await button(page, '隐藏金额').click();
+  assert.doesNotMatch(await summary.ariaSnapshot(), /¥|776\.00|671\.00|十一月退款/);
+  await capture(page, 'all-private');
+  await button(page, '显示金额').click();
+  await summary.getByRole('button', { name: /全期待核对/ }).click();
+  await expect(region(page, '待核对')).toContainText('3 项');
+  await expect(month(page)).toHaveValue('all');
+  await button(page, '核对详情').click();
+  await button(page.getByRole('dialog'), '查看流水').click();
+  await expect(month(page)).toHaveValue('2026-11');
+  await expect(rows(page)).toContainText('十一月退款');
+  await page.goBack();
+  await expect(month(page)).toHaveValue('all');
+  await page.goBack();
+  await button(page, '全期体检').click();
+  await expect(month(page)).toHaveValue('all');
+  const checked = page.waitForResponse(r => r.url().includes('/api/checkup?month=all'));
+  await button(page, '检查账目').click();
+  assert.equal((await checked).status(), 200);
+  await expect(region(page, '账目体检')).toContainText('65 笔');
+  const deep = page.waitForResponse(r => r.url().endsWith('checkup?deep=1&limit=100'));
+  await button(page, '全账本详查').click();
+  assert.equal((await deep).status(), 200);
+  await expect(page.getByText('全账本详查结果')).toBeVisible();
+  await button(page, '临时归集').click();
+  const group = page.waitForRequest(r => r.url().endsWith('/api/group'));
+  await button(page, '查看归集建议').click();
+  assert.equal((await group).postDataJSON().month, 'all');
   await page.keyboard.press('Escape');
-  assert.deepEqual(undos, []);
-  await button(page, '撤销本次操作').click();
-  await button(dialog, '确认撤销').click();
-  await expect(page.getByText('本次操作已撤销。')).toBeVisible();
-  await expect(page.getByText(row.merchant)).toBeVisible();
-  assert.ok(undos[0].body.operation_id && undos[0].body.operation_id !== operation);
-  assert.deepEqual(undos, [{ method: 'POST', body: { expected_revision: initial.revision + 2,
-    context_token: 'deleted', operation_id: undos[0].body.operation_id, target_operation_id: operation, apply: true } }]);
-  await capture(page, 'contract-undo');
+  await button(page, '月度支出体检').click();
+  await expect(page.getByRole('dialog')).toContainText('2026-11');
+  const check = page.waitForRequest(r => r.url().endsWith('month-check?details=1&month=2026-11'));
+  await button(page, '查看支出变化').click();
+  await check;
+  await expect(page.getByRole('dialog')).toContainText('706.00');
+  await page.keyboard.press('Escape');
+  await page.goBack();
+  await button(page, '返回单月').click();
+  await expect(month(page)).toHaveValue('2026-10');
+});
+
+test('search, private input, back, forward and account-wide drilldown restore the right filters', async t => {
+  const page = await newPage(t, 320);
+  await page.goto(fixture.origin + '/app#accounts');
+  await month(page).selectOption('2026-10');
+  await button(page, '查看测试储蓄卡流水').click();
+  await expect(month(page)).toHaveValue('all');
+  await expect(page.getByLabel('账户', { exact: true })).toHaveValue('acc_fixture_cash');
+  const search = page.getByRole('searchbox', { name: '搜索', exact: true });
+  await search.fill('午餐');
+  await expect(region(page, '流水筛选')).toContainText('60 笔');
+  await button(page, '下一页').click();
+  await expect(rows(page).first()).toContainText('午餐商户 35');
+  await button(page, '返回单月').click();
+  await expect(search).toHaveValue('午餐');
+  await expect(month(page)).toHaveValue('2026-10');
+  await button(page, '隐藏金额').click();
+  await page.keyboard.press('/');
+  const keyword = page.getByRole('dialog').getByLabel('关键词');
+  await keyword.pressSequentially('12.35');
+  assert.equal(await keyword.inputValue(), '•••••');
+  const queried = page.waitForRequest(r => new URL(r.url()).searchParams.get('query') === '12.35');
+  assert.doesNotMatch(await page.getByRole('dialog').ariaSnapshot(), /12\.35/);
+  await keyword.press('Enter');
+  const params = new URL((await queried).url()).searchParams;
+  assert.equal(params.get('month'), '2026-10');
+  assert.equal(params.has('account'), false);
+  await expect(region(page, '流水筛选')).toContainText('60 笔');
+  await expect(page.getByLabel('账户', { exact: true })).toHaveValue('');
+  assert.doesNotMatch(await page.locator('body').ariaSnapshot(), /12\.35/);
+  assert.doesNotMatch(await page.evaluate(() => location.href + JSON.stringify(history.state)), /12\.35|acc_fixture_cash/);
+  await button(page, '显示金额').click();
+  await expect(search).toHaveValue('12.35');
+  await page.goBack();
+  await expect(search).toHaveValue('午餐');
+  await expect(page.getByLabel('账户', { exact: true })).toHaveValue('acc_fixture_cash');
+  await page.goForward();
+  await expect(search).toHaveValue('12.35');
+  await nav(page, '预算').click();
+  await nav(page, '流水').click();
+  await expect(search).toHaveValue('12.35');
+});
+
+test('monthly and evidence links select the transaction month, review links open the exact account', async t => {
+  const page = await newPage(t, 1280);
+  await page.goto(fixture.origin + '/app#reports');
+  await button(page, '查看月报').click();
+  await button(page, '查看2026-10支出流水').click();
+  await expect(month(page)).toHaveValue('2026-10');
+  await expect(region(page, '流水筛选')).toContainText('60 笔');
+  await page.goBack();
+  await expect(month(page)).toHaveValue('2026-11');
+  await nav(page, '更多').click();
+  await button(page, '导入覆盖').click();
+  await page.getByRole('button', { name: /查看微信来源流水/ }).click();
+  const evidence = page.getByRole('dialog', { name: '证据追溯' });
+  await evidence.getByLabel('查找证据').fill('wechat-fixture-01');
+  await button(evidence, '查找').click();
+  await button(evidence, '查看流水').click();
+  await expect(month(page)).toHaveValue('2026-10');
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page)).toContainText('午餐商户 01');
+  await page.goBack();
+  await button(page, '待核对').click();
+  const credit = page.getByRole('listitem').filter({ hasText: '测试信用卡' });
+  await button(credit, '核对账户').click();
+  await expect(month(page)).toHaveValue('2026-11');
+  await expect(button(page, '核对详情')).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByRole('row').filter({ hasText: '测试信用卡' })).toContainText('¥2.00');
+  await expect(button(page, '查看测试信用卡流水')).toBeFocused();
+  await nav(page, '总览').click();
+  await nav(page, '账户').click();
+  await expect(button(page, '核对详情')).toHaveAttribute('aria-expanded', 'false');
 });
 
 test('an unresponsive local model check times out without creating a session', async t => {
@@ -392,4 +325,63 @@ test('contract: opt-in local analysis uses only six summary fields and renders p
   await page.getByLabel('月份', { exact: true }).selectOption('2026-10');
   await expect(region(page, '本月收支摘要')).toContainText('¥741.00');
   await expect(analysis).not.toContainText('测试解读');
+});
+
+test('closing More analysis cancels a pending local capability check before summary disclosure', async t => {
+  const page = await newPage(t, 390);
+  await page.addInitScript(() => {
+    window.created = 0;
+    Object.defineProperty(window, 'LanguageModel', { value: {
+      availability() { return new Promise(resolve => { window.finish = resolve; }); },
+      create() { window.created++; },
+    } });
+  });
+  await page.goto(fixture.origin + '/app#more');
+  await button(page, '本机 AI 分析').click();
+  const dialog = page.getByRole('dialog');
+  await button(dialog, '在本机解读').click();
+  await expect(button(dialog, '解读中…')).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await button(page, '隐藏金额').click();
+  await page.evaluate(() => window.finish('available'));
+  assert.equal(await page.evaluate(() => window.created), 0);
+});
+
+test('a private paste from an all-scope review filters all months, normal Chinese search still works', async t => {
+  const page = await newPage(t, 390);
+  await page.goto(fixture.origin + '/app#review');
+  await month(page).selectOption('2026-10');
+  await expect(region(page, '待核对')).toContainText('0 项');
+  await month(page).selectOption('all');
+  await expect(region(page, '待核对')).toContainText('3 项');
+  await button(page, '隐藏金额').click();
+  await button(page, '搜索流水').click();
+  const input = page.getByRole('dialog').getByLabel('关键词');
+  // Simulate a paste in the isolated document without touching the OS clipboard.
+  await input.evaluate(field => {
+    const data = '22.45';
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', data);
+    if (field.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))) {
+      field.setRangeText(data, field.selectionStart, field.selectionEnd, 'end');
+      field.dispatchEvent(new InputEvent('input', { data, inputType: 'insertFromPaste', bubbles: true }));
+    }
+  });
+  await expect(input).toHaveValue('•••••');
+  await capture(page, 'private-paste');
+  await input.press('Enter');
+  await expect(month(page)).toHaveValue('all');
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page)).toContainText('十一月交通');
+  assert.doesNotMatch(await page.locator('body').ariaSnapshot(), /22\.45|¥/);
+  await button(page, '显示金额').click();
+  await button(page, '搜索流水').click();
+  await input.fill('午餐商户');
+  await input.press('Enter');
+  await expect(region(page, '流水筛选')).toContainText('60 笔');
+  await expect(rows(page)).toHaveCount(25);
+  await button(page, '返回单月').click();
+  await expect(month(page)).toHaveValue('2026-10');
+  await expect(page.getByRole('searchbox', { name: '搜索', exact: true })).toHaveValue('午餐商户');
 });

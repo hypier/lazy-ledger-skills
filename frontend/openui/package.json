@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test --test-concurrency=2 test/*.test.mjs src/v5/*/*.test.mjs src/v5/*/test/*.test.mjs",
     "test:charts": "node --test test/charts.test.mjs",
     "test:generation": "node --test test/generation.test.mjs",
     "test:unit": "node --test test/charts.test.mjs test/generation.test.mjs test/preview.test.mjs"

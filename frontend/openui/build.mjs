@@ -16,11 +16,10 @@ await build({ absWorkingDir: root, entryPoints: ['src/main.jsx'], outfile: `${ou
   bundle: true, minify: true, format: 'iife', platform: 'browser', target: ['es2020'],
   define: production,
   legalComments: 'inline', charset: 'utf8' });
+// esbuild also emits workbench.css from the page imports. Do not overwrite it.
 await build({ absWorkingDir: root, entryPoints: ['src/workbench.jsx'], outfile: `${out}/workbench.js`,
   bundle: true, minify: true, format: 'iife', platform: 'browser', target: ['es2020'],
   define: production, legalComments: 'inline', charset: 'utf8' });
-await build({ absWorkingDir: root, entryPoints: ['src/workbench.css'], outfile: `${out}/workbench.css`,
-  bundle: true, minify: true, target: ['es2020'], charset: 'utf8' });
 // A script element is the distribution container, so preserve its HTML boundary.
 const bundle = (await readFile(`${out}/renderer.js`, 'utf8')).replace(/<\/script/gi, '<\\/script');
 await writeFile(`${out}/renderer.js`, bundle);

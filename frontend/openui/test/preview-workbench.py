@@ -72,8 +72,10 @@ def seed(book):
             "month": "2026-12", "amount": amount, "operation_id": f"preview-budget-{i}",
             **({"category": category} if category else {}),
         })
-    write("save_bill", {"month": "2026-12", "title": "合成家庭月报",
-                                        "body": "本月样本含购物退款、内部转账和待核对流水。", "operation_id": "preview-bill"})
+    write("save_bill", {
+        "month": "2026-12", "title": "合成家庭月报", "operation_id": "preview-bill",
+        "body": "本月样本含购物退款、内部转账和待核对流水。",
+    })
 
 
 def main():
