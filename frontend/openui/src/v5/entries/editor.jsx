@@ -143,7 +143,7 @@ function Receipt({ receipt, payload, accounts, onDecision, busy }) {
         <Changes key={month} title={month + ' 支出变动'} values={values} names={{ '': '总支出' }} />)}
     </div>
     <details><summary>完整回执与逐项决定（金钱单位为分，输入金额为元）</summary>
-      <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify({ payload, receipt }, null, 2)}</pre>
+      <pre>{JSON.stringify({ payload, receipt }, null, 2)}</pre>
     </details>
     {result_hash && <small>预览摘要 {result_hash}</small>}
   </>;
@@ -226,7 +226,7 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode, load
           {busy ? '正在试算…' : '预览'}</button></div>
       </form>
       {trial && <>
-        <div className="ve-success" role="status">
+        <div className={saved ? 've-success' : 've-preview'} role="status">
           <strong>{saved ? trial.receipt.replayed ? '已重放原回执，请核对后续状态' : '已保存' : '尚未保存'}</strong>
           <small>操作编号 {trial.receipt.op_id || trial.commit?.op_id} · 版本 {trial.receipt.revision ?? data.revision}</small>
         </div>

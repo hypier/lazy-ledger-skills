@@ -10,7 +10,9 @@
     "test:unit": "node --test test/*.test.mjs ../../tests/test_sqlite_*.mjs"
   },
   "dependencies": {
+    "@fontsource-variable/geist": "5.3.1",
     "@openuidev/react-lang": "1.0.1",
+    "@phosphor-icons/react": "2.1.10",
     "react": "19.2.0",
     "react-dom": "19.2.0",
     "zod": "4.1.12"

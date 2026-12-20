@@ -78,6 +78,47 @@ function accountView(data, display) {
 const validDay = day => typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day) &&
   Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0, 10) === day;
 
+// Use the same category projection for selected and earlier months.
+function incomeBreakdown(summary) {
+  return {
+    by_income_category: mapAmounts(summary.categories.income),
+    by_income_category_counts: summary.category_counts.income,
+  };
+}
+
+export async function incomeForMonth(data, month, signal) {
+  const summary = await query('summary', {
+    ...period(month), account_ids: JSON.stringify(data.assets.personal_account_ids),
+  }, data, signal);
+  return { month, totals: mapAmounts(summary.totals), ...incomeBreakdown(summary) };
+}
+
+export async function monthlyTrend(data, signal) {
+  if (!validDay(data.month + '-01') || data.month < '1900-01') throw new Error('请选择有效月份。');
+  const [year, index] = data.month.split('-').map(Number);
+  const months = new Map();
+  for (let i = 0; i < 12; i++) {
+    const month = new Date(Date.UTC(year, index - 12 + i, 1)).toISOString().slice(0, 7);
+    if (month >= '1900-01') months.set(month, { income: null, expense: null, refund: null, net: null });
+  }
+  const { daily } = await query('summary', {
+    start: months.keys().next().value + '-01', end: period(data.month).end,
+    account_ids: JSON.stringify(data.assets.personal_account_ids),
+  }, data, signal);
+  // Only contributing days appear in daily. A recorded month may still sum to zero.
+  for (const [day, { totals }] of Object.entries(daily)) {
+    const row = months.get(day.slice(0, 7));
+    if (!row) continue;
+    for (const key of Object.keys(row)) {
+      const cents = totals[key];
+      if (!Number.isSafeInteger(cents)) throw new Error('每日汇总数据不完整。');
+      row[key] = (row[key] ?? 0) + cents;
+      if (!Number.isSafeInteger(row[key])) throw new Error('月度合计超出范围。');
+    }
+  }
+  return Array.from(months, ([month, totals]) => ({ month, ...mapAmounts(totals) }));
+}
+
 // Plan amounts are original amounts due. A transfer in the same month does not
 // identify which statement was settled. Keep actual transfers independent.
 export function repaymentPlan(ids, display, today, selectedMonth) {
@@ -296,8 +337,7 @@ export async function workbench(params, signal) {
   })).sort((a, b) => a.date.localeCompare(b.date)) : [];
   const by_category = mapAmounts(summary.categories.expense);
   const monthly_report = { month, totals, count: summary.count, by_day, by_category,
-    by_income_category: mapAmounts(summary.categories.income),
-    by_category_counts: summary.category_counts.expense, by_income_category_counts: summary.category_counts.income,
+    ...incomeBreakdown(summary), by_category_counts: summary.category_counts.expense,
     by_type: Object.keys(kinds).map(id => ({ id, label: kinds[id], count: summary.counts[id], amount: totals[id] })),
   };
   return { ...meta, screen: page, today, month, months: monthsInBook(meta, month), assets, accounts, account_balance_groups,

@@ -18,6 +18,7 @@ await build({ absWorkingDir: root, entryPoints: ['src/main.jsx'], outfile: `${ou
   legalComments: 'inline', charset: 'utf8' });
 // esbuild also emits workbench.css from the page imports. Do not overwrite it.
 await build({ absWorkingDir: root, entryPoints: ['src/workbench.jsx'], outfile: `${out}/workbench.js`,
+  loader: { '.woff2': 'dataurl', '.svg': 'dataurl' },
   bundle: true, minify: true, format: 'iife', platform: 'browser', target: ['es2020'],
   define: production, legalComments: 'inline', charset: 'utf8' });
 // A script element is the distribution container, so preserve its HTML boundary.

@@ -1,6 +1,7 @@
 import React from 'react';
 import { CategoryIcon } from '../../category-icons.jsx';
-import { Icon } from './icons.jsx';
+import { HorizontalBar } from '../charts.jsx';
+import { Icon } from '../icons.jsx';
 
 const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
 const isTotal = row => !row.category || row.category === '本月总额';
@@ -16,15 +17,13 @@ function monthProgress(month) {
   };
 }
 
-function Meter({ label, pct, tone, category }) {
+function Meter({ label, pct, tone, category, index = 0 }) {
   const width = pct == null ? null : Math.min(100, Math.max(0, pct));
   return <div className="fa-meter" role={pct == null ? undefined : 'progressbar'}
     aria-label={category ? category + '预算使用率' : label}
     aria-valuenow={width} aria-valuetext={pct == null ? undefined : pct + '%'}>
     <span>{label}</span>
-    <span className={'fa-track fa-' + tone} aria-hidden="true">
-      {pct != null && <span style={{ width: width + '%' }} />}
-    </span>
+    <HorizontalBar value={width} max={100} tone={tone} hidden={pct == null} index={index} className="fa-track" />
     <strong>{pct == null ? '—' : pct + '%'}</strong>
   </div>;
 }
@@ -59,22 +58,22 @@ export function BudgetProgress({ data, amount, amountText, privateMode, privacy,
           {total ? amount(over ? -total.remaining : total.remaining) : '未设置总预算'}
         </strong>
         <div className="fa-inline">
-          {total && <><span>总预算 {amount(total.limit)}</span>
-            {!privateMode && <button type="button" aria-label="编辑总支出预算" onClick={() => edit(total)}>
-              <Icon name="edit" />编辑
-            </button>}</>}
+          {total && <span>总预算 {amount(total.limit)}</span>}
+          {total && !privateMode && <button type="button" aria-label="编辑总支出预算" onClick={() => edit(total)}>
+            <Icon name="edit" />编辑
+          </button>}
+          <button type="button" onClick={() => entries()} aria-label="查看预算支出流水" aria-description={spent}>
+            {spent}<Icon name="arrow" />
+          </button>
         </div>
-        <button type="button" className="fa-money" onClick={() => entries()} aria-label="查看预算支出流水" aria-description={spent}>
-          {spent}<Icon name="arrow" />
-        </button>
       </div>
       <div className="fa-meters">
         {!privateMode && total && <>
-          <Meter label="预算已用" category="总支出" pct={total.pct} tone={over ? 'orange' : 'blue'} />
-          <Meter label="额度剩余" pct={total.pct == null ? null : Math.max(0, Math.round((100 - total.pct) * 10) / 10)} tone="green" />
+          <Meter label="预算已用" category="总支出" pct={total.pct} tone={over ? 'exceeded' : 'used'} index={0} />
+          <Meter label="额度剩余" pct={total.pct == null ? null : Math.max(0, Math.round((100 - total.pct) * 10) / 10)} tone="left" index={1} />
         </>}
-        {!privateMode && <Meter label="时间进度" pct={time.pct} tone="slate" />}
-        <span>{month} · {time.text}</span>
+        {!privateMode && <Meter label="时间进度" pct={time.pct} tone="elapsed" index={2} />}
+        <span>{month.slice(0, 4)} 年 {Number(month.slice(-2))} 月 · {time.text}</span>
         {privateMode && <span>显示金额后可查看进度和设置预算。</span>}
       </div>
     </section>
@@ -83,7 +82,7 @@ export function BudgetProgress({ data, amount, amountText, privateMode, privacy,
       <p className="fa-note">只统计本人账户的预算支出，退款不抵扣已用金额。分类预算与总预算分别设置。</p>
       {!categories.length ? <p className="fa-empty">{total ? '该月尚未设置分类预算。' : '该月尚未设置预算。'}</p> :
         <ul className="fa-list">
-          {categories.map(row => <li key={row.id}>
+          {categories.map((row, idx) => <li key={row.id}>
             <button type="button" className="fa-category" aria-label={'查看' + row.category + '预算流水'}
               onClick={() => entries(row.category)}>
               <span className="fa-symbol"><CategoryIcon category={row.category} /></span>
@@ -91,7 +90,7 @@ export function BudgetProgress({ data, amount, amountText, privateMode, privacy,
             </button>
             <div className="fa-spent">
               <span>已用 <strong>{amount(row.spent)}</strong> / {amount(row.limit)}</span>
-              {!privateMode && <Meter label="使用率" category={row.category} pct={row.pct} tone={row.over ? 'orange' : 'blue'} />}
+              {!privateMode && <Meter label="使用率" category={row.category} pct={row.pct} tone={row.over ? 'exceeded' : 'used'} index={idx} />}
             </div>
             <Remaining row={row} amount={amount} privateMode={privateMode} />
             {!privateMode && <button type="button" className="fa-edit" aria-label={'编辑' + row.category + '预算'}

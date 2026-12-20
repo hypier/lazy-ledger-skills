@@ -40,7 +40,7 @@ export function AllMonths({ view, loading, singleMonth, navigate, privateMode })
       </div>
     </div>
     <div className="wb-totals">
-      {['income', 'expense', 'refund'].map(basis => <button type="button" key={basis}
+      {['income', 'expense', 'refund'].map(basis => <button type="button" key={basis} data-flow={basis}
         onClick={() => drill({ basis })}>{types[basis]}<b>{amount(totals[basis])}</b></button>)}
       <div>结余<b>{amount(totals.net)}</b></div>
     </div>

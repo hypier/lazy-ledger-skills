@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { workbench } from '../frontend/openui/src/workbench-api.mjs';
-import { repaymentPlan } from '../frontend/openui/src/workbench-view.mjs';
+import { incomeForMonth, monthlyTrend, repaymentPlan } from '../frontend/openui/src/workbench-view.mjs';
 
 function api(t, accounts = [], reads = [], settings = {}, movements) {
   const requests = [];
@@ -216,6 +216,59 @@ test('reports use direct categories and preserve missing-account coverage', asyn
     counts: { expense: 1, income: 1, refund: 0 }, expense: 10, income: 25, refund: 0, net: 15 }]);
 });
 
+test('monthly trend requests one personal summary and sums recorded days in cents across years', async t => {
+  const data = { month: '2033-02', revision: 3, assets: { personal_account_ids: ['wallet', 'loan'] } };
+  const signal = new AbortController().signal;
+  const daily = {
+    '2033-02-01': { totals: { income: -31, expense: 0, refund: 7, net: -24 } },
+    '2032-12-31': { totals: { income: 10, expense: 20, refund: 0, net: -10 } },
+    '2032-03-01': { totals: { income: 0, expense: 0, refund: 0, net: 0 } },
+    '2032-12-01': { totals: { income: 20, expense: 10, refund: 0, net: 10 } },
+    '2033-01-19': { totals: { income: 0, expense: 0, refund: 119, net: 119 } },
+  };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ revision: 3, data: { daily } }));
+  const rows = await monthlyTrend(data, signal);
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  const { pathname, searchParams } = new URL(url, 'http://localhost');
+  assert.equal(pathname, '/api/query');
+  assert.equal(options.signal, signal);
+  assert.deepEqual(Object.fromEntries(searchParams), { view: 'summary', start: '2032-03-01', end: '2033-03-01',
+    account_ids: '["wallet","loan"]' });
+  assert.deepEqual(rows, [
+    { month: '2032-03', income: 0, expense: 0, refund: 0, net: 0 },
+    ...['04', '05', '06', '07', '08', '09', '10', '11'].map(m =>
+      ({ month: '2032-' + m, income: null, expense: null, refund: null, net: null })),
+    { month: '2032-12', income: 0.30, expense: 0.30, refund: 0, net: 0 },
+    { month: '2033-01', income: 0, expense: 0, refund: 1.19, net: 1.19 },
+    { month: '2033-02', income: -0.31, expense: 0, refund: 0.07, net: -0.24 },
+  ]);
+});
+
+test('monthly trend stops at January 1900, preserves an empty scope and rejects stale data', async t => {
+  const data = { month: '1900-01', revision: 3, assets: { personal_account_ids: [] } };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ revision: 3, data: { daily: {} } }));
+  assert.deepEqual(await monthlyTrend(data), [{ month: '1900-01', income: null, expense: null, refund: null, net: null }]);
+  const { searchParams } = new URL(fetch.mock.calls[0].arguments[0], 'http://localhost');
+  assert.deepEqual(Object.fromEntries(searchParams), { view: 'summary', start: '1900-01-01', end: '1900-02-01', account_ids: '[]' });
+  await assert.rejects(monthlyTrend({ ...data, revision: 2 }), { code: 'stale_revision' });
+});
+
+test('selecting a prior month reads its income categories and counts for the same accounts', async t => {
+  const data = { month: '2033-02', revision: 3, assets: { personal_account_ids: ['wallet'] } };
+  const summary = { totals: { income: 725 }, categories: { income: { salary: 750, other: -25 } },
+    category_counts: { income: { salary: 2, other: 1 } } };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ revision: 3, data: summary }));
+  assert.deepEqual(await incomeForMonth(data, '2032-12'), {
+    month: '2032-12', totals: { income: 7.25 }, by_income_category: { salary: 7.5, other: -0.25 },
+    by_income_category_counts: { salary: 2, other: 1 },
+  });
+  const { searchParams } = new URL(fetch.mock.calls[0].arguments[0], 'http://localhost');
+  assert.deepEqual(Object.fromEntries(searchParams), { view: 'summary', start: '2032-12-01', end: '2033-01-01',
+    account_ids: '["wallet"]' });
+  await assert.rejects(incomeForMonth({ ...data, revision: 2 }, '2032-12'), { code: 'stale_revision' });
+});
+
 test('day and category drilldowns use the report date while edits still see the original cash row', async t => {
   const requests = api(t);
   const entries = filters => workbench(new URLSearchParams({ month: '2032-12', page: 1, ...filters }));
@@ -227,7 +280,8 @@ test('day and category drilldowns use the report date while edits still see the 
   assert.equal(transactions.rows[0].amount, 15);
   assert.equal(transactions.rows[0].day, '2032-11-01');
   await entries({ basis: 'income', income_group: 'salary' });
-  assert.equal(requests[1].exact_category, 'salary');
+  assert.deepEqual(requests[1], { start: '2032-12-01', end: '2033-01-01', account_ids: '[]', exact_category: 'salary',
+    basis: 'income', offset: '0', limit: '50' });
   await entries({ basis: 'net_expense', category: 'food', type: 'expense' });
   assert.equal(requests[2].category, 'food');
   assert.equal(requests[2].basis, 'net_expense');

@@ -5,25 +5,7 @@ export { money, types };
 export const named = values => values.map(value => ({ id: value, label: value }));
 export const typeOptions = Object.entries(types).map(([id, label]) => ({ id, label }));
 
-const icons = {
-  expense: 'M5 5l14 14M7 19h12V7',
-  income: 'M5 19 19 5M7 5h12v12',
-  transfer: 'M3 7h18l-4-4M21 17H3l4 4',
-  refund: 'M8 3 3 8l5 5M3 8h12a6 6 0 0 1 0 12H6',
-  balance_adjustment: 'M4 7h5m5 0h6M4 17h9m5 0h2M9 4v6m8 4v6',
-  search: 'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-2 6 6 6',
-  close: 'M5 5l14 14M5 19 19 5',
-  refresh: 'M4 10a8 8 0 1 1 1 7M4 4v6h6',
-  edit: 'M4 16 16 4l4 4L8 20H4zM13 7l4 4',
-  filter: 'M3 6h18M6 12h12M9 18h6',
-  check: 'M4 12l5 5L20 6',
-  left: 'M15 5l-7 7 7 7',
-  right: 'M9 5l7 7-7 7',
-};
-export function Icon({ name }) {
-  return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
-    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={icons[name]} /></svg>;
-}
+export { Icon } from '../icons.jsx';
 
 export function dateLabel(value) {
   const time = value?.slice(11, 19);

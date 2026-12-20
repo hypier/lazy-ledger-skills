@@ -8,6 +8,8 @@ import { Accounts, Budget, WorkFunds } from './v5/accounts/index.jsx';
 import { Stats, Monthly } from './v5/stats/index.jsx';
 import { More, Checkup, Review } from './v5/more/index.jsx';
 import { AllMonths } from './workbench-panels.jsx';
+import { Loading } from './v5/loading.jsx';
+import mark from './v5/shell/ledger.svg';
 import './workbench.css';
 
 const screens = {
@@ -71,9 +73,15 @@ function App() {
   return <div className="ll-v5"><main className="v5-wrap">
     {error ? <p className="v5-status" role="alert">无法读取本地账本。
       <button type="button" onClick={refresh}>重新载入</button></p>
-      : <p className="v5-status" role="status">正在载入账本…</p>}
+      : <Loading>正在载入账本…</Loading>}
   </main></div>;
 }
 
 const root = document.getElementById('ledger-workbench');
-if (root) createRoot(root).render(<App />);
+if (root) {
+  const icon = document.createElement('link');
+  icon.rel = 'icon';
+  icon.href = mark;
+  document.head.append(icon);
+  createRoot(root).render(<App />);
+}

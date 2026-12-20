@@ -1,0 +1,502 @@
+@keyframes vc-curve-draw {
+  from { clip-path: inset(-14px 100% -14px 0); }
+  to { clip-path: inset(-14px -14px -14px 0); }
+}
+
+@keyframes vc-bar-rise {
+  from { scale: 1 0; opacity: .2; }
+  to { scale: 1 1; opacity: 1; }
+}
+
+@keyframes vc-bar-grow {
+  from { scale: 0 1; opacity: .35; }
+  to { scale: 1 1; opacity: 1; }
+}
+
+@keyframes vc-donut-sweep {
+  from { stroke-dashoffset: 100; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes vc-dot-pop {
+  from { opacity: 0; scale: .5; }
+  to { opacity: 1; scale: 1; }
+}
+
+@keyframes vc-pop {
+  from { opacity: 0; translate: 0 4px; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+.ll-v5 .v5-chart-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--v5-wash);
+  border: 1px solid var(--v5-line);
+}
+
+.ll-v5 :is(.v5-analysis, .ls-stats, .v5-months) .v5-chart-toggle > button {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--v5-muted);
+  cursor: pointer;
+}
+
+.ll-v5 :is(.v5-analysis, .ls-stats, .v5-months) .v5-chart-toggle > button svg {
+  width: 18px;
+  height: 18px;
+}
+
+.ll-v5 :is(.v5-analysis, .ls-stats, .v5-months) .v5-chart-toggle > button:hover {
+  color: var(--v5-green);
+  background: color-mix(in srgb, white 60%, transparent);
+}
+
+.ll-v5 :is(.v5-analysis, .ls-stats, .v5-months) .v5-chart-toggle > button[aria-pressed="true"] {
+  background: white;
+  color: var(--v5-green);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--v5-ink) 10%, transparent);
+}
+
+/* Unified daily trend chart */
+.ll-v5 .vc-chart {
+  position: relative;
+}
+
+.ll-v5 .vc-plot {
+  --vc-series: var(--v5-spent);
+  --vc-compare: var(--v5-blue-bar);
+  position: relative;
+  color: var(--v5-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.ll-v5 .vc-plot[data-flow="income"] { --vc-series: var(--v5-blue-bar); }
+.ll-v5 .vc-plot[data-flow="refund"] { --vc-series: var(--v5-refund); }
+
+.ll-v5 .vc-plot-scrub {
+  cursor: crosshair;
+  touch-action: pan-y;
+  user-select: none;
+}
+
+.ll-v5 .vc-plot-scrub > * {
+  pointer-events: none;
+}
+
+.ll-v5 .vc-guide {
+  position: absolute;
+  inset-inline: 0;
+  border-top: 1px dashed var(--v5-line);
+  pointer-events: none;
+}
+
+.ll-v5 .vc-zero {
+  border-top-style: solid;
+  border-color: var(--v5-dim);
+}
+
+.ll-v5 .vc-guide span {
+  position: absolute;
+  right: calc(100% + 8px);
+  transform: translateY(-50%);
+  white-space: nowrap;
+  color: var(--v5-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.ll-v5 .vc-curve-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+  animation: vc-curve-draw 680ms var(--v5-curve) both;
+}
+
+.ll-v5 .vc-curve-svg path {
+  vector-effect: non-scaling-stroke;
+}
+
+.ll-v5 .vc-bar,
+.ll-v5 .vc-bar-prior {
+  position: absolute;
+  display: block;
+  border-radius: 3px 3px 0 0;
+  pointer-events: none;
+  transform-origin: center bottom;
+  animation: vc-bar-rise 520ms var(--v5-curve) calc(var(--vc-i, 0) * var(--vc-stagger, 14ms)) backwards;
+}
+
+.ll-v5 .vc-bar {
+  left: 50%;
+  transform: translateX(-50%);
+  width: 62%;
+  max-width: 18px;
+  background: var(--vc-series);
+}
+
+.ll-v5 .vc-has-prior .vc-bar:not(.vc-bar-prior) {
+  left: calc(50% + 1px);
+  transform: none;
+  width: 42%;
+  max-width: 12px;
+}
+
+.ll-v5 .vc-bar-prior {
+  max-width: 10px;
+  transform: translateX(-100%);
+  background: color-mix(in srgb, var(--vc-compare) 45%, white);
+}
+
+.ll-v5 :is(.vc-bar, .vc-bar-prior)[data-negative] {
+  border-radius: 0 0 3px 3px;
+  transform-origin: center top;
+}
+
+.ll-v5 :is(.vc-bar, .vc-bar-prior)[data-zero] {
+  height: 2px !important;
+  margin-top: -1px;
+  border-radius: 1px;
+  transform-origin: center;
+}
+
+.ll-v5 .vc-bar[data-active] {
+  box-shadow: 0 0 0 2px white, 0 0 0 4px var(--flow-bg, color-mix(in srgb, var(--vc-series) 25%, white));
+}
+
+.ll-v5 .vc-bar-prior[data-active] {
+  box-shadow: 0 0 0 2px white, 0 0 0 3px var(--vc-compare);
+}
+
+.ll-v5 .vc-dot,
+.ll-v5 .vc-prior {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  pointer-events: none;
+  animation: vc-dot-pop 360ms var(--v5-curve) 240ms backwards;
+}
+
+.ll-v5 .vc-dot {
+  width: 12px;
+  height: 12px;
+  background: var(--vc-series);
+  border: 2px solid white;
+}
+
+.ll-v5 .vc-dot.vc-prior {
+  background: var(--vc-compare);
+}
+
+.ll-v5 .vc-peak {
+  position: absolute;
+  transform: translate(-50%, calc(-100% - 12px));
+  background: white;
+  color: var(--flow, var(--v5-expense));
+  border-radius: 6px;
+  padding: 0 4px;
+  font-weight: 600;
+  font-size: 14px;
+  line-height: 20px;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: vc-dot-pop 360ms var(--v5-curve) 240ms backwards;
+}
+
+.ll-v5 .vc-peak.vc-prior {
+  color: var(--v5-blue);
+  border-radius: 6px;
+  width: auto;
+  height: auto;
+  background: white;
+}
+
+.ll-v5 .vc-peak[data-negative] {
+  transform: translate(-50%, 8px);
+}
+
+.ll-v5 .vc-day {
+  position: absolute;
+  top: calc(100% + 24px);
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  color: var(--v5-muted);
+  font-size: 12px;
+  line-height: 16px;
+  pointer-events: none;
+}
+
+.ll-v5 .vc-cursor {
+  position: absolute;
+  inset-block: 0;
+  border-left: 1px dashed var(--v5-muted);
+  pointer-events: none;
+}
+
+.ll-v5 .vc-tip {
+  position: absolute;
+  width: max-content;
+  max-width: 85%;
+  top: 0;
+  padding: 12px;
+  border: 1px solid var(--v5-line);
+  border-radius: 12px;
+  background: white;
+  font-weight: 500;
+  z-index: 2;
+}
+
+.ll-v5 .vc-tip button {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 40px;
+}
+
+.ll-v5 .vc-tip button:hover {
+  color: var(--v5-green);
+}
+
+.ll-v5 .vc-tip svg {
+  width: 16px;
+  height: 16px;
+}
+
+.ll-v5 .vc-tip small {
+  display: block;
+  color: var(--v5-muted);
+  font-size: 12px;
+  line-height: 16px;
+  margin-top: 4px;
+}
+
+/* Unified donut chart */
+.ll-v5 .vc-donut {
+  display: grid;
+  aspect-ratio: 1;
+  width: min(100%, 15rem);
+  justify-self: center;
+  place-items: center;
+}
+
+.ll-v5 .vc-donut > * {
+  grid-area: 1 / 1;
+}
+
+.ll-v5 .vc-donut svg {
+  width: 100%;
+  transform: rotate(-90deg);
+}
+
+.ll-v5 .vc-donut circle {
+  transition: opacity 300ms var(--v5-curve);
+}
+
+.ll-v5 .vc-donut-mask {
+  animation: vc-donut-sweep 720ms var(--v5-curve) both;
+}
+
+.ll-v5 .vc-donut-center {
+  width: 70%;
+  text-align: center;
+  color: var(--v5-muted);
+  font-size: 14px;
+  line-height: 20px;
+  animation: vc-pop 450ms var(--v5-curve) 120ms backwards;
+}
+
+.ll-v5 .vc-donut .ls-highlight {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ll-v5 .vc-donut strong {
+  display: block;
+  margin-top: 4px;
+  font-size: 20px;
+  line-height: 28px;
+  color: var(--v5-ink);
+}
+
+/* Unified monthly trend chart (bar & curve) */
+.ll-v5 .vc-month-chart {
+  position: relative;
+}
+
+.ll-v5 .vc-month-stage {
+  position: relative;
+  margin: 12px 12px 40px 56px;
+}
+
+.ll-v5 .vc-month-stage > .vc-curve-svg {
+  z-index: 1;
+}
+
+.ll-v5 .vc-month-plot {
+  --vc-stagger: 35ms;
+  position: relative;
+  z-index: 1;
+}
+
+.ll-v5 .vc-month-plot button {
+  position: relative;
+}
+
+.ll-v5 .vc-month-plot i {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(50%, 1.35rem);
+  border-radius: 3px 3px 0 0;
+  pointer-events: none;
+  transform-origin: center bottom;
+  animation: vc-bar-rise 520ms var(--v5-curve) calc(var(--vc-i, 0) * var(--vc-stagger)) backwards;
+}
+
+.ll-v5 .vc-month-plot i.vc-pair-left {
+  left: calc(50% - 1px);
+  transform: translateX(-100%);
+  width: min(36%, 1rem);
+}
+
+.ll-v5 .vc-month-plot i.vc-pair-right {
+  left: calc(50% + 1px);
+  transform: none;
+  width: min(36%, 1rem);
+}
+
+.ll-v5 .vc-month-plot i[data-negative] {
+  border-radius: 0 0 3px 3px;
+  transform-origin: center top;
+}
+
+.ll-v5 .vc-month-plot i[data-zero] {
+  min-height: 2px;
+  margin-top: -1px;
+  border-radius: 1px;
+  transform-origin: center;
+}
+
+.ll-v5 .vc-month-dot {
+  position: absolute;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 2px solid white;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  animation: vc-dot-pop 360ms var(--v5-curve) 240ms backwards;
+}
+
+.ll-v5 .vc-month-dot.vc-dot-active {
+  width: 11px;
+  height: 11px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--v5-ink) 10%, transparent);
+}
+
+.ll-v5 .vc-month-tip {
+  min-width: 11.5rem;
+  z-index: 3;
+}
+
+.ll-v5 .vc-month-tip button,
+.ll-v5 .vc-month-tip .vc-tip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 30px;
+  padding: 2px 4px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.ll-v5 .vc-month-tip b {
+  color: var(--v5-ink);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ll-v5 .vc-tip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--v5-muted);
+  white-space: nowrap;
+}
+
+.ll-v5 .vc-tip-label i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--v5-green);
+}
+
+.ll-v5 .vc-tip-label i.mt-income { background: var(--v5-blue-bar); }
+.ll-v5 .vc-tip-label i.mt-expense { background: var(--v5-spent); }
+.ll-v5 .vc-tip-label i.mt-refund { background: var(--v5-refund); }
+.ll-v5 .vc-tip-label i.mt-net { background: var(--v5-green); }
+
+@media (max-width: 640px) {
+  .ll-v5 .vc-month-stage { margin-inline: 44px 8px; }
+}
+
+/* Unified horizontal bar / meter / progress */
+.ll-v5 .vc-track {
+  display: block;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--v5-wash);
+  overflow: hidden;
+}
+
+.ll-v5 .vc-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--v5-green);
+  transform-origin: left center;
+  transition: width 420ms var(--v5-curve);
+  animation: vc-bar-grow 540ms var(--v5-curve) calc(var(--vc-i, 0) * 28ms) backwards;
+}
+
+.ll-v5 .vc-track.vc-tone-used .vc-fill { background: var(--v5-blue-bar); }
+.ll-v5 .vc-track.vc-tone-left .vc-fill { background: var(--category-mint); }
+.ll-v5 .vc-track.vc-tone-elapsed .vc-fill { background: var(--v5-elapsed); }
+.ll-v5 .vc-track.vc-tone-exceeded .vc-fill { background: var(--v5-spent); }
+.ll-v5 .vc-track:has(.vc-fill[data-negative]) { overflow: visible; }
+.ll-v5 .vc-fill[data-negative] {
+  outline: 1px dashed var(--v5-ink);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ll-v5 :is(.vc-curve-svg, .vc-bar, .vc-bar-prior, .vc-month-plot i, .vc-month-dot, .vc-fill,
+             .vc-donut-mask, .vc-donut-center, .vc-dot, .vc-prior, .vc-peak) {
+    animation: none !important;
+    transition: none !important;
+  }
+}

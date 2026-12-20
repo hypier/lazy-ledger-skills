@@ -70,6 +70,33 @@ nav.firstElementChild.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', b
 if (document.activeElement !== nav.lastElementChild) throw Error('Keyboard navigation failed');
 nav.firstElementChild.focus();
 layout('overview');
+const flowColors = [...document.querySelectorAll('.v5-flows .v5-coin')].map(el => getComputedStyle(el).color);
+if (new Set(flowColors).size !== 3) throw Error('Income, expense and refund need distinct colors');
+const summaryTint = [...document.querySelectorAll('.v5-summary .v5-panel')].map(el => getComputedStyle(el).backgroundColor);
+if (new Set(summaryTint).size !== 2) throw Error('Cash and monthly balance need distinct surfaces');
+const plot = await wait(() => find('.v5-plot'), 'daily expenses');
+if (plot.querySelectorAll('svg path[stroke-width]').length !== 1 ||
+    !plot.getAttribute('aria-valuetext').includes('支出 ¥3.17') ||
+    plot.getAttribute('aria-valuetext').includes('收入') || find('.v5-analysis [aria-label="每日支出趋势"]').innerText.includes('收入')) {
+  throw Error('Daily chart should only show expenses ' + plot.getAttribute('aria-valuetext'));
+}
+await wait(() => find('.mt-plot'), 'monthly overview');
+const monthlyColors = [...document.querySelectorAll('.mt-values i')].map(el => getComputedStyle(el).backgroundColor);
+if (new Set(monthlyColors).size !== 2) throw Error('Monthly income and expense need distinct colors');
+if (!find('.mt-values').innerText.includes('-¥0.69') ||
+    !find('.mt-values').innerText.includes('¥3.17')) throw Error('Monthly totals');
+if (!find('.v5-overview section[aria-label="支出分类"]')?.innerText.includes('¥3.17')) {
+  throw Error('Expected default expense breakdown on overview');
+}
+await click('收入分类');
+await wait(() => button('查看Salary收入构成流水'), 'income breakdown');
+if (document.querySelectorAll('.v5-overview section[aria-label="收入分类"]').length !== 1 ||
+    !button('查看Salary收入构成流水')?.innerText.includes('¥0.01') ||
+    !button('查看未分类收入构成流水')?.innerText.includes('-¥0.70')) throw Error('Expected one signed income breakdown');
+await click('隐藏金额');
+if (find('.mt-plot') || find('.v5-plot') || find('.ls-bar [style]') ||
+    find('.v5-overview').outerHTML.includes('0.69')) throw Error('Visible chart in privacy mode');
+await click('显示金额');
 const initial = (await (await fetch('/api/query?view=transactions')).json()).data.rows;
 const target = initial.find(t => t.merchant === 'target');
 const paid = initial.find(t => t.allocations[0].part === 'pay1');
@@ -223,11 +250,34 @@ await save();
 await click('统计');
 await wait(() => find('.ls-hero'), 'stats');
 layout('stats');
+await wait(() => find('.ls-plot'), 'daily chart');
+if (find('.ls-plot').querySelectorAll('svg path[stroke-width]').length !== 1 ||
+    find('select[aria-label="趋势指标"]').value !== 'expense' || !find('select[aria-label="趋势指标"] option[value="income"]') ||
+    !find('.ls-legend').innerText.includes('本月支出') ||
+    !button('查看Salary收入构成流水') || !button('查看Lunch支出构成流水')) throw Error('Expected income and expense on the date tab');
+find('select[aria-label="趋势指标"]').value = 'income';
+find('select[aria-label="趋势指标"]').dispatchEvent(new Event('change', { bubbles: true }));
+await wait(() => find('.ls-legend')?.innerText.includes('本月收入'), 'income trend');
+if (!find('.ls-trend[data-flow="income"]') || !find('.ls-plot')) throw Error('Income trend missing');
+find('select[aria-label="趋势指标"]').value = 'expense';
+find('select[aria-label="趋势指标"]').dispatchEvent(new Event('change', { bubbles: true }));
+await wait(() => find('.ls-legend')?.innerText.includes('本月支出'), 'expense trend');
+await click('按月份');
+const months = await wait(() => find('.mt-plot'), 'month selector');
+if (months.children.length !== 12 || !find('.mt-values').innerText.includes('-¥0.69')) throw Error('Monthly chart');
+months.firstElementChild.click();
+await wait(() => find('.mt-values')?.innerText.includes('暂无收支记录') && find('.ls-section .ls-note'), 'empty month');
+months.lastElementChild.click();
+await wait(() => button('查看Salary收入构成流水'), 'income category');
+layout('monthly trend');
 await click('按分类');
 await wait(() => find('.ls-composition'), 'expense categories');
 if (!button('查看Lunch支出构成流水') || button('查看Food支出构成流水') || !button('查看Salary流水')) {
   throw Error('Wrong category breakdown ' + find('.ls-stats').innerText);
 }
+await click('收入占比');
+if (find('.ls-donut') || !find('.ls-section').innerText.includes('不显示占比') ||
+    !button('查看Salary收入构成流水')) throw Error('Misleading ratio for negative income');
 await click('按成员');
 await wait(() => find('[role="tabpanel"]:not([hidden]) .ls-pair'), 'members');
 const memberText = find('[role="tabpanel"]:not([hidden])').innerText;

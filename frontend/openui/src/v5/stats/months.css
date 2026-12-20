@@ -1,0 +1,60 @@
+.ll-v5 .v5-months {
+  container-type: inline-size;
+  min-width: 0;
+  color: var(--v5-ink);
+  font-size: 14px;
+  line-height: 20px;
+
+  & .mt-trend-head, & .mt-values, & .mt-section-head { display: flex; gap: 4px 16px; align-items: center; flex-wrap: wrap; }
+  & .mt-section-head { align-items: baseline; gap: 4px 12px; }
+  & .mt-section-head small { color: var(--v5-muted); font-size: 13px; line-height: 20px; }
+  & .mt-trend-head { justify-content: space-between; color: var(--v5-muted); margin: 12px 0 16px; }
+  & .mt-controls { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  & .mt-trend-head select {
+    min-height: 40px; padding: 8px 12px; border: 1px solid var(--v5-line); border-radius: 8px;
+    background: white; color: var(--v5-ink); font-size: 14px; line-height: 20px;
+  }
+  & .mt-trend-head select:hover { border-color: var(--v5-green); }
+  & .mt-plot {
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr);
+    position: relative; height: 10.5rem; margin-bottom: 0;
+  }
+  & .mt-plot button {
+    position: relative; display: flex; align-items: center; justify-content: center;
+    text-align: center; color: var(--v5-muted); border-radius: 4px;
+  }
+  & .mt-plot button:is(:hover,[aria-pressed=true]) { background: color-mix(in srgb, var(--v5-sky) 75%, transparent); color: var(--v5-blue); }
+  & .mt-plot small { position: absolute; top: calc(100% + 8px); color: inherit; white-space: nowrap; font-size: 12px; line-height: 16px; }
+  & .mt-plot button[aria-pressed=true] small { font-weight: 700; }
+  & .mt-plot > button > span.vc-month-empty { align-self: center; color: var(--v5-dim); }
+  & i { background: var(--v5-green); }
+  & i.mt-income, & .vc-month-dot.mt-income { background: var(--v5-blue-bar); }
+  & i.mt-expense, & .vc-month-dot.mt-expense { background: var(--v5-spent); }
+  & i.mt-refund, & .vc-month-dot.mt-refund { background: var(--v5-refund); }
+  & i.mt-net, & .vc-month-dot.mt-net { background: var(--v5-green); }
+  & .mt-values { min-height: 48px; }
+  & .mt-values button { display: inline-flex; align-items: center; gap: 4px; min-height: 40px; }
+  & .mt-values button:hover { color: var(--v5-green); }
+  & .mt-values i { width: 8px; height: 8px; border-radius: 2px; }
+  & .mt-values b { font-weight: 600; overflow-wrap: anywhere; }
+  & .mt-values svg { width: 16px; height: 16px; }
+  & p { color: var(--v5-muted); font-size: 12px; line-height: 16px; }
+  & .mt-no-data { display: flex; gap: 8px; align-items: center; justify-content: center; min-height: 14rem; font-size: 14px; line-height: 20px; }
+  @container (max-width: 28rem) {
+    & .mt-values strong { width: 100%; }
+    & .mt-values { gap: 4px 12px; }
+    & .mt-trend-head { gap: 8px; font-size: 12px; line-height: 16px; }
+    & .mt-trend-head select { padding: 8px 4px; }
+    & .mt-plot small span { display: none; }
+  }
+}
+.ll-v5 .v5-months-full {
+  padding: 24px 0 32px;
+  border-top: 1px solid var(--v5-line);
+}
+.ll-v5 .v5-months-full .mt-plot { height: 13rem; }
+@media (max-width: 640px) {
+  .ll-v5 .v5-months-full .mt-plot { height: 10.5rem; }
+}
+.ll-v5 .ls-trends .v5-months { padding: 24px 0 32px; }
+.ll-v5 .ls-trends .v5-months h2 { display: flex; align-items: center; min-height: 40px; }

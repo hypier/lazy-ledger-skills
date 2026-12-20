@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
-import { Icon } from './icons.jsx';
+import { Icon } from '../icons.jsx';
 import { workAccountIds } from './funds.jsx';
 
 function dateLabel(value) {
@@ -93,7 +93,7 @@ function BalanceRow({ account, open, amount, privateMode, entries, targetRef, ed
   </tr>;
 }
 
-export function AccountBalances({ data, accountId, assets, assetError, retry, amount, privateMode, privacy, editor, navigate, editRole, editArchived }) {
+export function AccountBalances({ data, accountId, assets, assetError, retry, amount, privateMode, privacy, editor, navigate, editRole, editArchived, reconcile }) {
   const accounts = new Map(data.accounts.map(account => [account.id, account]));
   const target = accountId && accounts.get(accountId);
   const targetRef = useRef(null);
@@ -123,30 +123,30 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
   const family = groups.find(group => group.id === 'family');
   const credit = data.accounts.filter(a => ['credit', 'credit_card'].includes(a.type) && main?.account_ids.includes(a.id));
   const archivedHousehold = archived.some(a => a.role === 'household');
+  const showFamily = !!(assets?.totals && (family?.account_ids.length || archivedHousehold));
   return <>
     <section aria-label="当前资产负债">
       <div className="fa-hero">
-        <dl className="fa-totals">
+        <dl className={'fa-totals' + (showFamily ? ' fa-with-family' : '')}>
+          <div className="fa-net"><dt>本人净资产 {privacy}</dt><dd>{amount(totals?.net_assets)}</dd></div>
+          {showFamily && <div className="fa-family">
+            <dt>家庭净资产</dt>
+            <dd>{amount(assets.totals.net_assets)}</dd>
+            <small>总资产 {amount(assets.totals.assets)}</small>
+            <small>总负债 {amount(assets.totals.liabilities)}</small>
+          </div>}
           <div><dt>当前现金</dt><dd>{amount(assets?.cash_balance)}</dd></div>
           <div><dt>当前欠款</dt><dd>{amount(totals?.liabilities)}</dd></div>
-          <div className="fa-net"><dt>本人净资产 {privacy}</dt><dd>{amount(totals?.net_assets)}</dd></div>
         </dl>
-        {assets?.totals && (!!family?.account_ids.length || archivedHousehold) &&
-          <details className="fa-household">
-            <summary>家庭净资产（参考） <strong>{amount(assets.totals.net_assets)}</strong></summary>
-            <div className="fa-inline">
-              <span>家庭总资产 {amount(assets.totals.assets)}</span>
-              <span>家庭总负债 {amount(assets.totals.liabilities)}</span>
-            </div>
-            <p>含本人和家庭成员账户{archivedHousehold && '，包括已归档的家庭账户'}。家庭成员支出可能未记全。</p>
-          </details>}
+        <p className="fa-note">当前现金只计本人现金、银行卡和支付账户。本人净资产已扣除信用卡和借款欠款。
+          {showFamily && '家庭净资产含本人和家庭成员账户' + (archivedHousehold ? '，包括已归档的家庭账户' : '') +
+            '。家庭成员支出可能未记全，仅供参考。'}
+          {unknown.size > 0 && '有 ' + unknown.size + ' 个在用账户期初未确认，账面值可能不完整。'}</p>
       </div>
       {!assets && (assetError ? <p className="fa-error" role="alert">
         {privateMode ? '暂时无法读取资产负债。' : assetError.message}
         <button type="button" onClick={retry}>重试</button>
       </p> : <p role="status">正在读取资产负债…</p>)}
-      <p className="fa-note">当前现金只计本人现金、银行卡和支付账户。本人净资产已扣除信用卡和借款欠款。
-        {unknown.size > 0 && '有 ' + unknown.size + ' 个在用账户期初未确认，账面值可能不完整。'}</p>
       {assets?.unknown_count > 0 && <p className="fa-note" role="status">
         有 {assets.unknown_count} 笔流水未指定账户，尚未计入账户余额。</p>}
       {credit.length > 0 && <details className="fa-credit" open={target?.type === 'credit'}>
@@ -162,11 +162,14 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
     <section aria-label="账户余额">
       <div className="fa-line">
         <h2>账户余额</h2>
-        {!!accounts.size && <div className="fa-inline">
-          {editRole && <button type="button" onClick={() => editRole()}><Icon name="edit" />设置账户用途</button>}
-          <button type="button" className="fa-action" aria-controls="fa-balances"
-            aria-expanded={open} onClick={() => setOpen(!open)}><Icon name="check" />核对详情</button>
-        </div>}
+        <div className="fa-inline">
+          {!!accounts.size && editRole && <button type="button" onClick={() => editRole()}><Icon name="edit" />设置账户用途</button>}
+          {!!accounts.size && <button type="button" aria-controls="fa-balances"
+            aria-expanded={open} onClick={() => setOpen(!open)}>核对详情<Icon name="arrow" /></button>}
+          {!privateMode && reconcile && <button type="button" className="fa-action" onClick={reconcile}>
+            <Icon name="check" />确认余额
+          </button>}
+        </div>
       </div>
       {accountId && !target && <p role="status" className="fa-note">未找到对应账户，已显示全部账户。</p>}
       {open && <p className="fa-note">差额为确认值减去确认当日同口径的账面余额。没有同口径数据时显示「—」。</p>}
@@ -198,11 +201,11 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
           </th></tr>
           {showArchived && archived.map(accountRow)}
         </tbody>}
-      </table> : <p className="fa-empty">账本没有账户记录。</p>}
+      </table> : <p className="fa-empty">账本没有账户记录。{!privateMode && '可在下方选择「新增账户」设置期初余额。'}</p>}
+      <div className="fa-line fa-foot">
+        <button type="button" onClick={() => navigate('budget', { month: data.month })}>查看预算<Icon name="arrow" /></button>
+        {editor}
+      </div>
     </section>
-    <div className="fa-line fa-foot">
-      <button type="button" onClick={() => navigate('budget', { month: data.month })}>查看预算<Icon name="arrow" /></button>
-      {editor}
-    </div>
   </>;
 }

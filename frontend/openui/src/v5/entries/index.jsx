@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { workbench } from '../../workbench-api.mjs';
 import { CategoryLabel } from '../../category-icons.jsx';
+import { Loading } from '../loading.jsx';
 import { Icon, Select, dateLabel, money, named, types, typeOptions } from './ui.jsx';
 import { allocationLabel, decimal } from './fields.mjs';
 import './entries.css';
@@ -41,7 +42,7 @@ function privateText(value, hidden, editing = false) {
   return String(value).replace(dateOrAmount, (part, date) => date || (editing ? '•'.repeat(part.length) : '•••'));
 }
 
-function Filters({ filters, update, options, privateMode, reset, loading, period, total, refresh, text, setText }) {
+function Filters({ filters, update, options, privateMode, reset, loading, period, total, refresh, text, setText, children }) {
   const query = filters.q ?? filters.query ?? '';
   const [expanded, setExpanded] = useState(false);
   const controls = [
@@ -75,23 +76,25 @@ function Filters({ filters, update, options, privateMode, reset, loading, period
 
   return <section className="ve-filters" aria-label="流水筛选">
     <div className="ve-search">
-      <label><Icon name="search" />
+      <label><span>关键词</span><Icon name="search" />
         <input type="search" aria-label="搜索" placeholder="搜索编号、商户、备注或来源"
           value={privateText(text, privateMode, true)} onChange={e => search(e.target)}
           onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) update({ q: text }); }} />
       </label>
-      <button type="button" className="ve-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      <button type="button" className="ve-expand" aria-expanded={expanded} aria-controls="ve-selects" onClick={() => setExpanded(!expanded)}>
         <Icon name="filter" />筛选{active > 0 && ' ' + active}
       </button>
     </div>
-    <div className={'ve-selects' + (expanded ? ' ve-expanded' : '')}>
+    <div id="ve-selects" className={'ve-selects' + (expanded ? ' ve-expanded' : '')}>
       {controls.map(([key, label, items]) => <Select key={key} label={label} value={filters[key]} options={items}
         blank={key === 'account' && !filters.all_accounts ? '本人账户' : '全部'}
         change={value => update({ [key]: value, q: text, ...(key === 'account' ? { account_scope: '', all_accounts: '' } : {}) })} />)}
     </div>
     <div className="ve-tools">
-      <strong aria-live="polite">{loading ? '正在载入…' : total != null ? total + ' 笔' : '流水'}</strong>
-      {visibleScope && <span className="ve-scope">{visibleScope}</span>}
+      <div className="ve-count">
+        <strong aria-live="polite">{loading ? '正在载入…' : total != null ? total + ' 笔' : '流水'}</strong>
+        {visibleScope && <span className="ve-scope">{visibleScope}</span>}
+      </div>
       {!filters.basis && (personal || filters.all_accounts) && <button type="button" className="ve-link"
         onClick={() => update({ all_accounts: personal ? '1' : '' })}>{personal ? '查看全部账户' : '只看本人账户'}</button>}
       <button className="ve-link" type="button" onClick={() => update({ month: period === 'all' ? '' : 'all', day: '', q: text })}>
@@ -99,7 +102,10 @@ function Filters({ filters, update, options, privateMode, reset, loading, period
       </button>
       {(scope || active > 0 || text || query) && <button type="button" className="ve-link"
         onClick={() => { setText(''); reset(); }}>清除筛选</button>}
-      <button className="ve-link ve-refresh" type="button" disabled={loading} onClick={refresh}><Icon name="refresh" />刷新</button>
+      <div className="ve-commands">
+        {children}
+        <button className="ve-link ve-refresh" type="button" disabled={loading} onClick={refresh}><Icon name="refresh" />刷新</button>
+      </div>
     </div>
   </section>;
 }
@@ -118,13 +124,16 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
       const reporting = row.report_cents != null;
       const name = display(row.merchant || row.note) || row.category || types[kind];
       const sign = kind === 'expense' ? '−' : ['income', 'refund'].includes(kind) ? '+' : '';
-      return <tr key={row.id} className={split || linked ? 've-detailed' : undefined}>
+      return <tr key={row.id} data-flow={kind} className={split || linked ? 've-detailed' : undefined}>
         <td>
-          <strong>{name}</strong>
-          {reporting && <small>统计日 {row.report_days.join('、')}</small>}
+          <div className="ve-name">
+            <strong>{name}</strong>
+            {reporting && <small>统计日 {row.report_days.join('、')}</small>}
+          </div>
           <details>
-            <summary>{reporting && '收付日 '}<time dateTime={row.occurred_at}>{row.occurred_at.slice(0, 10)}</time> ·
-              {split ? ' 来源与 ' + row.allocations.length + ' 项用途' : linked ? ' 来源与关联原单' : ' 查看来源'}</summary>
+            <summary><span>{reporting && '收付日 '}<time dateTime={row.occurred_at}>{row.occurred_at.slice(0, 10)}</time> ·
+              {split ? ' 来源与 ' + row.allocations.length + ' 项用途' : linked ? ' 来源与关联原单' : ' 查看来源'}</span>
+              <Icon name="right" /></summary>
             <div className="ve-evidence">
               <div>
                 <small>{dateLabel(row.occurred_at)}</small>
@@ -210,14 +219,17 @@ export function Entries(props) {
       props.renderSummary?.(loading || error ? undefined : view, loading)}
     <Filters filters={filters} text={text} setText={setText} options={view?.options} period={period} privateMode={privateMode}
       loading={loading} total={transactions?.total} refresh={refresh} reset={() => go({})}
-      update={patch => go({ ...filters, q: query, ...patch })} />
+      update={patch => go({ ...filters, q: query, ...patch })}>
+      {!privateMode && <>
+        <button type="button" className="ve-link" onClick={() => props.open('import')}><Icon name="files" />导入账单</button>
+        <button type="button" className="ve-link" onClick={() => props.open('undo', null, undefined, props.lastDelete)}>
+          <Icon name="undo" />撤销操作 / 恢复</button>
+      </>}
+    </Filters>
     {error && <div role="alert" className="ve-alert">{privateMode ? '读取流水失败。' : error.message}
       <button className="ve-link" type="button" onClick={refresh}>重新载入</button>
     </div>}
-    {!privateMode && <div className="ve-tools">
-      <button type="button" className="ve-link" onClick={() => props.open('import')}>导入账单</button>
-      <button type="button" className="ve-link" onClick={() => props.open('undo', null, undefined, props.lastDelete)}>撤销操作 / 恢复</button>
-    </div>}
+    {!transactions && fetching && <Loading>正在读取流水…</Loading>}
     {transactions && <div aria-busy={loading}>
       {transactions.rows.length > 0 ? <>
         <Rows view={view} open={({ row }) => props.open('edit', row, view)} disabled={loading} privateMode={privateMode} basis={filters.basis}
@@ -228,7 +240,10 @@ export function Entries(props) {
           <button type="button" disabled={loading || transactions.page >= transactions.pages} onClick={() => pageTo(transactions.page + 1)}>下一页<Icon name="right" /></button>
         </nav>
       </> : !loading && <div className="ve-empty">
-        <p>当前筛选没有流水。</p><button type="button" className="ve-primary" onClick={onRecord}>记一笔</button>
+        <Icon name="search" />
+        <p role="status">当前筛选没有流水。</p>
+        <small>试试其他月份，或调整账户和分类。</small>
+        <button type="button" className="ve-link" onClick={onRecord}>记一笔</button>
       </div>}
     </div>}
   </section>;

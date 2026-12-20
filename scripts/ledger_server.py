@@ -25,7 +25,7 @@ WORKBENCH_HTML = """<!doctype html><html lang="zh-CN"><head>
 <body><div id="ledger-workbench"><p>正在打开账本…</p></div>
 <noscript>请启用 JavaScript 以使用交互账本。</noscript></body></html>"""
 WORKBENCH_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                    "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
+                    "connect-src 'self'; font-src data:; img-src 'self' data:; base-uri 'none'; "
                     "form-action 'none'; frame-ancestors 'none'")
 
 

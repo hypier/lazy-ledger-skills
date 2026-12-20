@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { money } from '../../workbench-panels.jsx';
-import { Icon } from './icons.jsx';
+import { Icon } from '../icons.jsx';
 import './funds.css';
 
 export function workAccountIds(data) {
@@ -18,9 +18,9 @@ export function FundsOverview({ view, privateMode, open }) {
     <div className="wf-line">
       <strong>本人自有净额 <b>{format(funds.available)}</b></strong>
       <span>代管待转 <b>{format(funds.pending)}</b></span>
-      <button type="button" onClick={() => open('work_funds')}>工作资金<Icon name="arrow" /></button>
     </div>
     <small>截至 {funds.as_of}，自有净额已扣除待转代管款。</small>
+    <button type="button" onClick={() => open('work_funds')}>工作资金<Icon name="arrow" /></button>
   </section>;
 }
 
@@ -93,7 +93,7 @@ export function FundsPanel({ data, navigate, amount, privacy, privateMode }) {
     <div className="wf-split">
       <section aria-label="工作所得">
         <div className="fa-line">
-          <h2>{month === 'all' ? '全部月份' : month} 工作所得</h2>
+          <h2>{month === 'all' ? '全部月份' : month.slice(0, 4) + ' 年 ' + Number(month.slice(-2)) + ' 月'} 工作所得</h2>
           <button type="button" onClick={() => entries({})}>{amount(funds.income)}<Icon name="arrow" /></button>
         </div>
         {!funds.by_income_member.length && <p className="fa-empty">本期没有工作所得。</p>}
