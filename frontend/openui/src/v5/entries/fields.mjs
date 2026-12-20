@@ -35,6 +35,40 @@ export function manualDefault(data, kind, workSource) {
   return data.accounts.find(a => a.id === data.default_account_id && a.role === 'household' && !a.archived)?.id || '';
 }
 
+export function shanghaiNowLocal(fallbackDate) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Shanghai', hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  }).formatToParts(new Date());
+  const { year, month, day, hour, minute } = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  const date = fallbackDate && /^\d{4}-\d{2}-\d{2}$/.test(fallbackDate) ? fallbackDate : `${year}-${month}-${day}`;
+  return `${date}T${hour}:${minute}`;
+}
+
+export function toShanghaiDateTimeLocal(row) {
+  if (!row) return shanghaiNowLocal();
+  if (row.at_us != null && Number.isSafeInteger(row.at_us)) {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Shanghai', hourCycle: 'h23',
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    }).formatToParts(Math.floor(row.at_us / 1000));
+    const { year, month, day, hour, minute, second } = Object.fromEntries(parts.map(p => [p.type, p.value]));
+    const includeSeconds = row.precision >= 0 && second !== '00';
+    return `${year.padStart(4, '0')}-${month}-${day}T${hour}:${minute}` + (includeSeconds ? `:${second}` : '');
+  }
+  const day = row.day || row.occurred_at?.slice(0, 10) || '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return shanghaiNowLocal();
+  const time = row.occurred_at?.slice(11, 16);
+  return `${day}T${/^\d{2}:\d{2}$/.test(time || '') ? time : '00:00'}`;
+}
+
+export function normalizeShanghaiTime(value) {
+  if (!value) return value;
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!match) return value;
+  return `${match[1]}:${match[2] || '00'}+08:00`;
+}
+
 export function editTime(row, timeZone) {
   if (row.at_us == null) return row.day || row.occurred_at;
   // The JS Date stores milliseconds. Keep the exact fractional digits separately
@@ -99,7 +133,17 @@ export function formPayload(action, form, data, row) {
   const item = optional('tx_id', 'amount', 'kind', 'account_id', 'to_account_id', 'occurred_at',
     'merchant', 'channel', 'category', 'note', 'original_id', 'work_source');
   if (field('day_order')) item.day_order = Number(field('day_order'));
-  if (item.occurred_at) item.date_only = /^\d{4}-\d\d-\d\d$/.test(item.occurred_at);
+  const localOriginal = field('occurred_at_original');
+  if (item.occurred_at) {
+    if (action === 'edit' && localOriginal && item.occurred_at === localOriginal) {
+      delete item.occurred_at;
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(item.occurred_at)) {
+      item.date_only = true;
+    } else {
+      item.occurred_at = normalizeShanghaiTime(item.occurred_at);
+      item.date_only = false;
+    }
+  }
   if (action === 'record') {
     item.source = 'manual';
     if (item.kind === 'reimbursement') {

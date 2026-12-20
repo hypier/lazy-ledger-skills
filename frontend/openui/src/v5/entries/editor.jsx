@@ -2,7 +2,7 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import { messages, previewRequest, confirmation, decide, duplicateOptions, missingTransfer, parseStatement,
   setWorkReceipt, workReceiptAccounts, write } from '../../workbench-api.mjs';
 import { allocationLabel, configSummary, formPayload, decimal, labels, importOptions } from './fields.mjs';
-import { Fields, WorkReceiptForm } from './forms.jsx';
+import { Fields, WorkReceiptForm, useEntrySuggestions } from './forms.jsx';
 import { Icon } from './ui.jsx';
 
 const titles = { record: '记一笔', edit: '编辑流水', link: '补充凭证', delete: '删除流水', undo: '撤销操作 / 恢复',
@@ -151,6 +151,7 @@ function Receipt({ receipt, payload, accounts, onDecision, busy }) {
 
 export function EntryDialog({ edit, month, onClose, onChanged, privateMode, loadedRevision }) {
   const { data, row } = edit;
+  const suggestions = useEntrySuggestions(data, privateMode);
   const [action, setAction] = useState(edit.action);
   const [trial, setTrial] = useState(null);
   const [workRow, setWorkRow] = useState(null);
@@ -207,20 +208,26 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode, load
   }
   return <dialog className="ve-dialog" aria-label={title} ref={dialog}
     onCancel={e => busy ? e.preventDefault() : onClose()}>
-    <header><h2>{title}</h2>
+    <header>
+      <div className="ve-dialog-title">
+        <h2>{title}</h2>
+        {row?.id && <span className="ve-tx-chip" title="流水编号">{row.id}</span>}
+      </div>
       <button type="button" disabled={busy} aria-label="关闭" className="ve-link" onClick={onClose}><Icon name="close" /></button>
     </header>
     {privateMode ? <p>请先显示金额再核对操作。</p> : <>
       {error && <p className="ve-alert" role="alert">{error}</p>}
-      {!trial && edit.action === 'edit' && <label>操作<select value={action} disabled={busy} onChange={e => choose(e.target.value)}>
-        {['edit', 'split', 'link', 'delete'].map(k => <option key={k} value={k}>{titles[k]}</option>)}
-        <optgroup label="高级"><option value="settle">{titles.settle}</option></optgroup>
-      </select></label>}
+      {!trial && edit.action === 'edit' && <div className="ve-mode-bar">
+        <label>操作
+          <select value={action} disabled={busy} onChange={e => choose(e.target.value)}>
+            {['edit', 'split', 'link', 'delete'].map(k => <option key={k} value={k}>{titles[k]}</option>)}
+            <optgroup label="高级"><option value="settle">{titles.settle}</option></optgroup>
+          </select>
+        </label>
+      </div>}
       <form onSubmit={preview} autoComplete="off" hidden={!!trial}>
         <fieldset disabled={busy || !!trial} className="ve-grid">
-          <datalist id="members">{Object.entries(data.settings?.members || {}).map(([id, name]) =>
-            <option key={id} value={id}>{typeof name === 'string' ? name : name.name}</option>)}</datalist>
-          <Fields key={action} {...{ action, data, row, month, target: edit.target }} />
+          <Fields key={action} {...{ action, data, row, month, target: edit.target, suggestions }} />
         </fieldset>
         <div className="ve-actions"><button type="submit" disabled={busy} className="ve-primary">
           {busy ? '正在试算…' : '预览'}</button></div>

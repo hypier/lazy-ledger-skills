@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { allocationLabel, configSummary, editTime, formPayload, importOptions, manualDefault, splitMode } from '../frontend/openui/src/v5/entries/fields.mjs';
+import { allocationLabel, configSummary, editTime, formPayload, importOptions, manualDefault, normalizeShanghaiTime, splitMode, toShanghaiDateTimeLocal } from '../frontend/openui/src/v5/entries/fields.mjs';
 import { previewRequest, confirmation, decide, setWorkReceipt, write } from '../frontend/openui/src/workbench-api.mjs';
 
 const form = fields => {
@@ -252,4 +252,33 @@ test('configuration changes show both sides of a budget undo in currency units',
   const month = { month: '2032-11', category: '餐饮', cents: 530 };
   assert.deepEqual(configSummary({ table: 'budgets', key: ['2032-11', '餐饮'], before: month, after: { ...month, cents: 0 } }),
     { title: '预算 · 2032-11 · 餐饮', before: '5.30 元', after: '0.00 元' });
+});
+
+test('datetime-local fields convert cleanly using Asia/Shanghai (+08:00) and preserve untouched rows', () => {
+  assert.equal(normalizeShanghaiTime('2026-12-20T15:30'), '2026-12-20T15:30:00+08:00');
+  assert.equal(normalizeShanghaiTime('2026-12-20T15:30:45'), '2026-12-20T15:30:45+08:00');
+  assert.equal(normalizeShanghaiTime('2026-12-20T15:30:00+09:00'), '2026-12-20T15:30:00+09:00');
+  assert.equal(toShanghaiDateTimeLocal({ at_us: 0, precision: 0 }), '1970-01-01T08:00');
+  assert.equal(toShanghaiDateTimeLocal({ at_us: 45_000_000, precision: 0 }), '1970-01-01T08:00:45');
+  assert.equal(toShanghaiDateTimeLocal({ at_us: null, day: '2032-11-03' }), '2032-11-03T00:00');
+
+  const recorded = formPayload('record', form({
+    kind: 'expense', amount: '12.50', account_id: 'H', occurred_at: '2026-12-20T15:30',
+  })).items[0];
+  assert.equal(recorded.occurred_at, '2026-12-20T15:30:00+08:00');
+  assert.equal(recorded.date_only, false);
+
+  const existing = { id: 'T', cents: 1250, kind: 'expense', account_id: 'H', at_us: null, day: '2026-12-20' };
+  const untouched = formPayload('edit', form({
+    tx_id: 'T', amount: '12.50', kind: 'expense', account_id: 'H',
+    occurred_at: '2026-12-20T00:00', occurred_at_original: '2026-12-20T00:00', note: 'hi',
+  }), sample, existing).items[0];
+  assert.deepEqual(untouched, { tx_id: 'T', note: 'hi' });
+
+  const retimed = formPayload('edit', form({
+    tx_id: 'T', amount: '12.50', kind: 'expense', account_id: 'H',
+    occurred_at: '2026-12-20T18:15', occurred_at_original: '2026-12-20T00:00',
+  }), sample, existing).items[0];
+  assert.equal(retimed.occurred_at, '2026-12-20T18:15:00+08:00');
+  assert.equal(retimed.date_only, false);
 });

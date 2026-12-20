@@ -1,7 +1,7 @@
 import React from 'react';
 import {
   ArrowBendUpLeft, ArrowDownRight, ArrowUpRight, ArrowsCounterClockwise, ArrowsLeftRight,
-  Bank, BookOpen, CalendarBlank, CalendarCheck, CaretLeft, CaretRight, ChartBar, ChartLineUp,
+  Bank, BookOpen, CalendarBlank, CalendarCheck, CaretDown, CaretLeft, CaretRight, ChartBar, ChartLineUp,
   ChartPieSlice, Check, ClockCounterClockwise, CreditCard, DotsThree, Eye, EyeSlash,
   FileArrowUp, FileText, ListChecks, MagnifyingGlass, PencilSimple, Plus, Receipt,
   SlidersHorizontal, SquaresFour, Users, Wallet, WaveSine, X,
@@ -9,7 +9,7 @@ import {
 
 const icons = {
   overview: SquaresFour, entries: Receipt, accounts: Wallet, budget: ChartPieSlice, stats: ChartLineUp, more: DotsThree,
-  prev: CaretLeft, left: CaretLeft, next: CaretRight, right: CaretRight, arrow: CaretRight,
+  prev: CaretLeft, left: CaretLeft, next: CaretRight, right: CaretRight, arrow: CaretRight, down: CaretDown,
   eye: Eye, hidden: EyeSlash, calendar: CalendarBlank, plus: Plus, refresh: ArrowsCounterClockwise, close: X,
   income: ArrowUpRight, expense: ArrowDownRight, transfer: ArrowsLeftRight, refund: ArrowBendUpLeft,
   balance_adjustment: SlidersHorizontal, filter: SlidersHorizontal, search: MagnifyingGlass, edit: PencilSimple,

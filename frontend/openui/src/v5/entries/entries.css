@@ -143,7 +143,7 @@
   margin: auto;
   padding: 24px;
   background: white;
-  width: min(34rem, 94vw);
+  width: min(36rem, 94vw);
   max-width: 94vw;
   max-height: 88dvh;
   border: 0;
@@ -152,7 +152,119 @@
   box-shadow: 0 16px 48px color-mix(in srgb, var(--ve-ink) 16%, transparent);
 }
 .ll-v5 .ve-dialog::backdrop { background: color-mix(in srgb, var(--v5-ink) 24%, transparent); backdrop-filter: blur(4px); }
-.ll-v5 .ve-dialog header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.ll-v5 .ve-dialog header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+.ll-v5 .ve-dialog-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.ll-v5 .ve-tx-chip {
+  font-size: 12px; line-height: 18px; color: var(--ve-muted);
+  background: var(--v5-wash); padding: 2px 8px; border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+.ll-v5 .ve-mode-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--ve-line);
+}
+.ll-v5 .ve-mode-bar label {
+  display: inline-flex; align-items: center; gap: 8px;
+  color: var(--ve-muted); font-size: 13px; line-height: 20px; font-weight: 500;
+}
+.ll-v5 .ve-mode-bar select { width: auto; min-height: 34px; padding: 4px 10px; font-size: 14px; line-height: 20px; }
+.ll-v5 .ve-dialog .ve-hero-fields {
+  display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(8.5rem, 1fr); gap: 12px;
+  padding: 14px 16px; border-radius: 12px;
+  background: var(--v5-wash); border: 1px solid var(--ve-line);
+}
+.ll-v5 .ve-dialog .ve-amount-field { gap: 6px; }
+.ll-v5 .ve-dialog .ve-amount-wrap { position: relative; display: flex; align-items: center; }
+.ll-v5 .ve-dialog .ve-currency {
+  position: absolute; left: 12px; pointer-events: none;
+  font-size: 20px; line-height: 1; font-weight: 600; color: var(--flow, var(--ve-muted));
+}
+.ll-v5 .ve-dialog .ve-amount-wrap input {
+  padding-left: 32px; height: 48px; min-height: 48px;
+  font-size: 24px; line-height: 32px; font-weight: 700; letter-spacing: -.02em;
+  color: var(--flow, var(--ve-ink)); border-color: color-mix(in srgb, var(--ve-line) 90%, var(--flow, var(--ve-ink)));
+}
+.ll-v5 .ve-dialog .ve-kind-field { gap: 6px; }
+.ll-v5 .ve-dialog .ve-kind-field select {
+  height: 48px; min-height: 48px; font-weight: 600;
+  color: var(--flow, var(--ve-ink)); background: white;
+}
+.ll-v5 .ve-dialog .ve-label-row { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ll-v5 .ve-dialog .ve-tz-badge {
+  font-style: normal; font-size: 11px; line-height: 16px; font-weight: 500;
+  color: var(--ve-green); background: var(--ve-soft);
+  padding: 1px 6px; border-radius: 999px;
+}
+.ll-v5 .ve-dialog .ve-datetime-field input { font-size: 14px; line-height: 20px; }
+.ll-v5 .ve-dialog .ve-field-hint { margin-top: 2px; font-size: 12px; line-height: 16px; color: var(--ve-muted); }
+.ll-v5 .ve-dialog .ve-note-field input { background: color-mix(in srgb, var(--v5-wash) 45%, white); font-size: 14px; line-height: 20px; }
+.ll-v5 .ve-dialog .ve-minor-field { color: var(--ve-muted); }
+.ll-v5 .ve-dialog .ve-minor-field input { font-size: 14px; line-height: 20px; }
+.ll-v5 .ve-dialog details.ve-more-options {
+  margin-top: 4px; padding-top: 8px;
+  border-top: 1px dashed var(--ve-line);
+}
+.ll-v5 .ve-dialog details.ve-more-options summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  color: var(--ve-muted); font-size: 13px; line-height: 18px; padding: 6px 0;
+  list-style: none;
+}
+.ll-v5 .ve-dialog details.ve-more-options summary::-webkit-details-marker { display: none; }
+.ll-v5 .ve-dialog details.ve-more-options summary:hover { color: var(--ve-green); background: transparent; }
+.ll-v5 .ve-dialog details.ve-more-options summary > span::before { content: '▸ '; display: inline-block; }
+.ll-v5 .ve-dialog details.ve-more-options[open] summary > span::before { content: '▾ '; }
+.ll-v5 .ve-dialog .ve-summary-tag {
+  font-style: normal; font-size: 11px; line-height: 16px; color: var(--ve-green);
+  background: var(--ve-soft); padding: 1px 6px; border-radius: 6px;
+}
+.ll-v5 .ve-dialog .ve-secondary-grid {
+  padding: 12px; margin-top: 4px; border-radius: 10px;
+  background: color-mix(in srgb, var(--v5-wash) 65%, white);
+}
+.ll-v5 .ve-dialog .ve-secondary-grid label { font-size: 13px; line-height: 18px; color: var(--ve-muted); }
+.ll-v5 .ve-dialog .ve-secondary-grid :is(input, select) { font-size: 14px; line-height: 20px; min-height: 36px; padding: 6px 10px; }
+/* Searchable combobox */
+.ll-v5 .ve-combo-label { display: grid; gap: 4px; }
+.ll-v5 .ve-combo { position: relative; display: block; width: 100%; }
+.ll-v5 .ve-combo input { padding-right: 52px; text-overflow: ellipsis; }
+.ll-v5 .ve-combo input.ve-has-prefix { padding-left: 34px; }
+.ll-v5 .ve-combo-prefix {
+  position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+  display: inline-flex; pointer-events: none;
+}
+.ll-v5 .ve-combo-prefix .category-icon { width: 18px; height: 18px; }
+.ll-v5 .ve-dialog .ve-combo-toggle,
+.ll-v5 .ve-dialog .ve-combo-clear {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  width: 24px; height: 24px; min-height: 24px; padding: 0; border: 0;
+  border-radius: 4px; background: transparent; color: var(--ve-muted);
+}
+.ll-v5 .ve-dialog .ve-combo-toggle { right: 6px; }
+.ll-v5 .ve-dialog .ve-combo-clear { right: 28px; }
+.ll-v5 .ve-dialog .ve-combo-toggle svg,
+.ll-v5 .ve-dialog .ve-combo-clear svg { width: 14px; height: 14px; }
+.ll-v5 .ve-dialog .ve-combo-toggle:hover,
+.ll-v5 .ve-dialog .ve-combo-clear:hover { color: var(--ve-green); background: var(--ve-soft); }
+.ll-v5 .ve-combo-menu {
+  position: absolute; z-index: 10; left: 0; right: 0; top: calc(100% + 4px);
+  max-height: 14rem; overflow-y: auto; overscroll-behavior: contain;
+  background: white; border: 1px solid var(--ve-line); border-radius: 10px;
+  padding: 4px; display: grid; gap: 2px;
+  box-shadow: 0 10px 28px color-mix(in srgb, var(--ve-ink) 14%, transparent);
+}
+.ll-v5 .ve-dialog .ve-combo-menu button {
+  width: 100%; min-height: 34px; padding: 6px 10px; border: 0; border-radius: 6px;
+  justify-content: flex-start; text-align: left; font-size: 14px; line-height: 20px;
+  font-weight: 400; color: var(--ve-ink); background: transparent;
+}
+.ll-v5 .ve-dialog .ve-combo-menu button .category-icon { width: 16px; height: 16px; flex: none; }
+.ll-v5 .ve-combo-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ll-v5 .ve-dialog .ve-combo-menu button:is(:hover, .ve-combo-active) { background: var(--v5-wash); color: var(--ve-green); }
+.ll-v5 .ve-dialog .ve-combo-menu button[aria-selected="true"] { background: var(--ve-soft); color: var(--ve-green); font-weight: 600; }
+.ll-v5 .ve-dialog .ve-combo-menu button.ve-combo-custom {
+  color: var(--ve-green); font-weight: 500; border-top: 1px solid var(--ve-line); border-radius: 0 0 6px 6px;
+}
+.ll-v5 .ve-combo-empty { padding: 8px 10px; font-size: 13px; line-height: 18px; color: var(--ve-muted); }
 .ll-v5 .ve-dialog h2 { margin: 0; font-size: 20px; line-height: 28px; font-weight: 600; }
 .ll-v5 .ve-dialog header button.ve-link { color: var(--ve-muted); width: 40px; }
 .ll-v5 .ve-dialog pre { padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 12px; line-height: 16px; background: var(--v5-wash); }
@@ -169,7 +281,6 @@
 .ll-v5 .ve-dialog .ve-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
 .ll-v5 .ve-dialog .ve-wide { grid-column: 1 / -1; }
 .ll-v5 .ve-dialog .ve-account-select { grid-template-columns: minmax(0, 1fr); }
-.ll-v5 .ve-dialog .ve-grid:has([name=merchant]):not(:has([name=to_account_id])) .ve-account-select { grid-column: 1 / -1; }
 .ll-v5 .ve-dialog .ve-account-group { min-width: 0; }
 .ll-v5 .ve-dialog .ve-account-group legend { padding: 0; font-weight: 600; }
 .ll-v5 .ve-dialog .ve-account-group .ve-grid { margin-top: 0; row-gap: 0; }
@@ -346,6 +457,9 @@
   .ll-v5 .ve-pager button { padding: 8px; gap: 4px; flex: none; }
   .ll-v5 .ve-filters :is(input, select) { font-size: 16px; line-height: 24px; }
   .ll-v5 dialog.ve-dialog { padding: 16px; max-height: 92dvh; }
+  .ll-v5 .ve-dialog .ve-hero-fields { grid-template-columns: minmax(0, 1.5fr) minmax(6.5rem, 1fr); padding: 12px; gap: 8px; }
+  .ll-v5 .ve-dialog .ve-amount-wrap input { font-size: 20px; line-height: 28px; }
+  .ll-v5 .ve-dialog .ve-grid { grid-template-columns: 1fr; }
   .ll-v5 .ve-dialog .ve-actions .ve-primary { min-width: 0; }
   .ll-v5 .ve-dialog .ve-account-select { grid-column: 1 / -1; }
   .ll-v5 .ve-dialog .ve-split { padding: 12px; }

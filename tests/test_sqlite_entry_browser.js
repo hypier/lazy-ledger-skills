@@ -139,6 +139,7 @@ await click('记一笔');
 fill('amount', '3.17');
 fill('account_id', 'H');
 fill('note', 'same');
+fill('occurred_at', target.day + 'T12:00');
 await click('预览');
 await wait(() => button('与所列候选不同，另记'), 'duplicate');
 if (button('确认保存')) throw Error('unresolved duplicate');
@@ -313,7 +314,7 @@ const cashDay = new Date(Date.parse(target.day.slice(0, 7) + '-01') - 86400000).
 await click('记一笔');
 fill('amount', '7.99');
 fill('category', 'Deferred');
-const instant = cashDay + 'T18:23:04.123456+08:00';
+const instant = cashDay + 'T18:23';
 fill('occurred_at', instant);
 fill('note', 'before');
 fill('treatment', 'advanced');
@@ -346,8 +347,7 @@ if (find('dialog [name="recognized_on"]').value !== target.day) throw Error('Rec
 fill('member_id', 'M1');
 await save();
 await editUnique('edit', '7.99');
-await click('保留原时刻 · 点此修改');
-if (find('dialog [name="occurred_at"]').value !== instant) throw Error('Time precision lost');
+if (find('dialog [name="occurred_at"]').value !== instant) throw Error('Shanghai datetime lost: ' + find('dialog [name="occurred_at"]').value);
 fill('note', '');
 fill('account_id', '');
 fill('channel', 'offline');
