@@ -228,6 +228,21 @@ await save(false);
 
 await click('账户');
 await wait(() => find('#fa-balances'), 'accounts');
+const cards = await wait(() => find('.fa-with-family'), 'family balance including archived accounts');
+await document.fonts.ready;
+const figures = [...cards.querySelectorAll('.fa-money')];
+if (figures.length !== 6 || !find('.fa-summary-section').innerText.includes('已归档家庭账户')) throw Error(cards.innerText);
+for (const figure of figures) {
+  const range = document.createRange();
+  range.selectNodeContents(figure);
+  const bounds = figure.parentElement.getBoundingClientRect();
+  const lines = range.getClientRects();
+  if (lines.length !== 1 || lines[0].left < bounds.left - 1 || lines[0].right > bounds.right + 1)
+    throw Error('Wrapped or overflowing account amount ' + figure.textContent);
+}
+await click('隐藏金额');
+if (cards.outerHTML.includes('¥')) throw Error('Unmasked balance card');
+await click('显示金额');
 layout('accounts');
 await click('核对详情');
 if (!find('#fa-balances').innerText.includes('0.00') || !find('#fa-balances').innerText.includes('6.22') ||
@@ -251,18 +266,35 @@ await save();
 await click('统计');
 await wait(() => find('.ls-hero'), 'stats');
 layout('stats');
-await wait(() => find('.ls-plot'), 'daily chart');
-if (find('.ls-plot').querySelectorAll('svg path[stroke-width]').length !== 1 ||
-    find('select[aria-label="趋势指标"]').value !== 'expense' || !find('select[aria-label="趋势指标"] option[value="income"]') ||
-    !find('.ls-legend').innerText.includes('本月支出') ||
-    !button('查看Salary收入构成流水') || !button('查看Lunch支出构成流水')) throw Error('Expected income and expense on the date tab');
-find('select[aria-label="趋势指标"]').value = 'income';
-find('select[aria-label="趋势指标"]').dispatchEvent(new Event('change', { bubbles: true }));
-await wait(() => find('.ls-legend')?.innerText.includes('本月收入'), 'income trend');
-if (!find('.ls-trend[data-flow="income"]') || !find('.ls-plot')) throw Error('Income trend missing');
-find('select[aria-label="趋势指标"]').value = 'expense';
-find('select[aria-label="趋势指标"]').dispatchEvent(new Event('change', { bubbles: true }));
-await wait(() => find('.ls-legend')?.innerText.includes('本月支出'), 'expense trend');
+const daily = await wait(() => find('.ls-plot'), 'daily chart');
+const selectedFlow = () => find('[aria-label="趋势指标"] [aria-pressed=true]')?.textContent;
+if (selectedFlow() !== '支出' || !daily.querySelector('.vc-bar[data-active]') ||
+    daily.getAttribute('aria-valuemax') !== String(Number(target.day.slice(-2))) ||
+    !daily.getAttribute('aria-valuetext').includes('本月支出') ||
+    !button('查看Lunch支出构成流水') || button('查看Salary收入构成流水') ||
+    find('.ls-dayline select').value !== target.day || !button('查看' + target.day + '支出流水')) {
+  throw Error('Expected daily expenses, category and date drilldowns');
+}
+const trendBox = find('.ls-day-trend').getBoundingClientRect();
+const rankBox = find('.ls-ranking').getBoundingClientRect();
+if (innerWidth > 1000 ? rankBox.left < trendBox.right : rankBox.top < trendBox.bottom) throw Error('Daily panel layout');
+await click('曲线图');
+if (daily.querySelectorAll('svg path[stroke-width]').length !== 1 || daily.querySelector('.vc-bar')) throw Error('Daily curve');
+await click('收入');
+await wait(() => find('.ls-trend[data-flow="income"] .ls-plot'), 'income trend');
+if (selectedFlow() !== '收入' || !button('查看Salary收入构成流水') || button('查看Lunch支出构成流水') ||
+    !find('.ls-ranking').innerText.includes('不显示占比') || find('.ls-ribbon')) throw Error('Signed income breakdown');
+await click('支出');
+await wait(() => button('查看Lunch支出构成流水'), 'expense trend');
+await click('柱状图');
+if (!find('.ls-trend[data-flow="expense"] .vc-bar')) throw Error('Missing bars after curve');
+const budgetToggle = find('.ls-disclosure');
+if (find('.ls-disclosure[aria-expanded=true]') || !budgetToggle.innerText.includes('本月预算')) throw Error('Expected compact summaries');
+budgetToggle.click();
+await wait(() => button('设置预算') && find('.ls-budgets'), 'budget details');
+layout('stats budget');
+budgetToggle.click();
+await wait(() => !button('设置预算'), 'close budget');
 await click('按月份');
 const months = await wait(() => find('.mt-plot'), 'month selector');
 if (months.children.length !== 12 || !find('.mt-values').innerText.includes('-¥0.69')) throw Error('Monthly chart');
@@ -283,6 +315,43 @@ await click('按成员');
 await wait(() => find('[role="tabpanel"]:not([hidden]) .ls-pair'), 'members');
 const memberText = find('[role="tabpanel"]:not([hidden])').innerText;
 if (!['未分配', '未标注', '-¥0.70', '¥0.00'].every(t => memberText.includes(t))) throw Error(memberText);
+const statsTotals = find('.ls-hero').innerText;
+await click('查看月报');
+const monthlyPlot = await wait(() => find('.ls-month-comparison .mt-plot'), 'monthly report');
+const monthlyMembers = find('.ls-member-report');
+if (find('.ls-hero').innerText !== statsTotals || !find('.ls-trend[data-chart="curve"]') ||
+    find('.ls-dayline select').value !== target.day || document.querySelectorAll('.ls-daily button').length !== 3 ||
+    !find('.ls-ranking').innerText.includes('Lunch') || !find('.ls-budgets') ||
+    !find('.ls-dues').innerText.includes('预计合计') ||
+    !['未分配', '未标注', '-¥0.70', '¥0.00'].every(t => monthlyMembers.innerText.includes(t)) ||
+    [...monthlyMembers.tBodies[0].rows].some(row => row.querySelectorAll('button').length !== 4)) {
+  throw Error('Incomplete monthly report ' + find('.ls-stats').innerText);
+}
+// 3.17 + 3.19 + 3.17 in gross expenses against the 8.00 limit saved above.
+if (!['已用 119.1%', '超支 ¥1.53'].every(t => find('.ls-month-budget').innerText.includes(t))) {
+  throw Error('Wrong budget progress ' + find('.ls-month-budget').innerText);
+}
+layout('monthly report');
+await click('收入');
+await wait(() => find('.ls-ranking h2')?.textContent === '收入构成', 'monthly income composition');
+if (!find('.ls-ranking').innerText.includes('不显示占比') ||
+    !find('.ls-month-comparison .ls-ranking').innerText.includes('Lunch') ||
+    document.querySelectorAll('[aria-label="查看Salary收入构成流水"]').length !== 1) {
+  throw Error('Duplicate or misleading income breakdown');
+}
+monthlyPlot.children[10].click();
+await wait(() => find('.ls-month-comparison .ls-rank-row strong')?.textContent === '¥21.00', 'prior income');
+if (find('.ls-hero').innerText !== statsTotals) throw Error('Month comparison changed the report scope');
+await click('隐藏金额');
+await wait(() => find('.ls-private .ls-monthly'), 'hide monthly report');
+if (/¥|%|示例银行|未标注|未分配|预计合计/.test(find('.ls-stats').innerText) ||
+    find('.ls-ribbon, .ls-plot, .mt-plot, .ls-month-budget .vc-track, .ls-member-report [aria-description*="¥"]')) {
+  throw Error('Unmasked monthly report');
+}
+await click('显示金额');
+await click('查看统计');
+await wait(() => find('.ls-disclosure'), 'return to statistics');
+if (find('.ls-hero').innerText !== statsTotals) throw Error('Report month lost on return');
 await click('更多');
 await click('工作资金');
 await wait(() => find('.wf-hero'), 'work funds');
@@ -326,13 +395,16 @@ fill('recognized_on', target.day);
 fill('excluded_from_totals', '0');
 await save();
 await click('统计');
+const balanceToggle = await wait(() => [...document.querySelectorAll('.ls-disclosure')].find(b =>
+  b.innerText.includes('余额与还款')), 'balance summary');
+balanceToggle.click();
 const plan = await wait(() => find('.ls-dues'), 'repayment plan');
 if (!plan.innerText.includes('43.21') || !plan.innerText.includes('预计合计') ||
     !plan.innerText.includes('待确认') || plan.querySelectorAll('tbody tr').length < 3) throw Error(plan.innerText);
 layout('future payments');
 await click('隐藏金额');
 await wait(() => find('.ls-private .ls-dues'), 'hide plan');
-if (/43\.21|示例银行|预计合计/.test(plan.outerHTML)) throw Error('Unmasked plan');
+if (/43\.21|示例银行|预计合计|¥/.test(find('.ls-stats').outerHTML) || find('.ls-ribbon') || find('.ls-plot')) throw Error('Unmasked stats');
 await click('显示金额');
 await click('查看Deferred支出构成流水');
 const detail = await wait(() => find('.ve-table'), 'deferred expense');
@@ -381,5 +453,44 @@ missing.value = 'H';
 missing.dispatchEvent(new Event('change', { bubbles: true }));
 await click('补全此行并重新预览');
 await save(false);
+
+await click('统计');
+await wait(() => find('.ls-analysis'), 'stats after import');
+await click('退款');
+await wait(() => find('.ls-trend[data-flow="refund"] .vc-bar'), 'refund trend');
+const refundRow = find('.ls-ranking .ls-rank-row');
+if (selectedFlow() !== '退款' || !refundRow?.innerText.includes('¥45.00') ||
+    !find('.ls-dayline').innerText.includes('¥45.00')) throw Error('Refund totals include a work refund or repayment');
+refundRow.click();
+const refundTable = await wait(() => find('.ve-table'), 'category refund entries');
+if (refundTable.querySelectorAll('tbody tr').length !== 1 || !refundTable.innerText.includes('45.00')) {
+  throw Error('Refund category filter: ' + refundTable.innerText);
+}
+
+await click('统计');
+await click('上个月');
+const prior = cashDay.slice(0, 7);
+await wait(() => find('.ls-dayline select')?.value === prior + '-06', 'previous month peak');
+if (button('查看Day1支出构成流水') || !button('其他 1 类')?.innerText.includes('¥1.00')) throw Error('Collapsed category total');
+await click('其他 1 类');
+if (!button('查看Day1支出构成流水')) throw Error('Missing expanded category');
+await click('收起');
+const chart = find('.ls-plot');
+const fourth = chart.querySelectorAll('.vc-bar')[3].getBoundingClientRect();
+chart.focus();
+chart.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch',
+  clientX: fourth.left + fourth.width / 2 }));
+await tick();
+find('.ls-dayline select').focus();
+await tick();
+if (!button('查看' + prior + '-04支出流水')) throw Error('Leaving the chart lost the touched day');
+chart.focus();
+chart.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+await tick();
+find('.ls-dayline select').focus();
+await tick();
+await click('查看' + prior + '-05支出流水');
+const dayTable = await wait(() => find('.ve-table'), 'selected day entries');
+if (dayTable.querySelectorAll('tbody tr').length !== 1 || !dayTable.innerText.includes('Day5')) throw Error(dayTable.innerText);
 
 return 'WebKit ' + innerWidth + 'px, 15 confirmations';

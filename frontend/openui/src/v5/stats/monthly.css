@@ -1,0 +1,73 @@
+.ll-v5 .ls-stats .ls-monthly {
+  & > .ls-switch { margin: 0; padding: 12px 0; }
+  & .ls-month-budget {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px;
+    font-size: 14px; line-height: 20px; color: var(--ls-muted);
+  }
+  & .ls-month-budget svg { width: 20px; height: 20px; color: var(--ls-green); }
+  & .ls-month-budget strong { margin-left: -8px; font-size: 16px; line-height: 24px; color: var(--v5-ink); }
+  & .ls-month-budget .vc-track { width: 12rem; background: var(--ls-line); }
+  & .ls-month-budget span:last-child { white-space: nowrap; font-weight: 500; color: var(--v5-ink); }
+  & .ls-month-budget span.ls-over { color: var(--v5-expense); }
+
+  & > :is(.ls-section, .ls-balances, .ls-month-comparison) { border-top: 1px solid var(--ls-line); }
+  & .ls-day-trend .ls-legend { margin: 12px 0 0; }
+  & .ls-trend .ls-note, & .ls-balances > div > small, & .ls-dues > :is(p, small) {
+    font-size: 12px; line-height: 16px;
+  }
+  & .ls-dayline { column-gap: 12px; }
+  & .ls-daily { width: 100%; padding: 4px 0 8px; }
+  & .ls-daily button[data-flow] { display: block; }
+  & .ls-daily button:disabled strong { color: var(--v5-muted); text-decoration: none; }
+  & .ls-daily strong { margin: 0; }
+  & .v5-months h2 { display: flex; align-items: center; min-height: 40px; }
+  & .mt-values {
+    padding: 4px 16px; margin-bottom: 12px; background: var(--v5-wash); border-radius: 12px;
+  }
+  & .mt-values b { white-space: nowrap; }
+  & .ls-balances .ls-snapshot {
+    padding: 16px 24px; border-radius: 12px; background: var(--v5-wash);
+  }
+  & .ls-snapshot dd { white-space: nowrap; }
+  & .ls-repayments :is(th, td) { padding-block: 8px; }
+
+  @container (max-width: 952px) {
+    & .ls-month-budget .vc-track { width: 8rem; }
+  }
+  @container (max-width: 690px) {
+    & .ls-month-budget { column-gap: 8px; flex: 1; }
+    & .ls-month-budget svg, & .ls-month-budget .vc-track { display: none; }
+    & .ls-month-budget strong { margin-left: 0; font-size: 14px; line-height: 20px; }
+    & .ls-legend > *, & .ls-daily small, & .ls-month-budget { font-size: 12px; line-height: 16px; }
+    & .ls-switch { padding: 4px 0; }
+    & .ls-balances .ls-snapshot { padding: 12px; }
+    & .ls-repayments :is(th, td) { padding-block: 4px; }
+    & .mt-values { padding-inline: 12px; }
+  }
+}
+
+@media print {
+  .ll-v5:has(.ls-monthly) {
+    print-color-adjust: exact;
+    & .v5-header, & .v5-title button, & .ls-switch .ls-link, & .ls-day-trend .ls-dayline .ls-link,
+    & .ls-actions, & .mt-controls, & .ls-section .ls-link, & .ls-metrics strong svg, & .vc-tip,
+    & .ls-link svg, & .mt-values svg, & .ls-net svg, & .ls-dayline svg, & .v5-months p > span { display: none; }
+    & .v5-title { padding-block: 0 12px; }
+    & .v5-title h1 { background: none; color: var(--v5-ink); }
+    & .ls-compact { grid-template-columns: minmax(min-content, 1fr) 2fr; padding: 16px; }
+    & .ls-compact .ls-metrics strong { font-size: 16px; line-height: 24px; }
+    & .ls-monthly > *, & .ls-day-trend, & .v5-months, & .ls-rank-row, & tr, & .ls-pair, & .ls-dues {
+      break-inside: avoid;
+    }
+    & .ls-monthly > * { padding-block: 8px; }
+    & .ls-monthly .ls-analysis {
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+      gap: 24px;
+    }
+    & .ls-monthly .ls-day-trend .ls-plot, & .ls-monthly .mt-plot { height: 8rem; }
+    & .ls-monthly .ls-rank-row { min-height: 40px; }
+    & .ls-monthly .ls-head, & .ls-monthly .v5-months h2 { min-height: 32px; }
+    & .ls-monthly .mt-values { margin-bottom: 0; }
+    & .ls-monthly .ls-pair { padding-block: 4px; }
+  }
+}

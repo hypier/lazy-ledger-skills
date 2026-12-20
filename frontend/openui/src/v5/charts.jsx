@@ -67,15 +67,16 @@ export function ChartTypeToggle({ value, onChange }) {
 
 export function TrendChart({
   series, size, flow = 'expense', chartType = 'curve', money,
-  onHoverDay, onOpen, animationKey, className = '', chartClassName = '',
+  selectedDay, hoveredDay, onHoverDay, onOpen, animationKey, className = '', chartClassName = '',
   ariaLabel = '每日趋势，左右键查看日期，回车查看流水，Tab 选择明细', peakMode = 'primary',
 }) {
-  const [point, setPoint] = useState(null);
+  const [localPoint, setPoint] = useState(null);
+  const point = hoveredDay === undefined ? localPoint : hoveredDay;
   const isBar = chartType === 'bar';
   const hasPrior = series.length > 1;
   const primary = series[0];
   const allValues = series.flatMap(line => line.values);
-  const { step, count, grid, y, zero } = niceScale(allValues, 5);
+  const { step, count, grid, y, zero } = niceScale(allValues, selectedDay == null ? 5 : 4);
   const x = i => isBar ? (i + .5) * 100 / Math.max(size, 1) : (size <= 1 ? 0 : i * 100 / (size - 1));
   const slotWidth = 100 / Math.max(size, 1);
   const ticks = tickIndices(size);
@@ -99,8 +100,9 @@ export function TrendChart({
     return { top: Math.min(vy, zero) + '%', height: Math.abs(vy - zero) + '%' };
   };
 
-  const selected = point ?? peakDay;
-  const visibleAtSelected = series.filter(line => line.values[selected] != null);
+  const selected = point ?? selectedDay ?? peakDay;
+  const visibleAtSelected = series.filter(line => line.values[selected] != null &&
+    (!line.recorded || line.recorded.has(selected)));
   const strongest = visibleAtSelected.length
     ? visibleAtSelected.reduce((a, b) => Math.abs(b.values[selected]) > Math.abs(a.values[selected]) ? b : a)
     : null;
@@ -108,17 +110,17 @@ export function TrendChart({
     ? (selected + 1) + '日 ' + visibleAtSelected.map(line => line.label + ' ' + money(line.values[selected])).join('，')
     : (selected + 1) + '日 暂无记录';
 
-  function updatePoint(next) {
-    setPoint(next);
-    onHoverDay?.(next);
+  function updatePoint(next, keep = false) {
+    if (hoveredDay === undefined) setPoint(next);
+    onHoverDay?.(next, keep);
   }
-  function show(i) {
-    updatePoint(Math.min(size - 1, Math.max(0, i)));
+  function show(i, keep) {
+    updatePoint(Math.min(size - 1, Math.max(0, i)), keep);
   }
   function move(event) {
     const box = event.currentTarget.getBoundingClientRect();
     const ratio = (event.clientX - box.left) / box.width;
-    show(isBar ? Math.floor(ratio * size) : Math.round(ratio * (size - 1)));
+    show(isBar ? Math.floor(ratio * size) : Math.round(ratio * (size - 1)), event.pointerType === 'touch');
   }
   function scrubClick(event) {
     if (event.nativeEvent.pointerType === 'touch' || !visibleAtSelected.length) return;
@@ -135,7 +137,7 @@ export function TrendChart({
     }[event.key];
     if (next != null) {
       event.preventDefault();
-      show(next);
+      show(next, true);
     } else if (event.key === 'Escape') {
       updatePoint(null);
     } else if (event.key === 'Enter' || event.key === ' ') {
@@ -147,8 +149,11 @@ export function TrendChart({
   const plotClasses = ['vc-plot', 'vc-plot-scrub', isBar && 'vc-plot-bar', hasPrior && 'vc-has-prior', className]
     .filter(Boolean).join(' ');
   const peakLeft = 'clamp(80px,' + x(peakDay) + '%,100% - 80px)';
+  // A report can keep a dated peak annotation while another day is selected.
+  const datedPeak = peakMode === 'dated';
   const peakText = peakMode === 'all'
     ? (peakDay + 1) + '日 ' + peakLine.label + ' ' + money(peakValue)
+    : !datedPeak && selectedDay != null && peakValue > 0 ? '最高 ' + money(peakValue)
     : (peakDay + 1) + '日 ' + money(peakValue);
 
   return <div className={'vc-chart ' + chartClassName} onBlur={event => {
@@ -157,7 +162,7 @@ export function TrendChart({
     <div className={plotClasses} data-flow={flow} role="slider" tabIndex={0}
       aria-label={ariaLabel} aria-valuemin={1} aria-valuemax={size} aria-valuenow={selected + 1}
       aria-valuetext={caption} onPointerMove={move} onPointerDown={move} onClick={scrubClick}
-      onFocus={() => updatePoint(point ?? peakDay)} onKeyDown={keyDown}>
+      onFocus={() => updatePoint(selected)} onKeyDown={keyDown}>
       {grid.map(value => <span key={value} className={value === 0 ? 'vc-guide vc-zero' : 'vc-guide'} aria-hidden="true"
         style={{ top: y(value) + '%' }}>
         <span>{formatTick(value, count * step)}</span>
@@ -182,7 +187,7 @@ export function TrendChart({
             className={index ? 'vc-bar vc-bar-prior' : 'vc-bar'}
             data-negative={amount < 0 || undefined}
             data-zero={amount === 0 || undefined}
-            data-active={point != null && selected === i || undefined}
+            data-active={(point != null || selectedDay != null) && selected === i || undefined}
             style={{
               '--vc-i': Math.min(i, 31),
               left: index ? `calc(${x(i)}% - 1px)` : hasPrior ? `calc(${x(i)}% + 1px)` : x(i) + '%',
@@ -191,22 +196,23 @@ export function TrendChart({
             }} />;
         }))}
       </React.Fragment> : series.map((line, i) => {
-        const day = point ?? line.values.length - 1;
-        return line.values[day] != null && <i key={line.id + '-' + animationKey}
+        const day = point ?? selectedDay ?? line.values.length - 1;
+        return line.values[day] != null && (!line.recorded || line.recorded.has(day)) && <i key={line.id + '-' + animationKey}
           className={i ? 'vc-dot vc-prior' : 'vc-dot'}
           style={{ left: x(day) + '%', top: y(line.values[day]) + '%' }} />;
       })}
-      {point == null && peakValue !== 0 ? <span key={'peak-' + animationKey}
+      {point == null && (datedPeak || selected === peakDay) && peakValue !== 0 ? <span key={'peak-' + animationKey}
         className={peakLine === primary ? 'vc-peak' : 'vc-peak vc-prior'}
-        aria-hidden="true" data-negative={isBar && peakValue < 0 || undefined}
-        style={{ left: peakLeft, top: y(peakValue) + '%' }}>{peakText}</span> :
+        aria-hidden="true" data-negative={selectedDay == null && isBar && peakValue < 0 || undefined}
+        style={{ left: peakLeft, top: selectedDay != null && peakValue < 0 ? 0 : y(peakValue) + '%' }}>{peakText}</span> :
         point != null && <span className="vc-cursor" style={{ left: x(selected) + '%' }} />}
-      {ticks.map(i => <span key={i} className="vc-day" style={{ left: x(i) + '%' }} aria-hidden="true">{i + 1}日</span>)}
+      {ticks.map(i => <span key={i} className="vc-day" data-active={selectedDay != null && selected === i || undefined}
+        style={{ left: x(i) + '%' }} aria-hidden="true">{i + 1}日</span>)}
     </div>
     {point != null && <div className="vc-tip" style={x(selected) > 50 ? { left: 0 } : { right: 0 }}>
       <strong>{selected + 1}日</strong>
       {visibleAtSelected.length ? visibleAtSelected.map(line => <button key={line.id} type="button" onClick={() => onOpen?.(line, selected)}>
-        {line.label} {money(line.values[selected])}<Icon name="next" />
+        <span>{line.label} <span className="vc-amount">{money(line.values[selected])}</span></span><Icon name="next" />
       </button>) : <small>暂无记录</small>}
     </div>}
   </div>;

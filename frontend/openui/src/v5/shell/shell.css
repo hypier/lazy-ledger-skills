@@ -19,12 +19,12 @@ body:has(.ll-v5 dialog[open]) { overflow: hidden; }
   --v5-wash: #f5f8fb;
   --v5-soft: #eaf8f3;
   --v5-income: var(--v5-blue);
-  --v5-expense: #ae4d0a;
+  --v5-expense: #b94a4e;
   --v5-refund: #7644b5;
   --v5-blue-bar: #6a8eff;
-  --v5-spent: color-mix(in srgb, var(--category-orange) 60%, var(--v5-expense));
+  --v5-spent: color-mix(in srgb, var(--category-pink) 42%, var(--v5-expense));
   --v5-elapsed: #8ea8ca;
-  --v5-peach: #ffeedc;
+  --v5-peach: #fbe9ea;
   --v5-lilac: #f2ebff;
   --category-blue: #748fff;
   --category-mint: #49b398;
@@ -58,7 +58,7 @@ body:has(.ll-v5 dialog[open]) { overflow: hidden; }
 .ll-v5 button:enabled:active { scale: .98; }
 .ll-v5 :focus-visible, .ll-v5 .v5-picker label:focus-within { outline: 2px solid var(--v5-blue); outline-offset: 2px; }
 .ll-v5 [data-flow="income"] { --flow: var(--v5-income); --flow-bg: #dbe9ff; }
-.ll-v5 [data-flow="expense"] { --flow: var(--v5-expense); --flow-bg: #ffe9d6; }
+.ll-v5 [data-flow="expense"] { --flow: var(--v5-expense); --flow-bg: #f9e3e5; }
 .ll-v5 [data-flow="refund"] { --flow: var(--v5-refund); --flow-bg: #eee2ff; }
 .ll-v5 .category-icon { stroke: color-mix(in srgb, currentColor 64%, var(--v5-ink)); }
 .ll-v5 main.v5-wrap:focus { outline: none; }
@@ -179,6 +179,7 @@ body:has(.ll-v5 dialog[open]) { overflow: hidden; }
 .ll-v5 .v5-flows button:last-child { flex-grow: .65; }
 .ll-v5 :is(.v5-assets,.v5-flows) button > span { display: flex; align-items: center; gap: 8px; color: var(--v5-secondary); min-height: 24px; }
 .ll-v5 :is(.v5-assets,.v5-flows) b { font-size: 20px; line-height: 28px; letter-spacing: -.025em; }
+.ll-v5 .v5-assets button:first-child b, .ll-v5 .v5-flows button[data-flow="expense"] b { color: var(--v5-expense); }
 .ll-v5 .v5-coin { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--flow-bg); color: var(--flow); }
 .ll-v5 .v5-coin svg { width: 16px; height: 16px; }
 .ll-v5 .v5-panel button:enabled:hover { color: var(--v5-green); background-color: transparent; }

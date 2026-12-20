@@ -3,7 +3,7 @@ import { monthlyTrend, incomeForMonth } from '../../workbench-view.mjs';
 import { Icon } from '../icons.jsx';
 import { ChartTypeToggle, MonthlyBarChart } from '../charts.jsx';
 import { Loading } from '../loading.jsx';
-import { CategoryShare } from './dimensions.jsx';
+import { CategoryRanking, CategoryShare } from './dimensions.jsx';
 import { ReportContext, metrics, useRead } from './shared.jsx';
 import './months.css';
 
@@ -37,7 +37,7 @@ function MonthBars({ rows, money, drill, selection, select, hint }) {
           <i className={'mt-' + key} />{labels[key]} <b>{money(active[key])}</b><Icon name="next" />
         </button>)}
     </div>
-    <p>{hint || ('悬停查看各月收支退款结余，点击月份查看收入分类。' + (mode === 'net' ? '结余为收入加退款再减支出。' : '退款单列，不冲减支出。'))}</p>
+    <p>{hint || <><span>点选月份查看收入分类。</span>{mode === 'net' ? '结余为收入加退款再减支出。' : '退款单列，不冲减支出。'}</>}</p>
   </>;
 }
 
@@ -54,19 +54,20 @@ function ReadMonths({ data, refresh, ...props }) {
   return <MonthBars rows={state.result} {...props} />;
 }
 
-function IncomeCategories({ data, month, money, hidden, drill, refresh }) {
+function IncomeCategories({ data, month, refresh, ...props }) {
   const state = useRead(signal => incomeForMonth(data, month, signal));
   if (state.error) return <p className="v5-status" role="alert">收入分类未能更新。
     <button type="button" onClick={state.error.code === 'stale_revision' ? refresh : state.retry}>重新载入</button>
   </p>;
   if (!state.result) return <Loading>正在读取收入分类…</Loading>;
-  return <IncomeList report={state.result} {...{ money, hidden, drill }} />;
+  return <MonthCategories report={state.result} {...props} />;
 }
 
-function IncomeList({ report, money, hidden, drill }) {
+function MonthCategories({ report, money, hidden, drill, monthly, basis = 'income' }) {
   const open = filters => drill(filters, report.month);
+  const List = monthly ? CategoryRanking : CategoryShare;
   return <ReportContext.Provider value={{ report, money, hidden, open }}>
-    <CategoryShare basis="income" title={monthName(report.month) + '收入分类'} />
+    <List basis={basis} title={monthName(report.month) + metrics[basis] + '分类'} />
   </ReportContext.Provider>;
 }
 
@@ -83,16 +84,20 @@ export function MonthTrendSection({ data, money, hidden, drill, refresh, onSelec
   </section>;
 }
 
-export function MonthInsights({ data, money, hidden, drill, refresh }) {
+export function MonthInsights({ data, money, hidden, drill, refresh, monthly, dailyBasis }) {
   const [selection, select] = useState(data.month);
   const month = hidden ? data.month : selection;
-  return <div className="ls-columns ls-trends">
-    <section className="v5-months" aria-label="每月趋势">
-      <h2>每月趋势</h2>
+  const heading = monthly ? '近 12 个月趋势' : '每月趋势';
+  const list = { money, hidden, drill, monthly };
+  // When income is already in the daily view, use this month's second list for expenses.
+  const basis = dailyBasis === 'income' ? 'expense' : 'income';
+  return <div className={monthly ? 'ls-analysis ls-month-comparison' : 'ls-columns ls-trends'}>
+    <section className="v5-months" aria-label={heading}>
+      <h2>{heading}</h2>
       {hidden ? <p className="mt-no-data"><Icon name="hidden" />金额和趋势图已隐藏</p> :
         <ReadMonths {...{ data, money, drill, refresh, selection, select }} />}
     </section>
-    {month === data.month ? <IncomeList report={data.monthly_report} {...{ money, hidden, drill }} /> :
-      <IncomeCategories key={month} {...{ data, month, money, hidden, drill, refresh }} />}
+    {month === data.month ? <MonthCategories report={data.monthly_report} basis={basis} {...list} /> :
+      <IncomeCategories key={month} {...{ data, month, refresh }} {...list} />}
   </div>;
 }

@@ -1,0 +1,25 @@
+.ll-v5 .ls-stats .ls-member-report {
+  & tbody th { font-weight: 600; }
+  & td { padding-block: 4px; }
+  & button {
+    width: 100%; border-radius: 8px; white-space: nowrap;
+    color: var(--flow, var(--ls-green)); font-weight: 600;
+  }
+  & button:hover:enabled { background: var(--v5-wash); color: var(--flow, var(--ls-green)); }
+
+  @container (max-width: 690px) {
+    &, & tbody { display: block; }
+    & thead { display: none; }
+    & tr {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 12px; padding: 12px 0;
+    }
+    & tr + tr { border-top: 1px solid var(--ls-line); }
+    & tbody th { grid-column: 1 / -1; }
+    & tbody :is(th, td) { padding: 0; border: 0; text-align: left; }
+    & button::before {
+      content: attr(data-label); display: block; color: var(--ls-muted);
+      font-size: 12px; line-height: 16px; font-weight: 400;
+    }
+  }
+}

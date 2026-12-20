@@ -1,0 +1,56 @@
+.ll-v5 .ls-stats .ls-ranking {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+
+  & .ls-head, & .ls-note { margin: 0; }
+  & .ls-link { color: var(--ls-green); }
+  & .ls-ribbon {
+    display: flex; height: 12px; gap: 4px; margin-top: 4px;
+    overflow: hidden; border-radius: 8px;
+  }
+  /* Fixed gaps must not crowd out the amounts in a long category list. */
+  & .ls-ribbon:has(:nth-child(n + 7)) { gap: 0; }
+  & .ls-rank-list {
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr) max-content max-content 16px;
+    column-gap: 12px;
+  }
+  & .ls-rank-row {
+    display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center;
+    min-height: 48px; border-radius: 8px; font-weight: 500;
+  }
+  & .ls-rank-row:hover { background: var(--v5-wash); }
+  & .ls-rank-row > svg { width: 16px; height: 16px; color: var(--v5-dim); }
+  & .ls-rank-icon {
+    display: grid; place-items: center; height: 32px; border-radius: 8px;
+    color: color-mix(in srgb, var(--tone) 64%, var(--v5-ink));
+    background: color-mix(in srgb, var(--tone) 14%, white);
+  }
+  & .ls-rank-icon svg { width: 20px; height: 20px; }
+  & .ls-rank-label { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 12px; }
+  & .ls-rank-row[aria-expanded] .ls-rank-label { color: var(--ls-muted); font-size: 14px; line-height: 20px; }
+  & .ls-rank-row small { font-weight: 400; white-space: nowrap; }
+  & .ls-rank-row > small { margin-right: 12px; }
+  & .ls-rank-row > small, & .ls-rank-row strong { text-align: right; white-space: nowrap; }
+
+  @container (max-width: 28rem) {
+    & .ls-rank-list { column-gap: 8px; }
+    & .ls-rank-row > small { margin-right: 4px; }
+    & .ls-rank-row { font-size: 14px; line-height: 20px; }
+    & .ls-rank-row small { font-size: 12px; line-height: 16px; }
+    & .ls-rank-label { column-gap: 8px; }
+  }
+  @container (max-width: 22rem) {
+    & .ls-rank-list { grid-template-columns: 32px minmax(0, 1fr) max-content max-content; }
+    & .ls-rank-row > svg { display: none; }
+  }
+}
+
+@media (max-width: 640px) {
+  .ll-v5 .ls-stats .ls-ranking {
+    gap: 8px;
+    & .ls-ribbon { height: 8px; gap: 2px; }
+  }
+}

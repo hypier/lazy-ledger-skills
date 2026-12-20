@@ -112,7 +112,7 @@ export function ComboField({
       {categoryIcons && current && <span className="ve-combo-prefix" aria-hidden="true"><CategoryIcon category={current} /></span>}
       <input ref={inputRef} type="text" name={name} role="combobox" aria-autocomplete="list"
         aria-expanded={open && interactive} aria-controls={listId}
-        className={categoryIcons && current ? 've-has-prefix' : undefined}
+        className={[categoryIcons && current && 've-has-prefix', interactive && current && 've-has-value'].filter(Boolean).join(' ') || undefined}
         value={current} placeholder={placeholder} required={required} readOnly={readOnly} disabled={disabled}
         onFocus={() => { if (interactive && list.length) { setOpen(true); setQueryMode(false); } }}
         onChange={event => {

@@ -22,10 +22,55 @@ export function WorkFunds(props) {
   return <FinancePage key={props.month} {...props} funds />;
 }
 
+function formatScopeKey(raw, accountMap) {
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (Array.isArray(parsed) && Array.isArray(parsed[1])) {
+      const names = parsed[1].map(id => accountMap.get(id)?.name || id);
+      return names.length > 1 ? names.join('、') + '（合核）' : names[0] || String(raw);
+    }
+  } catch {}
+  return String(raw ?? '—');
+}
+
+function ObservationHistory({ data, amountText }) {
+  const rows = data.observations || [];
+  if (!rows.length) return null;
+  const accountMap = new Map(data.accounts.map(a => [a.id, a]));
+  return <details className="fa-history-panel">
+    <summary>
+      <span>核对记录与合核范围</span>
+      <span className="fa-count-pill">{rows.length} 条</span>
+    </summary>
+    <div className="fa-history-scroll">
+      <table className="fa-history-table" aria-label="核对记录">
+        <thead><tr>
+          <th scope="col">核对日期</th>
+          <th scope="col">核对范围</th>
+          <th scope="col">确认余额</th>
+          <th scope="col">当日账面</th>
+          <th scope="col">差额</th>
+        </tr></thead>
+        <tbody>
+          {rows.map((o, i) => <tr key={i}>
+            <td>{o.observed_on}</td>
+            <td>{formatScopeKey(o.scope_key, accountMap)}</td>
+            <td>{amountText(o.cents / 100)}</td>
+            <td>{amountText(o.balance / 100)}</td>
+            <td className={o.difference ? 'fa-diff-nonzero' : 'fa-diff-zero'}>{amountText(o.difference / 100)}</td>
+          </tr>)}
+        </tbody>
+      </table>
+    </div>
+  </details>;
+}
+
 function FinancePage({ accounts, funds, month, filters, navigate, privateMode, hidePrivacyToggle = false,
-  onPrivacyChange, refreshKey, open }) {
+  onPrivacyChange, refreshKey, open, onChanged }) {
   const [reload, setReload] = useState(0);
   const [view, setView] = useState({});
+  const [savedNotice, setSavedNotice] = useState(null);
+  const [plannerSource, setPlannerSource] = useState(null);
   const retry = () => setReload(value => value + 1);
   const current = view.reload === reload && view.refreshKey === refreshKey;
   const data = current && view.data;
@@ -64,7 +109,10 @@ function FinancePage({ accounts, funds, month, filters, navigate, privateMode, h
   const amountText = value => privateMode ? '••••••' : money(value, data.currency);
   const controls = {
     data, privateMode, navigate,
-    amount: value => <span className="fa-money">{amountText(value)}</span>,
+    amount: value => {
+      const text = amountText(value);
+      return <span className={text.length > 15 ? 'fa-money fa-long' : 'fa-money'}>{text}</span>;
+    },
     privacy: !hidePrivacyToggle && <button className="fa-eye" type="button" aria-label={privateMode ? '显示金额' : '隐藏金额'}
       onClick={() => onPrivacyChange(!privateMode)}><Icon name={privateMode ? 'hidden' : 'eye'} /></button>,
     editor: !privateMode && <button className="fa-action" type="button" onClick={() => openEditor()}>
@@ -86,32 +134,15 @@ function FinancePage({ accounts, funds, month, filters, navigate, privateMode, h
         </div>}
       </> : accounts ? <>
         <AccountBalances key={accountId} accountId={accountId} {...controls}
+          editAccount={row => open('account', row, data)}
           editArchived={row => open('account', row, data)}
+          addAccount={() => open('account', undefined, data)}
+          addMember={() => open('settings', null, data)}
           reconcile={() => open('reconcile', null, data)}
           assets={view.assets} assetError={view.assetError} retry={retry} />
-        {!privateMode && <section aria-label="账户管理">
-          <div className="fa-line">
-            <h2>账户管理</h2>
-            <div className="fa-inline">
-              <button type="button" onClick={() => navigate('work_funds')}>工作资金</button>
-              <button type="button" onClick={() => open('settings', null, data)}>设置成员</button>
-              <button type="button" className="fa-action" onClick={() => open('account', undefined, data)}>
-                <Icon name="plus" />新增账户
-              </button>
-            </div>
-          </div>
-          {data.account_balance_groups.filter(g => g.accounts.length).map(group =>
-            <div className="fa-management" key={group.id} role="group" aria-label={group.label}>
-              <h3 className="fa-management-group">{group.label}</h3>
-              {group.accounts.map(a => <div key={a.id} className="fa-line fa-managed-account">
-                <span>{a.name}<small>{a.id} · {a.owner_id || '持有人未确认'}</small></span>
-                <button type="button" onClick={() => open('account', a, data)}><Icon name="edit" />编辑账户</button>
-              </div>)}
-            </div>)}
-          <details><summary>核对记录与合核范围</summary>
-            {data.observations.map((o, i) => <p key={i}>{o.observed_on} · {o.scope_key} · 确认 {amountText(o.cents / 100)} · 当日账面 {amountText(o.balance / 100)} · 差额 {amountText(o.difference / 100)}</p>)}
-          </details>
-        </section>}
-      </> : <BudgetProgress {...controls} amountText={amountText} edit={openEditor} />}
+        {!privateMode && <ObservationHistory data={data} amountText={amountText} />}
+      </> : <BudgetProgress {...controls} amountText={amountText} edit={openEditor}
+        savedNotice={savedNotice} setSavedNotice={setSavedNotice}
+        plannerSource={plannerSource} setPlannerSource={setPlannerSource} onChanged={onChanged} />}
   </div>;
 }

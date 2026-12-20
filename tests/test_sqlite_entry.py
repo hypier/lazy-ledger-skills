@@ -1,6 +1,6 @@
 """CLI, browser and local HTTP integration against synthetic WAL databases."""
 from contextlib import closing, redirect_stderr, redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from io import BytesIO, StringIO
@@ -433,7 +433,9 @@ class Entry(unittest.TestCase):
 
     def browser_case(self, runner, width, script):
         self.seed("loan", "account", dict(id="sample_installment_loan", type="credit",
-                  name="示例银行分期借款（用于检查窄屏账户选择器）", opening_confirmed=True))
+                  name="示例银行分期借款（用于检查窄屏账户选择器）", opening_confirmed=True, opening_cents=-1234567890))
+        self.seed("archived", "account", dict(id="old_bank", type="bank", name="已归档储蓄卡",
+                  archived=True, opening_confirmed=True, opening_cents=12345678))
         self.seed("categories", "settings", dict(categories={"Lunch": "Food"},
                   display={"loan_account_ids": ["sample_installment_loan"],
                            "repayment_estimates": {"as_of": self.today, "items": [
@@ -451,6 +453,12 @@ class Entry(unittest.TestCase):
             allocations=[dict(kind="deduct", part="cut", cents=70, member_id="M1")]))
         self.seed("target", "record", dict(ITEM, occurred_at=self.today + "T12:00:00+08:00",
                                            date_only=False, merchant="target", category="Lunch"))
+        # Distinct dates and categories for chart selection, with no net change to the account.
+        prior = (datetime.fromisoformat(self.today).replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+        self.seed("daily", "record", *[
+            dict(ITEM, account_id="K", occurred_at=f"{prior}-{i:02d}", amount=f"{i}.00", category=f"Day{i}")
+            for i in range(1, 7)
+        ], dict(ITEM, account_id="K", occurred_at=prior + "-07", amount="21.00", kind="income"))
         rev = self.revision()
         subprocess.run([str(runner), self.origin + "/app", str(width), str(script)], check=True, timeout=40)
         with closing(db.connect(self.db, readonly=True)) as conn:

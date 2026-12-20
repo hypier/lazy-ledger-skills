@@ -113,7 +113,46 @@
   }
   & .ls-coin svg { width: 16px; height: 16px; }
   & .ls-pair[data-flow] strong, & .ls-daily button:enabled strong { color: var(--flow, var(--ls-green)); }
-  & .ls-switch { margin: 24px 0 0; }
+  & .ls-metrics button[data-flow="expense"] strong { color: var(--v5-expense); }
+  & .ls-compact { align-items: center; gap: 32px; }
+  & .ls-compact .ls-net { font-size: 16px; line-height: 24px; }
+  & .ls-net button {
+    display: inline-flex; gap: 4px; align-items: center; min-height: 24px;
+    font-weight: 500; border-radius: 4px;
+  }
+  & .ls-net button svg { color: var(--ls-muted); }
+  & .ls-compact .ls-net strong { margin-bottom: 0; white-space: nowrap; }
+  & .ls-net strong span { font-size: 24px; line-height: 1; margin-right: 4px; }
+  & .ls-net strong.ls-long span { font-size: inherit; }
+  & .ls-net > small { margin-top: 8px; }
+  & .ls-compact .ls-metrics { justify-content: space-between; padding-inline: 32px; }
+  & .ls-compact .ls-metrics button {
+    flex: 0 0 auto; min-width: max-content; border-radius: 8px;
+  }
+  & .ls-compact .ls-metrics button:hover strong { text-decoration: underline; text-underline-offset: 4px; }
+  & .ls-compact .ls-metrics button > span { gap: 8px; }
+  & .ls-compact .ls-metrics small { font-weight: 400; }
+  & .ls-compact .ls-metrics strong { display: flex; align-items: center; gap: 8px; margin: 8px 0 0; letter-spacing: -.025em; }
+  & .ls-metrics strong svg { width: 16px; height: 16px; color: var(--v5-dim); }
+
+  & .ls-switch { margin: 16px 0 0; border-bottom: 1px solid var(--ls-line); }
+  & .ls-switch .ls-link { color: var(--ls-green); }
+  & .ls-switch .ls-link svg:first-child { width: 20px; height: 20px; margin-right: 4px; }
+  & .ls-dimensions { display: flex; gap: 32px; }
+  & .ls-dimensions button { position: relative; padding: 16px 4px; color: var(--ls-muted); font-weight: 500; }
+  & .ls-dimensions button[aria-selected="true"] { color: var(--ls-green); font-weight: 600; }
+  & .ls-dimensions button[aria-selected="true"]::after {
+    content: ''; position: absolute; inset: auto 0 0; height: 4px; border-radius: 4px; background: currentColor;
+  }
+  & .ls-analysis {
+    display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+    gap: 64px; padding: 24px 0;
+  }
+  & .ls-analysis h2 { letter-spacing: -.025em; }
+  & .ls-empty {
+    display: flex; justify-content: center; align-items: center; gap: 8px; padding: 48px 0;
+    color: var(--ls-muted); font-size: 14px; line-height: 20px;
+  }
   & .ls-tabs { display: flex; gap: 8px; }
   & .ls-tabs button { border-radius: 8px; padding: 8px 16px; color: var(--ls-muted); font-size: 14px; line-height: 20px; font-weight: 500; }
   & .ls-tabs button:hover { background: var(--v5-wash); }
@@ -211,6 +250,7 @@
   & .ls-snapshot div { flex: 1 0 auto; max-width: 100%; }
   & .ls-snapshot dt { color: var(--ls-muted); font-size: 14px; line-height: 20px; }
   & .ls-snapshot dd { margin: 4px 0 0; font-size: 20px; line-height: 28px; font-weight: 600; }
+  & .ls-snapshot div:nth-child(2) dd { color: var(--v5-expense); }
   & .ls-repayments :is(th, td) { padding-block: 4px; }
   & .ls-repayments .ls-link { text-align: left; }
   & .ls-repayments small { display: block; font-weight: 400; white-space: normal; }
@@ -232,6 +272,28 @@
   & .ls-budgets { display: grid; grid-template-columns: minmax(6em, 1fr) 2fr 1fr auto; gap: 0 24px; }
   & .ls-budgets .ls-pair { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; column-gap: inherit; }
   & .ls-budgets .ls-value { white-space: normal; }
+  & .ls-budgets .ls-value span { white-space: nowrap; }
+  & .ls-supplements {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px;
+  }
+  & .ls-supplements > div { grid-column: 1 / -1; }
+  & .ls-disclosure {
+    grid-row: 1; display: flex; gap: 12px; align-items: center;
+    padding: 16px 24px; border-radius: 12px; background: var(--v5-wash);
+  }
+  & .ls-disclosure:is(:hover, [aria-expanded="true"]) { background: var(--ls-soft); color: var(--ls-green); }
+  & .ls-disclosure svg:first-child { width: 24px; height: 24px; color: var(--ls-green); }
+  & .ls-disclosure span {
+    margin-left: auto; font-size: 14px; line-height: 20px; font-weight: 500;
+    color: var(--v5-secondary); white-space: nowrap;
+  }
+  & .ls-disclosure svg:last-child {
+    width: 16px; height: 16px; color: var(--ls-muted); transition: transform .5s var(--v5-curve);
+  }
+  & .ls-disclosure[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
+  @media (prefers-reduced-motion: reduce) {
+    & .ls-disclosure svg:last-child { transition: none; }
+  }
   & details { margin-top: 12px; }
   & summary { padding: 8px 0; cursor: pointer; color: var(--ls-green); }
   & .ls-records { list-style: none; }
@@ -264,15 +326,31 @@
 
   @container (min-width: 1040px) {
     & .ls-net strong:not(.ls-long) { font-size: 48px; line-height: 1; }
+    & .ls-net strong:not(.ls-long) span { font-size: 36px; }
+    & .ls-compact .ls-net strong.ls-long { font-size: 36px; line-height: 40px; }
+    & .ls-compact .ls-net strong.ls-long span { font-size: 24px; }
+  }
+  @container (max-width: 1152px) {
+    & .ls-compact .ls-metrics { padding: 0; }
+    & .ls-analysis { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 32px; }
+  }
+  @container (max-width: 952px) {
+    & .ls-analysis { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+    & .ls-compact { gap: 16px; padding: 24px; }
+    & .ls-supplements { column-gap: 12px; }
+    & .ls-disclosure { padding: 16px; gap: 8px; }
+    & .ls-metrics strong { font-size: 20px; line-height: 28px; }
   }
   @container (max-width: 850px) {
     & .ls-columns { grid-template-columns: 1fr; }
     & .ls-hero { grid-template-columns: 1fr; gap: 16px; }
     & .ls-net strong { font-size: 30px; line-height: 36px; }
-    & .ls-metrics strong { font-size: 20px; line-height: 28px; }
     & .ls-budgets { grid-template-columns: minmax(6em, 1fr) 1fr auto auto; gap: 0 16px; }
   }
   @container (max-width: 690px) {
+    & .ls-supplements { grid-template-columns: minmax(0, 1fr); }
+    & .ls-disclosure { grid-row: auto; }
+    & .ls-disclosure:not(:first-child) { margin-top: 12px; }
     & .ls-dues thead { display: none; }
     & .ls-dues table, & .ls-dues tbody { display: block; }
     & .ls-dues tr {
@@ -335,11 +413,28 @@
     & .ls-budgets .ls-pair > :last-child { grid-column: 3; grid-row: 1; }
     & .ls-budgets .ls-value { grid-column: 2; grid-row: 1; }
   }
+  @container (max-width: 608px) {
+    & .ls-compact { padding: 16px; }
+    & .ls-compact .ls-net { font-size: 14px; line-height: 20px; }
+    & .ls-compact .ls-net strong, & .ls-compact .ls-metrics strong { margin-top: 4px; }
+    & .ls-net strong span { margin-right: 2px; }
+    & .ls-compact small { font-size: 12px; line-height: 16px; }
+    & .ls-net > div small { margin-left: auto; }
+    & .ls-compact .ls-metrics button > span { gap: 4px; }
+    & .ls-compact .ls-coin { width: 16px; height: 16px; background: none; }
+    & .ls-metrics strong svg, & .ls-switch .ls-link svg:first-child, & .ls-switch .ls-link span span { display: none; }
+    & .ls-switch { margin-top: 8px; gap: 8px; }
+    & .ls-dimensions { gap: 16px; }
+    & .ls-dimensions button { font-size: 14px; line-height: 20px; padding: 12px 0; }
+    & .ls-dimensions button[aria-selected="true"]::after { height: 2px; }
+    & .ls-analysis { padding: 16px 0; gap: 16px; }
+    & .ls-disclosure { font-size: 14px; line-height: 20px; }
+    & .ls-disclosure svg:first-child { width: 20px; height: 20px; }
+  }
   @container (max-width: 540px) {
     & .ls-hero { padding: 16px; }
     & .ls-metrics, & .ls-daily, & .ls-neutral { gap: 8px; font-size: 14px; line-height: 20px; }
     & .ls-metrics strong, & .ls-neutral strong, & .ls-daily strong, & .ls-snapshot dd { font-size: 16px; line-height: 24px; }
-    & .ls-switch { margin-top: 16px; gap: 8px; }
     & .ls-tabs { gap: 4px; }
     & .ls-tabs button { padding: 8px; }
     & .ls-section, & .ls-balances { padding: 16px 0 24px; }
@@ -366,8 +461,11 @@
     & .ls-net strong.ls-long { font-size: 18px; line-height: 28px; }
   }
   @container (max-width: 22rem) {
-    & .ls-switch .ls-tabs button { padding-inline: 4px; }
-    & .ls-switch > .ls-link svg { display: none; }
+    & .ls-compact { padding: 12px; }
+    & .ls-compact .ls-coin { display: none; }
+    & .ls-dimensions { gap: 12px; }
+    & .ls-disclosure { padding-inline: 12px; gap: 4px; }
+    & .ls-disclosure span { font-size: 12px; line-height: 16px; }
   }
   @container (max-width: 320px) {
     & .ls-budgets .ls-link svg { display: none; }

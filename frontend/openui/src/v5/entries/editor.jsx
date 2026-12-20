@@ -124,9 +124,9 @@ function Receipt({ receipt, payload, accounts, onDecision, busy }) {
     })}
     <ConfigChanges changes={receipt.config_changes} />
     <ul className="ve-review">{rows?.map((r, i) => <li key={i}>
-      <div><strong>{r.merchant || r.note || r.name || r.category || titles[payload.action]}</strong>
+      <div><strong>{payload.action === 'budget' ? (r.category || '总支出预算') : (r.merchant || r.note || r.name || r.category || titles[payload.action])}</strong>
         {r.category && (r.merchant || r.note) && <small>分类 · {r.category}</small>}
-        <small>{r.occurred_at || r.day} {r.id} {r.account_id} {r.to_account_id}</small>
+        <small>{payload.action === 'budget' ? (r.month || '每月模板') : <>{r.occurred_at || r.day} {r.id} {r.account_id} {r.to_account_id}</>}</small>
         {r.work_source && <small>工作来源 · {r.work_source}</small>}
         {r.day && r.kind !== 'transfer' && !r.account_id && ['record', 'edit', 'import'].includes(payload.action) &&
           <small className="ve-alert">未指定账户，这笔流水不计入账户余额。</small>}
@@ -208,29 +208,36 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode, load
   }
   return <dialog className="ve-dialog" aria-label={title} ref={dialog}
     onCancel={e => busy ? e.preventDefault() : onClose()}>
-    <header>
+    <header className="ve-dialog-head">
       <div className="ve-dialog-title">
         <h2>{title}</h2>
-        {row?.id && <span className="ve-tx-chip" title="流水编号">{row.id}</span>}
+        {row?.id && <span className="ve-tx-chip" title={row.id}>{row.id}</span>}
       </div>
-      <button type="button" disabled={busy} aria-label="关闭" className="ve-link" onClick={onClose}><Icon name="close" /></button>
-    </header>
-    {privateMode ? <p>请先显示金额再核对操作。</p> : <>
-      {error && <p className="ve-alert" role="alert">{error}</p>}
-      {!trial && edit.action === 'edit' && <div className="ve-mode-bar">
-        <label>操作
+      {!trial && edit.action === 'edit' && (
+        <label className="ve-mode-select">
+          <span>操作</span>
           <select value={action} disabled={busy} onChange={e => choose(e.target.value)}>
             {['edit', 'split', 'link', 'delete'].map(k => <option key={k} value={k}>{titles[k]}</option>)}
             <optgroup label="高级"><option value="settle">{titles.settle}</option></optgroup>
           </select>
         </label>
-      </div>}
+      )}
+      <button type="button" disabled={busy} aria-label="关闭" className="ve-link ve-dialog-close" onClick={onClose}>
+        <Icon name="close" />
+      </button>
+    </header>
+    {privateMode ? <p>请先显示金额再核对操作。</p> : <>
+      {error && <p className="ve-alert" role="alert">{error}</p>}
       <form onSubmit={preview} autoComplete="off" hidden={!!trial}>
         <fieldset disabled={busy || !!trial} className="ve-grid">
           <Fields key={action} {...{ action, data, row, month, target: edit.target, suggestions }} />
         </fieldset>
-        <div className="ve-actions"><button type="submit" disabled={busy} className="ve-primary">
-          {busy ? '正在试算…' : '预览'}</button></div>
+        <div className="ve-actions">
+          <button type="button" disabled={busy} onClick={onClose}>取消</button>
+          <button type="submit" disabled={busy} className="ve-primary">
+            {busy ? '正在试算…' : '预览'}
+          </button>
+        </div>
       </form>
       {trial && <>
         <div className={saved ? 've-success' : 've-preview'} role="status">

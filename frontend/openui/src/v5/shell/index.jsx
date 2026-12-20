@@ -303,8 +303,8 @@ export function Shell({ page, title, month, singleMonth, filters, navigate, onMo
       <div className="v5-title v5-line">
         <div><h1>{title || pages[normalizeRoute(page)][1]}</h1>
           {page !== 'overview' && <Privacy privateMode={privateMode} onPrivacyChange={onPrivacyChange} />}</div>
-        <MonthPicker page={page} all={all} month={month === 'all' ? singleMonth : month}
-          onMonthChange={chooseMonth} months={months ?? knownMonths} />
+        {page !== 'accounts' && <MonthPicker page={page} all={all} month={month === 'all' ? singleMonth : month}
+          onMonthChange={chooseMonth} months={months ?? knownMonths} />}
       </div>
       <ShellContext.Provider key={reload} value={{ data, reload, onRefresh, setKnownMonths }}>{children}</ShellContext.Provider>
     </main>

@@ -37,6 +37,7 @@
   & .mt-values button:hover { color: var(--v5-green); }
   & .mt-values i { width: 8px; height: 8px; border-radius: 2px; }
   & .mt-values b { font-weight: 600; overflow-wrap: anywhere; }
+  & .mt-values button:has(i.mt-expense) b { color: var(--v5-expense); }
   & .mt-values svg { width: 16px; height: 16px; }
   & p { color: var(--v5-muted); font-size: 12px; line-height: 16px; }
   & .mt-no-data { display: flex; gap: 8px; align-items: center; justify-content: center; min-height: 14rem; font-size: 14px; line-height: 20px; }

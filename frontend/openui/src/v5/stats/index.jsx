@@ -1,11 +1,14 @@
 import React, { useId, useState } from 'react';
+import { Info } from '@phosphor-icons/react';
 import * as api from '../../workbench-api.mjs';
 import { CategoryIcon } from '../../category-icons.jsx';
 import { HorizontalBar } from '../charts.jsx';
 import { ReportContext, useReport, useRead, amount, metrics, Icon, Status, Section } from './shared.jsx';
-import { Daily, Categories } from './dimensions.jsx';
+import { Daily, DailyAnalysis, Categories } from './dimensions.jsx';
 import './stats.css';
 import { MonthInsights } from './months.jsx';
+import { MemberReport } from './member-report.jsx';
+import './monthly.css';
 
 function Members() {
   const { data, money, open, hidden } = useReport();
@@ -25,9 +28,9 @@ function Members() {
   </>;
 }
 
-function Months() {
-  const { data, money, hidden, open, refresh } = useReport();
-  return <MonthInsights {...{ data, money, hidden, refresh }} drill={open} />;
+function Months({ dailyBasis }) {
+  const { data, money, hidden, open, refresh, monthly } = useReport();
+  return <MonthInsights {...{ data, money, hidden, refresh, monthly, dailyBasis }} drill={open} />;
 }
 
 const dimensions = [
@@ -36,8 +39,9 @@ const dimensions = [
 
 function ReportLink({ monthly = false }) {
   const { report, navigate } = useReport();
-  return <button type="button" className="ls-link" onClick={() => navigate(monthly ? 'stats' : 'monthly', { month: report.month })}>
-    <Icon name={monthly ? 'chart' : 'report'} />{monthly ? '查看统计' : '查看月报'}<Icon name="next" />
+  return <button type="button" className="ls-link" aria-label={monthly ? '查看统计' : '查看月报'}
+    onClick={() => navigate(monthly ? 'stats' : 'monthly', { month: report.month })}>
+    <Icon name={monthly ? 'chart' : 'report'} /><span><span>查看</span>{monthly ? '统计' : '月报'}</span><Icon name="next" />
   </button>;
 }
 
@@ -55,7 +59,7 @@ function Board({ active, setActive }) {
   }
   return <>
     <div className="ls-head ls-switch">
-      <div role="tablist" aria-label="统计维度" className="ls-tabs" onKeyDown={keyboard}>
+      <div role="tablist" aria-label="统计维度" className="ls-dimensions" onKeyDown={keyboard}>
         {dimensions.map(([key, title]) => <button type="button" role="tab" id={id + key} key={key}
           aria-controls={id + '-panel-' + key} aria-selected={key === active}
           tabIndex={key === active ? 0 : -1} onClick={() => setActive(key)}>{title}</button>)}
@@ -71,23 +75,33 @@ function Board({ active, setActive }) {
 
 function Totals() {
   const { report, open, money } = useReport();
+  const [explain, setExplain] = useState(false);
   const { last_recorded: last, totals, count } = report;
-  const net = money(totals.net);
+  const totalFor = basis => money(count === 0 ? null : totals[basis]);
+  const net = totalFor('net');
+  const digits = net.search(/\d/);
   const counts = Object.fromEntries(report.by_type.map(row => [row.id, row.count]));
   return <section aria-label="本人账户本月收支摘要">
-    <div className="ls-hero">
+    <div className="ls-hero ls-compact">
       <div className="ls-net">
-        <div>本月个人结余{count != null && <small>已记录 {count} 笔{last && ' · 至 ' + Number(last.slice(8)) + ' 日'}</small>}</div>
-        <strong className={net.length > 14 ? 'ls-long' : undefined}>{net}</strong>
-        <small>本人账户收入 ＋ 退款 − 支出</small></div>
+        <div>
+          <button type="button" aria-label="本月结余计算方式" aria-expanded={explain}
+            onClick={() => setExplain(!explain)}>本月结余<Info size={16} aria-hidden="true" /></button>
+          {count != null && <small>共 {count} 笔{last && ' · 至 ' + Number(last.slice(8)) + ' 日'}</small>}
+        </div>
+        <strong className={net.length > 14 ? 'ls-long' : undefined}>
+          {digits > 0 ? <><span>{net.slice(0, digits)}</span>{net.slice(digits)}</> : net}
+        </strong>
+        {explain && <small>本人账户收入 ＋ 退款 − 支出</small>}
+      </div>
       <div className="ls-metrics">{Object.entries(metrics).map(([basis, label]) =>
         <button type="button" key={basis} data-flow={basis} onClick={() => open({ basis })} aria-label={'查看本月' + label + '流水'}
-          aria-description={money(totals[basis]) + ' · ' + (counts[basis] ?? '—') + ' 笔'}>
-          <span><i className={'ls-coin ls-' + basis}><Icon name={basis} /></i>{label}</span>
-          <strong>{money(totals[basis])}</strong><small>{counts[basis] ?? '—'} 笔</small>
+          aria-description={totalFor(basis) + ' · ' + (counts[basis] ?? '—') + ' 笔'}>
+          <span><i className={'ls-coin ls-' + basis}><Icon name={basis} /></i>{label}
+            <small>· {counts[basis] ?? '—'} 笔</small></span>
+          <strong>{totalFor(basis)}<Icon name="next" /></strong>
         </button>)}</div>
     </div>
-    {count === 0 && <p className="ls-note">该月本人账户没有已记录的收支。空白月份不能视为零消费。</p>}
   </section>;
 }
 
@@ -138,13 +152,13 @@ function DueAmount({ statement }) {
   </>;
 }
 
-function BalancesAndRepayments({ monthly }) {
+function BalancesAndRepayments() {
   const { data, report, money, hidden, open } = useReport();
   const { assets, repayments = [] } = data;
-  if (!assets) return monthly ? <ReportLink monthly /> : null;
+  if (!assets) return null;
   const totals = assets.personal_totals;
   return <section className="ls-balances" aria-label="当前余额与还款">
-    <div className="ls-head"><h2>{repayments.length ? '当前余额与还款' : '当前余额'}</h2>{monthly && <ReportLink monthly />}</div>
+    <div className="ls-head"><h2>{repayments.length ? '当前余额与还款' : '当前余额'}</h2></div>
     <dl className="ls-snapshot">
       <div><dt>当前现金</dt><dd>{money(assets.cash_balance)}</dd></div>
       <div><dt>当前欠款</dt><dd>{money(totals?.liabilities)}</dd></div>
@@ -186,26 +200,83 @@ function Budget() {
         <span>{!hidden && row.pct != null && <HorizontalBar value={row.pct} max={100}
           tone={row.over ? 'exceeded' : 'used'} hidden={hidden} index={idx} role="progressbar"
           ariaLabel={(row.category || '总支出') + '预算使用率'} valueText={row.pct + '%'} />}</span>
-        <span className="ls-value">{money(row.spent)} / {money(row.limit)}</span>
+        <span className="ls-value"><span>{money(row.spent)}</span> / <span>{money(row.limit)}</span></span>
         <span className="ls-link">编辑<Icon name="next" /></span>
       </button>)}
     </div>
   </Section>;
 }
 
+function useBudgetSummary() {
+  const { data, money, hidden } = useReport();
+  const total = data.budgets.find(row => !row.category || row.category === '本月总额');
+  let budget = '未设置总预算';
+  if (hidden) budget = money(null);
+  else if (total) budget = total.over ? '超支 ' + money(-total.remaining) : '剩余 ' + money(total.remaining);
+  return { budget, total: hidden ? null : total };
+}
+
+function MonthlyReport() {
+  const { data, report } = useReport();
+  const [basis, setBasis] = useState('expense');
+  const { budget, total } = useBudgetSummary();
+  return <div className="ls-monthly">
+    <div className="ls-head ls-switch">
+      <div className="ls-month-budget">
+        <Icon name="budget" />
+        <strong>本月预算</strong>
+        {total?.pct != null && <>
+          <HorizontalBar value={total.pct} tone={total.over ? 'exceeded' : 'used'} />
+          <span>已用 {total.pct}%</span>
+        </>}
+        <span className={total?.over ? 'ls-over' : undefined}>{budget}</span>
+      </div>
+      <ReportLink monthly />
+    </div>
+    <DailyAnalysis basis={basis} setBasis={setBasis} />
+    <Months dailyBasis={basis} />
+    {(report.count > 0 || Object.keys(data.members).length > 0) && <MemberReport />}
+    <Budget />
+    <BalancesAndRepayments />
+  </div>;
+}
+
+function Supplements() {
+  const { data, money } = useReport();
+  const [opened, setOpened] = useState(null);
+  const id = useId();
+  const { budget } = useBudgetSummary();
+  const hasDebtAccounts = data.repayments.length > 0;
+  const balance = hasDebtAccounts ? '当前欠款 ' + money(data.assets.personal_totals?.liabilities)
+    : '当前现金 ' + money(data.assets.cash_balance);
+  function panel(key, title, summary, content) {
+    const expanded = opened === key;
+    return <>
+      <button type="button" className="ls-disclosure" aria-expanded={expanded} aria-controls={id + key}
+        onClick={() => setOpened(expanded ? null : key)}>
+        <Icon name={key} /><strong>{title}</strong><span>{summary}</span><Icon name="down" />
+      </button>
+      <div id={id + key} hidden={!expanded}>{expanded && content}</div>
+    </>;
+  }
+  return <div className="ls-supplements">
+    {panel('budget', '本月预算', budget, <Budget />)}
+    {panel('wallet', hasDebtAccounts ? '余额与还款' : '当前余额', balance, <BalancesAndRepayments />)}
+  </div>;
+}
+
 function Report({ data, monthly, navigate, privateMode: hidden, refresh, active, setActive }) {
   const summary = useRead(signal => api.projection('summary', data, signal));
   const report = data.monthly_report;
-  const value = { data, report, summary, navigate, hidden, refresh,
+  const value = { data, report, summary, navigate, hidden, refresh, monthly,
     open: (filters = {}, month = report.month) => navigate('entries', { month, filters }),
     money: value => amount(value, data.currency, hidden) };
 
   return <ReportContext.Provider value={value}>
     <Totals />
-    {!monthly && <Board {...{ active, setActive }} />}
-    <BalancesAndRepayments monthly={monthly} />
-    {monthly && <><Daily /><Months /><Members /></>}
-    <Budget />
+    {monthly ? <MonthlyReport /> : <>
+      <Board {...{ active, setActive }} /><Supplements />
+    </>}
   </ReportContext.Provider>;
 }
 

@@ -141,9 +141,9 @@
 .ll-v5 dialog.ve-dialog {
   box-sizing: border-box;
   margin: auto;
-  padding: 24px;
+  padding: 22px 24px 24px;
   background: white;
-  width: min(36rem, 94vw);
+  width: min(38rem, 94vw);
   max-width: 94vw;
   max-height: 88dvh;
   border: 0;
@@ -152,57 +152,117 @@
   box-shadow: 0 16px 48px color-mix(in srgb, var(--ve-ink) 16%, transparent);
 }
 .ll-v5 .ve-dialog::backdrop { background: color-mix(in srgb, var(--v5-ink) 24%, transparent); backdrop-filter: blur(4px); }
-.ll-v5 .ve-dialog header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
-.ll-v5 .ve-dialog-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.ll-v5 .ve-dialog header.ve-dialog-head,
+.ll-v5 .ve-dialog header {
+  display: flex; align-items: center; gap: 10px;
+  padding-bottom: 14px; margin-bottom: 16px; border-bottom: 1px solid var(--ve-line);
+}
+.ll-v5 .ve-dialog-title { display: flex; align-items: center; gap: 8px; min-width: 0; margin-right: auto; }
 .ll-v5 .ve-tx-chip {
+  max-width: 11rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: 12px; line-height: 18px; color: var(--ve-muted);
   background: var(--v5-wash); padding: 2px 8px; border-radius: 999px;
   font-variant-numeric: tabular-nums;
 }
-.ll-v5 .ve-mode-bar {
-  display: flex; align-items: center; justify-content: space-between;
-  margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--ve-line);
+.ll-v5 .ve-dialog .ve-mode-select {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  font-size: 13px; line-height: 20px; color: var(--ve-muted); font-weight: 500;
 }
-.ll-v5 .ve-mode-bar label {
-  display: inline-flex; align-items: center; gap: 8px;
-  color: var(--ve-muted); font-size: 13px; line-height: 20px; font-weight: 500;
+.ll-v5 .ve-dialog .ve-mode-select select {
+  width: auto; height: 34px; min-height: 34px; padding: 4px 30px 4px 10px;
+  font-size: 13px; line-height: 20px; font-weight: 500;
+  background-color: var(--v5-wash); border-radius: 8px;
 }
-.ll-v5 .ve-mode-bar select { width: auto; min-height: 34px; padding: 4px 10px; font-size: 14px; line-height: 20px; }
+.ll-v5 .ve-dialog h2 { margin: 0; flex: none; font-size: 20px; line-height: 28px; font-weight: 600; }
+.ll-v5 .ve-dialog header button.ve-link,
+.ll-v5 .ve-dialog header button.ve-dialog-close {
+  flex: none; width: 34px; height: 34px; min-height: 34px; padding: 0; color: var(--ve-muted);
+}
+.ll-v5 .ve-dialog pre { padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 12px; line-height: 16px; background: var(--v5-wash); }
+.ll-v5 .ve-dialog :is(input, select, textarea) { color: var(--ve-ink); font-size: 14px; line-height: 20px; }
+.ll-v5 .ve-dialog :is(input:where(:not([type="checkbox"], [type="radio"], [type="file"], [type="hidden"])), select) {
+  height: 40px; min-height: 40px; padding: 8px 12px; font-size: 14px; line-height: 20px;
+}
+.ll-v5 .ve-dialog select {
+  appearance: none; -webkit-appearance: none; padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%235d6678' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 10px center; background-size: 14px 14px;
+}
+.ll-v5 .ve-dialog :is(input, select, textarea):focus {
+  outline: none; border-color: var(--ve-green);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ve-green) 14%, transparent);
+}
+.ll-v5 .ve-dialog input[readonly] { background: var(--v5-wash); color: var(--ve-muted); }
+.ll-v5 .ve-dialog input[inputmode=decimal] { font-weight: 600; }
+.ll-v5 .ve-dialog textarea { resize: vertical; }
+.ll-v5 .ve-dialog button { max-width: 100%; white-space: normal; }
+.ll-v5 .ve-dialog .ve-actions .ve-primary { min-width: 7.5rem; }
+.ll-v5 .ve-dialog label { align-content: start; gap: 6px; font-size: 13px; line-height: 20px; color: var(--v5-secondary); font-weight: 500; }
+.ll-v5 .ve-dialog fieldset { padding: 0; border: 0; margin: 0; }
+.ll-v5 .ve-dialog .ve-quick + fieldset { margin-top: 8px; }
+.ll-v5 .ve-dialog .ve-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 14px 12px; margin-top: 0; }
+.ll-v5 .ve-dialog .ve-wide { grid-column: 1 / -1; }
+.ll-v5 .ve-dialog .ve-row { display: grid; align-items: start; gap: 12px; }
+.ll-v5 .ve-dialog .ve-row-content { grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); }
+.ll-v5 .ve-dialog .ve-row-meta { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+.ll-v5 .ve-dialog .ve-row-transfer { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.ll-v5 .ve-dialog .ve-row-transfer-meta { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
+.ll-v5 .ve-dialog .ve-row-note-pair { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
+.ll-v5 .ve-dialog .ve-row-sec-split { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+.ll-v5 .ve-dialog .ve-row-sec-channel { grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.75fr); }
+.ll-v5 .ve-dialog .ve-row-sec-ref { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
+.ll-v5 .ve-dialog .ve-row-sec-edit { grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.7fr) minmax(0, 1.25fr); }
+.ll-v5 .ve-dialog .ve-treatment-block { display: grid; gap: 6px; }
+
+.ll-v5 .ve-dialog .ve-hero-fields[data-flow="transfer"] { --flow: var(--v5-green); --flow-bg: var(--v5-soft); }
 .ll-v5 .ve-dialog .ve-hero-fields {
-  display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(8.5rem, 1fr); gap: 12px;
-  padding: 14px 16px; border-radius: 12px;
-  background: var(--v5-wash); border: 1px solid var(--ve-line);
+  display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(8.25rem, 1fr); align-items: end; gap: 12px;
+  padding: 14px 16px; border-radius: 14px;
+  background: color-mix(in srgb, var(--flow-bg, var(--v5-soft)) 42%, var(--v5-wash));
+  border: 1px solid color-mix(in srgb, var(--flow, var(--ve-green)) 16%, var(--ve-line));
 }
-.ll-v5 .ve-dialog .ve-amount-field { gap: 6px; }
+.ll-v5 .ve-dialog .ve-amount-field,
+.ll-v5 .ve-dialog .ve-kind-field { gap: 6px; }
 .ll-v5 .ve-dialog .ve-amount-wrap { position: relative; display: flex; align-items: center; }
 .ll-v5 .ve-dialog .ve-currency {
   position: absolute; left: 12px; pointer-events: none;
   font-size: 20px; line-height: 1; font-weight: 600; color: var(--flow, var(--ve-muted));
 }
 .ll-v5 .ve-dialog .ve-amount-wrap input {
-  padding-left: 32px; height: 48px; min-height: 48px;
-  font-size: 24px; line-height: 32px; font-weight: 700; letter-spacing: -.02em;
-  color: var(--flow, var(--ve-ink)); border-color: color-mix(in srgb, var(--ve-line) 90%, var(--flow, var(--ve-ink)));
+  height: 48px; min-height: 48px; padding: 8px 12px 8px 34px; border-radius: 10px;
+  font-size: 26px; line-height: 32px; font-weight: 700; letter-spacing: -.02em;
+  color: var(--flow, var(--ve-ink));
+  border-color: color-mix(in srgb, var(--flow, var(--ve-ink)) 22%, var(--ve-line));
 }
-.ll-v5 .ve-dialog .ve-kind-field { gap: 6px; }
+.ll-v5 .ve-dialog .ve-amount-wrap input:focus {
+  border-color: var(--flow, var(--ve-green));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--flow, var(--ve-green)) 16%, transparent);
+}
 .ll-v5 .ve-dialog .ve-kind-field select {
-  height: 48px; min-height: 48px; font-weight: 600;
-  color: var(--flow, var(--ve-ink)); background: white;
+  height: 48px; min-height: 48px; border-radius: 10px;
+  font-size: 15px; line-height: 22px; font-weight: 600;
+  color: var(--flow, var(--ve-ink)); background-color: white;
 }
-.ll-v5 .ve-dialog .ve-label-row { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.ll-v5 .ve-dialog .ve-tz-badge {
+.ll-v5 .ve-dialog .ve-label-row {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 20px; flex-wrap: nowrap; white-space: nowrap;
+}
+.ll-v5 .ve-dialog .ve-tz-badge,
+.ll-v5 .ve-dialog .ve-meta-badge {
   font-style: normal; font-size: 11px; line-height: 16px; font-weight: 500;
-  color: var(--ve-green); background: var(--ve-soft);
-  padding: 1px 6px; border-radius: 999px;
+  padding: 1px 6px; border-radius: 999px; flex: none;
 }
-.ll-v5 .ve-dialog .ve-datetime-field input { font-size: 14px; line-height: 20px; }
-.ll-v5 .ve-dialog .ve-field-hint { margin-top: 2px; font-size: 12px; line-height: 16px; color: var(--ve-muted); }
-.ll-v5 .ve-dialog .ve-note-field input { background: color-mix(in srgb, var(--v5-wash) 45%, white); font-size: 14px; line-height: 20px; }
-.ll-v5 .ve-dialog .ve-minor-field { color: var(--ve-muted); }
-.ll-v5 .ve-dialog .ve-minor-field input { font-size: 14px; line-height: 20px; }
+.ll-v5 .ve-dialog .ve-tz-badge { color: var(--ve-green); background: var(--ve-soft); }
+.ll-v5 .ve-dialog .ve-meta-badge { color: var(--ve-muted); background: var(--v5-wash); }
+.ll-v5 .ve-dialog .ve-field-hint { margin-top: 0; font-size: 12px; line-height: 16px; color: var(--ve-muted); }
+.ll-v5 .ve-dialog .ve-note-field,
+.ll-v5 .ve-dialog .ve-minor-field { color: var(--ve-muted); font-weight: 400; }
+.ll-v5 .ve-dialog .ve-note-field input,
+.ll-v5 .ve-dialog .ve-minor-field input {
+  background: white; border-color: color-mix(in srgb, var(--ve-line) 88%, transparent);
+}
 .ll-v5 .ve-dialog details.ve-more-options {
-  margin-top: 4px; padding-top: 8px;
-  border-top: 1px dashed var(--ve-line);
+  margin-top: 2px; padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--ve-line) 75%, transparent);
 }
 .ll-v5 .ve-dialog details.ve-more-options summary {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -218,16 +278,20 @@
   background: var(--ve-soft); padding: 1px 6px; border-radius: 6px;
 }
 .ll-v5 .ve-dialog .ve-secondary-grid {
-  padding: 12px; margin-top: 4px; border-radius: 10px;
-  background: color-mix(in srgb, var(--v5-wash) 65%, white);
+  display: grid; gap: 10px; padding: 12px 14px; margin-top: 6px; border-radius: 10px;
+  background: var(--v5-wash);
 }
-.ll-v5 .ve-dialog .ve-secondary-grid label { font-size: 13px; line-height: 18px; color: var(--ve-muted); }
-.ll-v5 .ve-dialog .ve-secondary-grid :is(input, select) { font-size: 14px; line-height: 20px; min-height: 36px; padding: 6px 10px; }
-/* Searchable combobox */
-.ll-v5 .ve-combo-label { display: grid; gap: 4px; }
+.ll-v5 .ve-dialog .ve-secondary-grid label { font-size: 12px; line-height: 18px; color: var(--ve-muted); gap: 4px; }
+.ll-v5 .ve-dialog .ve-secondary-grid :is(input:where(:not([type="checkbox"], [type="hidden"])), select) {
+  height: 36px; min-height: 36px; padding: 6px 10px; font-size: 13px; line-height: 18px;
+}
+.ll-v5 .ve-dialog .ve-secondary-grid select { padding-right: 30px; }
+/* Searchable combobox (placed after .ve-secondary-grid to win padding specificity) */
+.ll-v5 .ve-combo-label { display: grid; gap: 6px; }
 .ll-v5 .ve-combo { position: relative; display: block; width: 100%; }
-.ll-v5 .ve-combo input { padding-right: 52px; text-overflow: ellipsis; }
-.ll-v5 .ve-combo input.ve-has-prefix { padding-left: 34px; }
+.ll-v5 .ve-dialog .ve-combo input:not([readonly]) { padding-right: 34px; text-overflow: ellipsis; }
+.ll-v5 .ve-dialog .ve-combo input.ve-has-value:not([readonly]) { padding-right: 56px; }
+.ll-v5 .ve-dialog .ve-combo input.ve-has-prefix { padding-left: 34px; }
 .ll-v5 .ve-combo-prefix {
   position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
   display: inline-flex; pointer-events: none;
@@ -265,21 +329,6 @@
   color: var(--ve-green); font-weight: 500; border-top: 1px solid var(--ve-line); border-radius: 0 0 6px 6px;
 }
 .ll-v5 .ve-combo-empty { padding: 8px 10px; font-size: 13px; line-height: 18px; color: var(--ve-muted); }
-.ll-v5 .ve-dialog h2 { margin: 0; font-size: 20px; line-height: 28px; font-weight: 600; }
-.ll-v5 .ve-dialog header button.ve-link { color: var(--ve-muted); width: 40px; }
-.ll-v5 .ve-dialog pre { padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 12px; line-height: 16px; background: var(--v5-wash); }
-.ll-v5 .ve-dialog :is(input, select, textarea) { color: var(--ve-ink); font-size: 16px; line-height: 24px; }
-.ll-v5 .ve-dialog input[readonly] { background: var(--v5-wash); color: var(--ve-muted); }
-.ll-v5 .ve-dialog input[inputmode=decimal] { font-weight: 600; }
-.ll-v5 .ve-dialog textarea { resize: vertical; }
-.ll-v5 .ve-dialog button { max-width: 100%; white-space: normal; }
-.ll-v5 .ve-dialog .ve-actions button:only-child { flex: 1; }
-.ll-v5 .ve-dialog .ve-actions .ve-primary { min-width: 8rem; }
-.ll-v5 .ve-dialog label { color: var(--v5-secondary); font-weight: 500; }
-.ll-v5 .ve-dialog fieldset { padding: 0; border: 0; margin: 0; }
-.ll-v5 .ve-dialog .ve-quick + fieldset { margin-top: 8px; }
-.ll-v5 .ve-dialog .ve-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
-.ll-v5 .ve-dialog .ve-wide { grid-column: 1 / -1; }
 .ll-v5 .ve-dialog .ve-account-select { grid-template-columns: minmax(0, 1fr); }
 .ll-v5 .ve-dialog .ve-account-group { min-width: 0; }
 .ll-v5 .ve-dialog .ve-account-group legend { padding: 0; font-weight: 600; }
@@ -287,10 +336,12 @@
 .ll-v5 .ve-dialog .ve-account-group .ve-answer { padding-block: 4px; }
 .ll-v5 .ve-dialog .ve-actions {
   display: flex;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
   justify-content: flex-end;
-  margin-top: 24px;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--ve-line);
 }
 .ll-v5 .ve-dialog button.ve-remove { color: #ac3026; margin-right: auto; border: 0; }
 .ll-v5 .ve-dialog button.ve-danger { background: #b3322c; color: white; border: none; }
@@ -457,10 +508,31 @@
   .ll-v5 .ve-pager button { padding: 8px; gap: 4px; flex: none; }
   .ll-v5 .ve-filters :is(input, select) { font-size: 16px; line-height: 24px; }
   .ll-v5 dialog.ve-dialog { padding: 16px; max-height: 92dvh; }
-  .ll-v5 .ve-dialog .ve-hero-fields { grid-template-columns: minmax(0, 1.5fr) minmax(6.5rem, 1fr); padding: 12px; gap: 8px; }
-  .ll-v5 .ve-dialog .ve-amount-wrap input { font-size: 20px; line-height: 28px; }
-  .ll-v5 .ve-dialog .ve-grid { grid-template-columns: 1fr; }
-  .ll-v5 .ve-dialog .ve-actions .ve-primary { min-width: 0; }
+  .ll-v5 .ve-dialog header.ve-dialog-head {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px;
+    padding-bottom: 12px; margin-bottom: 12px;
+  }
+  .ll-v5 .ve-dialog-title { grid-column: 1; grid-row: 1; margin-right: 0; }
+  .ll-v5 .ve-dialog-close { grid-column: 2; grid-row: 1; }
+  .ll-v5 .ve-dialog .ve-mode-select {
+    grid-column: 1 / -1; grid-row: 2; justify-content: space-between;
+    padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--ve-line) 65%, transparent);
+  }
+  .ll-v5 .ve-dialog .ve-mode-select select { flex: 1; max-width: 14rem; height: 38px; min-height: 38px; font-size: 16px; }
+  .ll-v5 .ve-dialog :is(input:where(:not([type="checkbox"], [type="radio"], [type="file"], [type="hidden"])), select) {
+    font-size: 16px; line-height: 24px; height: 42px; min-height: 42px;
+  }
+  .ll-v5 .ve-dialog .ve-secondary-grid :is(input:where(:not([type="checkbox"], [type="hidden"])), select) {
+    font-size: 16px; line-height: 24px; height: 40px; min-height: 40px;
+  }
+  .ll-v5 .ve-dialog .ve-hero-fields { grid-template-columns: minmax(0, 1.55fr) minmax(6.75rem, 1fr); padding: 12px; gap: 8px; }
+  .ll-v5 .ve-dialog .ve-amount-wrap input { font-size: 22px; line-height: 28px; height: 46px; min-height: 46px; }
+  .ll-v5 .ve-dialog .ve-kind-field select { height: 46px; min-height: 46px; font-size: 15px; }
+  .ll-v5 .ve-dialog .ve-grid,
+  .ll-v5 .ve-dialog .ve-row { grid-template-columns: 1fr; }
+  .ll-v5 .ve-dialog .ve-actions { margin-top: 16px; padding-top: 12px; }
+  .ll-v5 .ve-dialog .ve-actions button:only-child { flex: 1; }
+  .ll-v5 .ve-dialog .ve-actions .ve-primary { flex: 1; min-width: 0; }
   .ll-v5 .ve-dialog .ve-account-select { grid-column: 1 / -1; }
   .ll-v5 .ve-dialog .ve-split { padding: 12px; }
   .ll-v5 .ve-dialog .ve-part-edit input { padding-inline: 8px; }
@@ -474,7 +546,6 @@
   .ll-v5 .ve-dialog .ve-part-edit { grid-template-columns: 1fr auto; }
   .ll-v5 .ve-dialog .ve-part-edit button { grid-column: 2; grid-row: 1; }
   .ll-v5 .ve-dialog .ve-grid label:first-child { grid-column: 1 / -1; }
-  .ll-v5 .ve-dialog .ve-grid :is(input, select) { padding-inline: 8px; }
   .ll-v5 .ve-dialog .ve-answer { flex-wrap: wrap; }
   .ll-v5 .ve-dialog .ve-answer label:first-child { flex-basis: 100%; }
 }

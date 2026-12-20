@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { CategoryIcon } from '../../category-icons.jsx';
+import { shiftMonth } from '../../workbench-view.mjs';
 import { HorizontalBar } from '../charts.jsx';
 import { Icon } from '../icons.jsx';
+import { BudgetPlanner } from './budget-planner.jsx';
 
 const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
 const isTotal = row => !row.category || row.category === '本月总额';
@@ -35,22 +37,37 @@ function Remaining({ row, amount, privateMode }) {
   </span>;
 }
 
-export function BudgetProgress({ data, amount, amountText, privateMode, privacy, editor, edit, navigate }) {
+export function BudgetProgress({ data, amount, amountText, privateMode, privacy, editor, edit, navigate,
+  savedNotice, setSavedNotice, plannerSource: controlledSource, setPlannerSource: setControlledSource, onChanged }) {
   const { month, budgets } = data;
+  const [localSource, setLocalSource] = useState(null);
+  const plannerSource = setControlledSource ? controlledSource : localSource;
+  const setPlannerSource = setControlledSource || setLocalSource;
   if (month === 'all') return <section aria-label="预算">
     <div className="fa-line"><h2>预算 {privacy}</h2>{editor}</div>
     <p className="fa-empty">请选择月份查看该月预算。</p>
   </section>;
+  const canImportPrev = shiftMonth(month, -1) >= '1900-01';
   const total = budgets.find(isTotal);
   const categories = budgets.filter(row => !isTotal(row));
   const spent = (total ? '已用 ' : '当月支出 ') + amountText(total?.spent ?? data.totals.expense);
   const time = monthProgress(month);
   const over = !privateMode && total?.over;
+  const openPlanner = source => {
+    setSavedNotice?.(null);
+    setPlannerSource(prev => prev === source ? null : source);
+  };
   // /view with basis=expense only matches parents. Restrict net_expense to
   // expenses to retain both exact and parent matches without counting refunds.
   const entries = category => navigate('entries', { month, filters: category
     ? { basis: 'net_expense', type: 'expense', category } : { basis: 'expense' } });
   return <>
+    {savedNotice && !privateMode && <div className="fa-saved-banner" role="status">
+      <span>已保存 {savedNotice.count} 项预算（{savedNotice.scopeLabel}） · 操作编号 {savedNotice.opId}</span>
+      <button type="button" className="fa-ghost" aria-label="关闭提示" onClick={() => setSavedNotice?.(null)}>
+        <Icon name="close" />
+      </button>
+    </div>}
     <section aria-label="预算执行" className="fa-hero fa-budget">
       <div>
         <h2>{over ? '本月超支' : '本月可用预算'} {privacy}</h2>
@@ -78,9 +95,34 @@ export function BudgetProgress({ data, amount, amountText, privateMode, privacy,
       </div>
     </section>
     <section aria-label="预算">
-      <div className="fa-line"><h2>分类预算</h2>{editor}</div>
+      <div className="fa-line">
+        <h2>分类预算</h2>
+        <div className="fa-budget-actions">
+          {!privateMode && <>
+            <button type="button" className="fa-ghost" aria-pressed={plannerSource === 'current'}
+              onClick={() => openPlanner('current')}>导入当月收支</button>
+            <button type="button" className="fa-ghost" aria-pressed={plannerSource === 'previous'}
+              disabled={!canImportPrev} onClick={() => openPlanner('previous')}>导入上月收支</button>
+          </>}
+          {editor}
+        </div>
+      </div>
       <p className="fa-note">只统计本人账户的预算支出，退款不抵扣已用金额。分类预算与总预算分别设置。</p>
-      {!categories.length ? <p className="fa-empty">{total ? '该月尚未设置分类预算。' : '该月尚未设置预算。'}</p> :
+      {plannerSource && <BudgetPlanner data={data} month={month} initialSource={plannerSource}
+        privateMode={privateMode} onClose={() => setPlannerSource(null)}
+        onSettingsChanged={onChanged}
+        onSaved={info => {
+          setPlannerSource(null);
+          setSavedNotice?.(info);
+          onChanged?.();
+        }} />}
+      {!categories.length ? (!plannerSource && <div className="fa-empty fa-empty-budget">
+        <p>{total ? '该月尚未设置分类预算。' : '该月尚未设置预算。'}</p>
+        {!privateMode && <div className="fa-empty-actions">
+          <button type="button" className="fa-action" onClick={() => openPlanner('current')}>导入当月收支</button>
+          <button type="button" className="fa-action" disabled={!canImportPrev} onClick={() => openPlanner('previous')}>导入上月收支</button>
+        </div>}
+      </div>) :
         <ul className="fa-list">
           {categories.map((row, idx) => <li key={row.id}>
             <button type="button" className="fa-category" aria-label={'查看' + row.category + '预算流水'}

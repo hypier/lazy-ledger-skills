@@ -65,14 +65,14 @@ test('balance panel can render before totals arrive and retry a failed read', ()
   const props = { data: { accounts: [], account_balance_groups: [] }, amount: value => value ?? '—' };
   const loading = render('AccountBalances', props);
   assert.match(loading, /正在读取资产负债/);
-  assert.match(loading, /当前现金<\/dt><dd>—<\/dd>/);
+  assert.match(loading, /当前现金\s*<\/dt><dd>—<\/dd>/);
   assert.doesNotMatch(loading, /家庭净资产/);
   const failed = render('AccountBalances', { ...props, assetError: new Error('读取失败') });
   assert.match(failed, /读取失败/);
   assert.match(failed, /重试/);
 });
 
-test('family net assets sit with the other balance cards', () => {
+test('personal and family cards pair each net balance with its own figures', () => {
   const html = render('AccountBalances', {
     data: {
       accounts: [{ id: 'acc_family_baobao', name: '家庭', archived: false, role: 'household' }],
@@ -85,12 +85,14 @@ test('family net assets sit with the other balance cards', () => {
     amount: value => value ?? '—',
   });
   assert.match(html, /fa-with-family/);
-  assert.match(html, /本人净资产/);
-  assert.match(html, /家庭净资产<\/dt><dd>8<\/dd>/);
-  assert.match(html, /总资产 12/);
-  assert.match(html, /总负债 4/);
-  assert.match(html, /当前现金<\/dt><dd>8<\/dd>/);
-  assert.match(html, /当前欠款<\/dt><dd>3<\/dd>/);
+  const cards = html.match(/<dl>.*?<\/dl>/g);
+  assert.equal(cards.length, 2);
+  assert.match(cards[0], /fa-worth"><dt>当前现金\s*<\/dt><dd>8<\/dd>/);
+  assert.match(cards[0], /本人净资产<\/dt><dd>5<\/dd>/);
+  assert.match(cards[0], /fa-debt"><dt>当前欠款<\/dt><dd>3<\/dd>/);
+  assert.match(cards[1], /家庭净资产<\/dt><dd>8<\/dd>/);
+  assert.match(cards[1], /总资产<\/dt><dd>12<\/dd>/);
+  assert.match(cards[1], /fa-debt"><dt>总负债<\/dt><dd>4<\/dd>/);
   assert.doesNotMatch(html, /<details class="fa-household"/);
 });
 

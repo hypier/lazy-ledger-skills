@@ -338,6 +338,8 @@ export async function workbench(params, signal) {
   const by_category = mapAmounts(summary.categories.expense);
   const monthly_report = { month, totals, count: summary.count, by_day, by_category,
     ...incomeBreakdown(summary), by_category_counts: summary.category_counts.expense,
+    by_refund_category: mapAmounts(summary.categories.refund),
+    by_refund_category_counts: summary.category_counts.refund ?? {},
     by_type: Object.keys(kinds).map(id => ({ id, label: kinds[id], count: summary.counts[id], amount: totals[id] })),
   };
   return { ...meta, screen: page, today, month, months: monthsInBook(meta, month), assets, accounts, account_balance_groups,
@@ -347,6 +349,91 @@ export async function workbench(params, signal) {
     by_day: Object.fromEntries(by_day.map(row => [row.date, row.expense])), by_category,
     work_funds: funds && fundsView(funds, accounts, filters.end), budgets: budget ? budgetView(budget) : [],
     coverage: { total: summary.count } };
+}
+
+export function shiftMonth(month, delta) {
+  const [year, index] = month.split('-').map(Number);
+  return new Date(Date.UTC(year, index - 1 + delta, 1)).toISOString().slice(0, 7);
+}
+
+export function normalizeCategoryParents(raw) {
+  const source = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  const parents = {};
+  if (!source || typeof source !== 'object') return parents;
+  const entries = Array.isArray(source)
+    ? source.filter(c => c && typeof c === 'object').map(c => [c.name, c.parent])
+    : Object.entries(source).map(([child, val]) => [child, val && typeof val === 'object' ? val.parent : val]);
+  for (const [rawChild, rawParent] of entries) {
+    const child = String(rawChild ?? '').trim();
+    const parent = String(rawParent ?? '').trim();
+    if (child && parent && child !== parent) parents[child] = parent;
+  }
+  return parents;
+}
+
+export function rootCategory(category, parents = {}) {
+  let current = String(category ?? '').trim();
+  const seen = new Set();
+  while (current && Object.hasOwn(parents, current)) {
+    if (seen.has(current)) return current;
+    seen.add(current);
+    const next = parents[current];
+    if (!next || next === current) return current;
+    current = next;
+  }
+  return current;
+}
+
+export async function budgetImportSource(data, sourceMonth, signal) {
+  if (!validDay(sourceMonth + '-01') || sourceMonth < '1900-01') throw new Error('请选择有效月份。');
+  const summary = await query('summary', {
+    ...period(sourceMonth), account_ids: JSON.stringify(data.assets.personal_account_ids),
+  }, data, signal);
+  const budgetMap = summary.budgets?.[sourceMonth] || {};
+  const sortCategories = (entries, counts) => entries
+    .filter(([, value]) => Number.isSafeInteger(value) && value > 0)
+    .sort(([a, av], [b, bv]) => bv - av || a.localeCompare(b, 'zh-CN'))
+    .map(([category, cents]) => ({ category, cents, count: counts?.[category] || 0 }));
+  const expenseEntries = Object.entries(summary.categories?.expense || {})
+    .filter(([category]) => Object.hasOwn(budgetMap, category));
+  const incomeEntries = Object.entries(summary.categories?.income || {});
+  const expenseCategories = sortCategories(expenseEntries, summary.category_counts?.expense);
+  const uncategorized = !Object.hasOwn(budgetMap, '未分类')
+    ? (summary.categories?.expense?.['未分类'] || 0) : 0;
+  const categoryParents = normalizeCategoryParents(data.settings?.categories);
+  const grouped = new Map();
+  for (const item of expenseCategories) {
+    const root = rootCategory(item.category, categoryParents);
+    const entry = grouped.get(root) || { category: root, cents: 0, count: 0, children: [] };
+    entry.cents += item.cents;
+    entry.count += item.count;
+    entry.children.push(item);
+    grouped.set(root, entry);
+  }
+  const groupCategories = [...grouped.values()]
+    .map(entry => ({
+      ...entry,
+      children: [...entry.children].sort((a, b) => b.cents - a.cents || a.category.localeCompare(b.category, 'zh-CN')),
+    }))
+    .sort((a, b) => b.cents - a.cents || a.category.localeCompare(b.category, 'zh-CN'));
+  return {
+    month: sourceMonth,
+    count: summary.count || 0,
+    totals: {
+      income_cents: summary.totals?.income || 0,
+      expense_cents: summary.totals?.expense || 0,
+      refund_cents: summary.totals?.refund || 0,
+      net_cents: summary.totals?.net || 0,
+    },
+    total_expense_cents: budgetMap[''] ?? summary.totals?.expense ?? 0,
+    budget_spent_cents: budgetMap,
+    expense_categories: expenseCategories,
+    group_categories: groupCategories,
+    category_parents: categoryParents,
+    has_category_tree: Object.keys(categoryParents).length > 0,
+    uncategorized_cents: uncategorized,
+    income_categories: sortCategories(incomeEntries, summary.category_counts?.income),
+  };
 }
 
 export async function projection(name, data, signal) {

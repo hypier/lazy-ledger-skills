@@ -1,0 +1,73 @@
+.ll-v5 .ls-stats .ls-day-trend {
+  & .ls-head { gap: 8px; margin: 0; }
+  & .ls-actions { gap: 12px; }
+  & :is(.ls-flow-toggle, .v5-chart-toggle) {
+    display: flex; gap: 4px; padding: 4px; border: 0;
+    border-radius: 12px; background: var(--v5-wash);
+  }
+  & :is(.ls-flow-toggle, .v5-chart-toggle) button {
+    min-height: 32px; border-radius: 8px; color: var(--v5-muted);
+    font-size: 14px; line-height: 20px; font-weight: 500;
+  }
+  & .ls-flow-toggle button { padding: 4px 12px; }
+  & :is(.ls-flow-toggle, .v5-chart-toggle) button:hover { color: var(--v5-green); }
+  & :is(.ls-flow-toggle, .v5-chart-toggle) button[aria-pressed="true"] {
+    background: white; color: var(--v5-green); font-weight: 600;
+    box-shadow: 0 2px 4px color-mix(in srgb, var(--v5-ink) 9%, transparent);
+  }
+  & .ls-chart { height: auto; margin: 40px 12px 48px 48px; }
+  & .ls-chart.ls-wide-axis { margin-left: 64px; }
+  & .ls-plot { height: 12rem; }
+  & .vc-day { top: calc(100% + 16px); }
+  & .vc-day[data-active] { color: var(--flow); font-weight: 600; }
+  & .vc-plot:not(.vc-has-prior) .vc-bar {
+    max-width: 24px; background: color-mix(in srgb, var(--vc-series) 62%, white);
+    transition: background-color .3s var(--v5-curve);
+  }
+  & .vc-plot:not(.vc-has-prior) .vc-bar:not([data-negative], [data-zero]) { border-radius: 6px 6px 0 0; }
+  & .vc-plot:not(.vc-has-prior) .vc-bar[data-active] { background: var(--vc-series); box-shadow: none; }
+  & .vc-peak:not([data-negative]) { transform: translate(-50%, calc(-100% - 8px)); }
+  & .vc-tip button { gap: 4px; align-items: center; }
+  & .vc-tip .vc-amount { white-space: nowrap; }
+  & .ls-dayline {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0 24px;
+    font-size: 14px; line-height: 20px; font-weight: 500;
+    background: var(--v5-wash); padding: 4px 16px; border-radius: 12px;
+  }
+  & .ls-dayline :is(label, button) { display: inline-flex; align-items: center; white-space: nowrap; }
+  & .ls-dayline label {
+    position: relative; min-height: 40px; gap: 8px; font-weight: 600; color: inherit;
+  }
+  & .ls-dayline :is(label:hover, .ls-link:enabled) { color: var(--v5-green); }
+  & .ls-dayline label:focus-within { outline: 2px solid var(--v5-blue); outline-offset: 2px; }
+  & .ls-dayline label svg { width: 16px; height: 16px; color: var(--v5-muted); }
+  & .ls-dayline select { position: absolute; inset: 0; width: 100%; opacity: 0; }
+  & .ls-dayline button[data-flow] { gap: 12px; color: var(--v5-muted); }
+  & .ls-dayline strong { font-size: 16px; line-height: 24px; color: var(--flow); }
+  & .ls-dayline button:hover strong { text-decoration: underline; text-underline-offset: 4px; }
+  & .ls-dayline .ls-link { margin-left: auto; gap: 0; }
+  & .ls-dayline .ls-link svg { margin-left: 4px; }
+
+  @container (max-width: 608px) {
+    & .ls-actions { gap: 8px; }
+    & :is(.ls-flow-toggle, .v5-chart-toggle) { gap: 0; }
+    & :is(.ls-flow-toggle, .v5-chart-toggle) button { min-height: 28px; }
+    & .ls-flow-toggle button { padding-inline: 8px; }
+    & .v5-chart-toggle button { width: 28px; height: 28px; }
+    & .ls-chart { margin: 32px 12px 40px 40px; }
+    & .ls-plot { height: 8rem; }
+    & .vc-tip { font-size: 14px; line-height: 20px; }
+    & .vc-peak { font-size: 12px; line-height: 16px; }
+    & .vc-peak:not([data-negative]) { transform: translate(-50%, calc(-100% - 4px)); }
+    & .ls-dayline { padding: 0 12px; column-gap: 12px; }
+    & .ls-dayline button[data-flow] { gap: 8px; }
+    & .ls-dayline strong { font-size: 14px; line-height: 20px; }
+    & .ls-dayline label svg:first-child, & .ls-dayline .ls-link span { display: none; }
+  }
+  @container (max-width: 352px) {
+    & .ls-flow-toggle button { padding-inline: 4px; }
+    & .ls-dayline { padding-inline: 8px; column-gap: 8px; }
+    & .ls-dayline :is(label, button[data-flow]) { gap: 4px; }
+    & .ls-dayline button span { font-size: 12px; line-height: 16px; }
+  }
+}

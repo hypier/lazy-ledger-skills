@@ -115,12 +115,18 @@ function accountOptions(data, value, showIds) {
   </>;
 }
 
-function Account({ data, name, label, value, required, onChange, showIds, className = '' }) {
+function Account({ data, name, label, badge, value, required, onChange, showIds, className = '' }) {
   const selection = onChange ? { value, onChange } : { defaultValue: value || '' };
-  return <label className={'ve-account-select' + (className ? ' ' + className : '')}>{label}<select name={name} {...selection} required={required}>
-    <option value="">未指定</option>
-    {accountOptions(data, value, showIds)}
-  </select></label>;
+  return <label className={'ve-account-select' + (className ? ' ' + className : '')}>
+    <span className="ve-label-row">
+      <span>{label}</span>
+      {badge && <em className="ve-meta-badge">{badge}</em>}
+    </span>
+    <select name={name} {...selection} required={required}>
+      <option value="">未指定</option>
+      {accountOptions(data, value, showIds)}
+    </select>
+  </label>;
 }
 
 export function WorkReceiptForm({ item, accounts, members, apply, cancel, busy }) {
@@ -251,8 +257,8 @@ function Transaction({ action, data, row, suggestions }) {
   const symbol = currencySymbol(data.currency);
   const flowAttr = kind === 'reimbursement' ? 'income' : kind;
 
-  const treatmentControl = (simpleSplit || (recording && !reimbursement)) && <>
-    <label className={mode === 'partial' ? '' : 've-wide'}>记账方式{simpleSplit && ' · 原单 ' + decimal(row.cents) + ' 元'}
+  const treatmentControl = (simpleSplit || (recording && !reimbursement)) && <div className={mode === 'partial' ? 've-wide ve-row ve-row-sec-split' : 've-wide ve-treatment-block'}>
+    <label>记账方式{simpleSplit && ' · 原单 ' + decimal(row.cents) + ' 元'}
       <select name="treatment" value={mode} onChange={e => setMode(e.target.value)}>
         <option value="cash">按实际收付</option>
         {['income', 'expense'].includes(kind) && <>
@@ -264,15 +270,18 @@ function Transaction({ action, data, row, suggestions }) {
     </label>
     {mode === 'partial' && <label>走账金额（元）<input name="pass_through" inputMode="decimal" required
       defaultValue={decimal(row.allocations?.find(a => a.kind === 'neutral')?.cents)} /></label>}
-    {['partial', 'whole'].includes(mode) && <small className="ve-wide">走账金额只影响账户余额，不计入收支，无需核销。</small>}
-  </>;
+    {['partial', 'whole'].includes(mode) && <small className="ve-wide ve-field-hint">走账金额只影响账户余额，不计入收支，无需核销。</small>}
+  </div>;
 
-  const dateTimeField = <label className={kind === 'transfer' ? 've-wide' : 've-datetime-field'}>
-    <span className="ve-label-row">日期与时间 <em className="ve-tz-badge">东八区 UTC+8</em></span>
+  const dateTimeField = <label className="ve-datetime-field">
+    <span className="ve-label-row">
+      <span>日期与时间</span>
+      <em className="ve-tz-badge" title="东八区 Asia/Shanghai (UTC+8)">东八区</em>
+    </span>
     <input name="occurred_at" type="datetime-local" step={showSeconds ? 1 : undefined}
       required defaultValue={initialLocal} />
     {row.id && <input type="hidden" name="occurred_at_original" value={initialLocal} />}
-    {dateOnlyOrigin && <small className="ve-field-hint">原记录仅含日期，未改时间将保留原日期口径。</small>}
+    {dateOnlyOrigin && <small className="ve-field-hint">原记录仅含日期，未改时间将保留原口径</small>}
   </label>;
 
   return <>
@@ -300,29 +309,46 @@ function Transaction({ action, data, row, suggestions }) {
         </label>
       </div>
 
-      <ComboField name="category" label="分类" readOnly={reimbursement} categoryIcons
-        value={reimbursement ? '报销收入' : category} onChange={setCategory}
-        options={suggestions.categories} placeholder="搜索或输入分类" />
-      <ComboField name="merchant" label="商户" defaultValue={row.merchant || ''}
-        options={suggestions.merchants} placeholder="搜索或输入商户 / 对方" />
+      <div className="ve-wide ve-row ve-row-content">
+        <ComboField name="category" label="分类" readOnly={reimbursement} categoryIcons
+          value={reimbursement ? '报销收入' : category} onChange={setCategory}
+          options={suggestions.categories} placeholder="搜索或输入分类" />
+        <ComboField name="merchant" label="商户" defaultValue={row.merchant || ''}
+          options={suggestions.merchants} placeholder="搜索或输入商户 / 对方" />
+      </div>
 
-      <Account data={data} name="account_id"
-        label={kind === 'transfer' ? '转出账户' : chosen == null && account ? '账户（默认户）' : '账户'}
-        value={account} onChange={e => setChosen(e.target.value)} required={kind === 'transfer'} />
-      {kind === 'transfer'
-        ? <Account {...{ data }} label="转入账户" name="to_account_id" value={row.to_account_id} required />
-        : dateTimeField}
-      {kind === 'transfer' && dateTimeField}
-
-      {!account && kind !== 'transfer' && <p className="ve-wide ve-alert" role="status">未指定账户。这笔流水不会计入任何账户的账面余额。</p>}
-      {reimbursement && <small className="ve-wide ve-field-hint">按到账日计入报销收入，无需关联原支出。</small>}
-
-      <label className="ve-wide ve-note-field">备注
-        <input name="note" defaultValue={row.note} placeholder="补充说明（可选）" />
-      </label>
-      {kind === 'refund' && recording && <label className="ve-wide ve-minor-field">原出款编号（可选）
-        <input name="original_id" defaultValue={row.original_id} placeholder="如关联原支出可填写" />
-      </label>}
+      {kind === 'transfer' ? <>
+        <div className="ve-wide ve-row ve-row-transfer">
+          <Account data={data} name="account_id" label="转出账户"
+            value={account} onChange={e => setChosen(e.target.value)} required />
+          <Account {...{ data }} label="转入账户" name="to_account_id" value={row.to_account_id} required />
+        </div>
+        <div className="ve-wide ve-row ve-row-transfer-meta">
+          {dateTimeField}
+          <label className="ve-note-field">备注
+            <input name="note" defaultValue={row.note} placeholder="补充说明（可选）" />
+          </label>
+        </div>
+      </> : <>
+        <div className="ve-wide ve-row ve-row-meta">
+          <Account data={data} name="account_id" label="账户"
+            badge={chosen == null && account ? '默认户' : ''}
+            value={account} onChange={e => setChosen(e.target.value)} />
+          {dateTimeField}
+        </div>
+        {!account && <p className="ve-wide ve-alert" role="status">未指定账户。这笔流水不会计入任何账户的账面余额。</p>}
+        {reimbursement && <small className="ve-wide ve-field-hint">按到账日计入报销收入，无需关联原支出。</small>}
+        {kind === 'refund' && recording ? <div className="ve-wide ve-row ve-row-note-pair">
+          <label className="ve-note-field">备注
+            <input name="note" defaultValue={row.note} placeholder="补充说明（可选）" />
+          </label>
+          <label className="ve-minor-field">原出款编号（可选）
+            <input name="original_id" defaultValue={row.original_id} placeholder="如关联原支出可填写" />
+          </label>
+        </div> : <label className="ve-wide ve-note-field">备注
+          <input name="note" defaultValue={row.note} placeholder="补充说明（可选）" />
+        </label>}
+      </>}
     </>}
     {partsOnly && simpleSplit && treatmentControl}
     {!partsOnly && <details className="ve-wide ve-original ve-more-options" open={moreOpenDefault || undefined}>
@@ -330,15 +356,24 @@ function Transaction({ action, data, row, suggestions }) {
         <span>{recording ? '更多选项（记账方式 / 渠道 / 凭证）' : '更多选项（渠道 / 同日顺序 / 工作来源）'}</span>
         {secondaryHint && <em className="ve-summary-tag">{secondaryHint}</em>}
       </summary>
-      <div className="ve-grid ve-secondary-grid">
-        {!partsOnly && recording && !reimbursement && treatmentControl}
-        <ComboField name="channel" label="渠道" defaultValue={row.channel || ''}
-          options={suggestions.channels} placeholder="选择或输入渠道" />
-        <label>同日顺序<input name="day_order" type="number" min="1" defaultValue={row.day_order} placeholder="可选" /></label>
+      <div className="ve-secondary-grid">
         {recording ? <>
-          <ComboField name="namespace" label="凭证域" options={suggestions.namespaces} placeholder="如 wechat / bank" />
-          <label>凭证号<input name="ref" placeholder="可选" /></label>
-        </> : source}
+          {!reimbursement && treatmentControl}
+          <div className="ve-row ve-row-sec-channel">
+            <ComboField name="channel" label="渠道" defaultValue={row.channel || ''}
+              options={suggestions.channels} placeholder="选择或输入渠道" />
+            <label>同日顺序<input name="day_order" type="number" min="1" defaultValue={row.day_order} placeholder="可选" /></label>
+          </div>
+          <div className="ve-row ve-row-sec-ref">
+            <ComboField name="namespace" label="凭证域" options={suggestions.namespaces} placeholder="如 wechat / bank" />
+            <label>凭证号<input name="ref" placeholder="可选" /></label>
+          </div>
+        </> : <div className="ve-row ve-row-sec-edit">
+          <ComboField name="channel" label="渠道" defaultValue={row.channel || ''}
+            options={suggestions.channels} placeholder="选择或输入渠道" />
+          <label>同日顺序<input name="day_order" type="number" min="1" defaultValue={row.day_order} placeholder="可选" /></label>
+          {source}
+        </div>}
       </div>
     </details>}
     {advanced && action !== 'edit' && source}
