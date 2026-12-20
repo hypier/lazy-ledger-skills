@@ -78,7 +78,7 @@ def check_work(actual, expected):
 
 
 def check_views(query, conn, want):
-    """Check C's published API in addition to exact business keys from read_sql."""
+    """Check C's published API in addition to exact business keys from fixed SQL."""
     statements = want["statements"]
     cash = view(query, conn, "transactions")
     rows = indexed(cash["rows"], lambda r: r["id"])
@@ -157,16 +157,16 @@ def inspect(database, want):
     # Integrity PRAGMAs may open a temp database. Keep the single-file SQL
     # authorizer on its own read-only connection.
     with closing(db.connect(explicit(database), readonly=True)) as conn:
-        tables = {"meta": query.read_sql(conn, "SELECT * FROM meta")}
+        tables = {"meta": query.read_fixed_sql(conn, "SELECT * FROM meta")}
         # A restore may insert in a different physical order from the migration.
         keys = dict(accounts="id", transactions="id", allocations="tx_id,part", merchant_rules="match_key",
                     source_refs="namespace,ref", balance_observations="scope_key,observed_on,revision,seq",
                     budgets="month,category")
         for name, columns in keys.items():
-            tables[name] = query.read_sql(conn, f"SELECT * FROM {name} ORDER BY {columns}")
+            tables[name] = query.read_fixed_sql(conn, f"SELECT * FROM {name} ORDER BY {columns}")
         for t in tables["transactions"]:
             equal(t.pop("date_only"), int(t["precision"] == -2), "precision")
-        ops = query.read_sql(conn, "SELECT revision, action, receipt, undo_of FROM operations")
+        ops = query.read_fixed_sql(conn, "SELECT revision, action, receipt, undo_of FROM operations")
         equal(len(ops), 1, "revision_count")
         op = ops[0]
         equal((op["revision"], op["action"], op["undo_of"]), (1, "init", None), "init")

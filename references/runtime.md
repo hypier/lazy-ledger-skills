@@ -6,9 +6,25 @@
 使用环境回退、联网同步或把数据库写权限交给 AI。
 
 只读查询使用 `query --view`，可选 `--start`、`--end`、`--account-id`、`--member-id`、
-`--category`、`--offset`、`--limit`。日期含起日、不含止日。复杂只读分析使用
-`sql --stdin`，由内核独占只读连接执行受限单条 SELECT。报表用
-`query --view summary --report demo.json`，只传文件名，内核在专用 reports 目录独占发布。
+`--category`、`--offset`、`--limit`。日期含起日、不含止日。`--db` 放在子命令之后。
+以下示例查询合成账本中 2032 年 12 月前十天的餐饮支出明细，`$db` 由主机绑定。
+
+```sh
+scripts/ledger query --db "$db" --view transactions --start 2032-12-01 --end 2032-12-11 --basis expense --exact-category 餐饮 --limit 20
+```
+
+复杂分析用 `scripts/ledger sql --db "$db" --stdin --with-revision`，从标准输入传入
+单条受限 SELECT。联表时给同名列加不同的 `AS` 别名。返回的 `revision` 与 `data`
+行数组来自同一只读快照，空结果也有版本。省略 `--with-revision` 时仍只返回行数组。
+跨查询或翻页时核对每次 `query` 和 `sql` 的版本，同一账本的版本不同就重读参与比较的结果。
+
+临时 SQL 在 SQLite 执行进度和取行时检查 5 秒时限，最多返回 10,000 行、
+5,000,000 字节 UTF-8 JSON（含版本外层，不含末尾换行）。超限整次失败，不返回部分结果。
+遇到 `query_timeout` 先缩小区间或简化联表，遇到 `query_row_limit` 或 `query_byte_limit`
+先聚合或精简字段，必要时按稳定的唯一顺序分页。不要整表拉取回执或凭证。
+
+只读分析不用 `--report`。用户要求导出时用 `query --view summary --report demo.json`，
+只传文件名，内核在专用 reports 目录独占发布。
 
 流水默认按收付日查询。统计下钻使用 `query --view transactions` 加 `--basis`，
 可选 income、expense、refund、net 或 net_expense，分别对应收入、支出、退款、结余、

@@ -103,16 +103,7 @@ def make_handler(ledger_path):
                     if url.query:
                         commands.reject()
                     if path == "/api/session":
-                        # Fixed metadata only. The HTTP client never provides SQL.
-                        meta, = commands.read_sql(database, """
-                            SELECT book_id, currency, tz, settings, default_account_id,
-                                   COALESCE((SELECT MAX(revision) FROM operations),0) AS revision,
-                                   (SELECT MIN(day) FROM transactions) AS first_day,
-                                   (SELECT MAX(day) FROM (SELECT MAX(day) AS day FROM transactions
-                                          UNION ALL SELECT MAX(recognized_on) FROM allocations)) AS last_day
-                            FROM meta
-                        """)
-                        return _send(self, 200, meta)
+                        return _send(self, 200, commands.session(database))
                     if path in ("/", "/app", "/app/"):
                         return _send(self, 200, body=WORKBENCH_HTML.encode(), content_type="text/html; charset=utf-8",
                                      csp=WORKBENCH_POLICY)

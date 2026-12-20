@@ -39,6 +39,8 @@ def build_parser():
             cmd.add_argument("--report", help="save a .json file under the fixed reports directory")
             for key in commands.FILTERS:
                 cmd.add_argument("--" + key.replace("_", "-"))
+        elif name == "sql":
+            cmd.add_argument("--with-revision", action="store_true", help="include the snapshot revision with rows")
         elif name == "write":
             cmd.add_argument("--direct", action="store_true", help="local single step, mode=direct only")
         elif name == "parse":
@@ -115,7 +117,7 @@ def execute(args, stdin):
             options["accounts"] = commands.decode(args.accounts.encode())
         return commands.parse_request(path, raw, provider=args.provider, format=args.format, options=options or None)
     if name == "sql":
-        return commands.read_sql(path, raw.decode("utf-8"))
+        return commands.read_sql(path, raw.decode("utf-8"), with_revision=args.with_revision)
     commands.reject()
 
 

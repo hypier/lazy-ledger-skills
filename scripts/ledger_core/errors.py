@@ -7,6 +7,7 @@ source_conflict deleted_match tx_not_found settlement_exists refund_exists
 undo_conflict route_mismatch invalid_order settlement_exceeded pay_not_found
 refund_exceeded invalid_request invalid_amount invalid_reference control_mismatch
 dependency_exists busy unsafe_path read_only backup_invalid
+query_timeout query_row_limit query_byte_limit
 """.split())
 
 

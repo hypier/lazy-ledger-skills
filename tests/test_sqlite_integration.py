@@ -2,11 +2,84 @@
 
 from contextlib import closing
 from copy import deepcopy
+import json
 import sqlite3
 import sys
+from unittest.mock import patch
 
 from test_sqlite_core import LedgerCase, sample
 from ledger_core import db, match, query, write
+
+
+class ReadSQL(LedgerCase):
+    def test_sql_revision_and_rows_share_one_snapshot_during_commit(self):
+        sql = "SELECT count(*) AS revision FROM transactions"
+        with closing(db.connect(self.path, readonly=True)) as ro:
+            def commit_during_read(statement):
+                if statement == sql:
+                    self.save("concurrent", items=[sample()])
+
+            ro.set_trace_callback(commit_during_read)
+            first = query.read_sql(ro, sql, with_revision=True)
+            ro.set_trace_callback(None)
+            self.assertEqual(first, {"revision": 1, "data": [{"revision": 0}]})
+            self.assertFalse(ro.in_transaction)
+            self.assertEqual(query.read_sql(ro, sql, with_revision=True),
+                             {"revision": 2, "data": [{"revision": 1}]})
+
+    def test_sql_json_limit_counts_utf8_escapes_separators_and_revision(self):
+        text = '餐"\n' * 100
+        sql = 'SELECT ? AS "备注" FROM accounts'
+        rows = [{"备注": text}] * 2
+        with closing(db.connect(self.path, readonly=True)) as ro:
+            for wrap in (False, True):
+                expected = {"revision": 1, "data": rows} if wrap else rows
+                size = len(json.dumps(expected, ensure_ascii=False).encode("utf-8"))
+                with patch.object(query, "SQL_MAX_BYTES", size):
+                    self.assertEqual(query.read_sql(ro, sql, (text,), with_revision=wrap), expected)
+                with patch.object(query, "SQL_MAX_BYTES", size - 1):
+                    with self.assertRaisesRegex(ValueError, "query_byte_limit"):
+                        query.read_sql(ro, sql, (text,), with_revision=wrap)
+                self.assertFalse(ro.in_transaction)
+            self.assertEqual(query.read_sql(ro, "SELECT 1 AS n"), [{"n": 1}])
+
+    def test_sql_timeout_interrupts_before_first_row_and_clears_handler(self):
+        sql = "SELECT sum(a.opening_cents) AS s FROM accounts a" + ", accounts" * 15
+        with closing(db.connect(self.path, readonly=True)) as ro:
+            with patch.object(query, "SQL_TIMEOUT", 0):
+                with self.assertRaisesRegex(ValueError, "read_only"):
+                    query.read_sql(ro, "SELECT random()")
+                with self.assertRaisesRegex(ValueError, "query_timeout") as caught:
+                    query.read_sql(ro, sql)
+                # The VM itself was interrupted, before Python received the aggregate.
+                self.assertIsInstance(caught.exception.__context__, sqlite3.OperationalError)
+                with self.assertRaisesRegex(ValueError, "query_timeout"):
+                    query.read_sql(ro, "SELECT 1 WHERE 0")
+            self.assertFalse(ro.in_transaction)
+            self.assertEqual(query.read_fixed_sql(ro, sql), [{"s": 0}])
+
+    def test_sql_limits_preserve_caller_transaction_and_permissions(self):
+        sql = "SELECT id FROM accounts ORDER BY id"
+        with closing(db.connect(self.path, readonly=True)) as ro:
+            ro.execute("BEGIN")
+            with patch.object(query, "SQL_MAX_ROWS", 1):
+                self.assertEqual(query.read_sql(ro, sql + " LIMIT 1"), [{"id": "H"}])
+                with self.assertRaisesRegex(ValueError, "query_row_limit"):
+                    query.read_sql(ro, sql)
+                self.assertEqual(query.read_fixed_sql(ro, sql), [{"id": "H"}, {"id": "K"}])
+                self.assertEqual(len(query.query(ro, {"view": "accounts"})["data"]["rows"]), 2)
+            if hasattr(ro, "setlimit"):
+                original = ro.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+                with patch.object(query, "SQL_MAX_BYTES", 1024), self.assertRaisesRegex(ValueError, "query_byte_limit"):
+                    query.read_sql(ro, "SELECT replace(?, 'a', 'abcd') AS s", ("a" * 512,))
+                self.assertEqual(ro.getlimit(sqlite3.SQLITE_LIMIT_LENGTH), original)
+            self.assertTrue(ro.in_transaction)
+            self.assertEqual(query.read_sql(ro, sql), [{"id": "H"}, {"id": "K"}])
+            for read in (query.read_sql, query.read_fixed_sql):
+                with self.assertRaisesRegex(ValueError, "read_only"):
+                    read(ro, "SELECT random()")
+            self.assertEqual(ro.total_changes, 0)
+            ro.rollback()
 
 
 class Statements(LedgerCase):

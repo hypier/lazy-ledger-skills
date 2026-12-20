@@ -180,11 +180,26 @@ def query_request(path, filters):
         return query.query(conn, filters)
 
 
-def read_sql(path, sql):
+def read_sql(path, sql, *, with_revision=False):
     database = isolated_db(path)
     from ledger_core import db, query
     with closing(db.connect(database, readonly=True)) as conn:
-        return query.read_sql(conn, sql)
+        return query.read_sql(conn, sql, with_revision=with_revision)
+
+
+def session(path):
+    database = isolated_db(path)
+    from ledger_core import db, query
+    with closing(db.connect(database, readonly=True)) as conn:
+        meta, = query.read_fixed_sql(conn, """
+            SELECT book_id, currency, tz, settings, default_account_id,
+                   COALESCE((SELECT MAX(revision) FROM operations),0) AS revision,
+                   (SELECT MIN(day) FROM transactions) AS first_day,
+                   (SELECT MAX(day) FROM (SELECT MAX(day) AS day FROM transactions
+                          UNION ALL SELECT MAX(recognized_on) FROM allocations)) AS last_day
+            FROM meta
+        """)
+        return meta
 
 
 def parse_request(path, raw, *, provider, format, options=None):
@@ -205,7 +220,9 @@ def parse_request(path, raw, *, provider, format, options=None):
         if "accounts" in options:
             # The entry maps confirmed statement labels to IDs. The parser
             # needs account types for exact platform funding-method matches.
-            accounts = read_sql(database, "SELECT id, type FROM accounts WHERE archived=0")
+            from ledger_core import db, query
+            with closing(db.connect(database, readonly=True)) as conn:
+                accounts = query.read_fixed_sql(conn, "SELECT id, type FROM accounts WHERE archived=0")
             types = {row["id"]: row["type"] for row in accounts}
             if not set(options["accounts"].values()) <= types.keys():
                 reject("invalid_reference")

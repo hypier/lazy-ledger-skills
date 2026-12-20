@@ -77,7 +77,7 @@ python3 -I -B tools/migrate_v2.py --package "$root/demo.json" --sha256 "$digest"
 python3 -I -B tools/check_v2.py --package "$root/demo.json" --sha256 "$digest" --database "$root/new.db" --scratch "$root"
 ```
 
-`migrate_v2.migrate(package, sha256, destination)` 校验后将全列字典、初始观察和迁移回执交给 `write.load_initial`，要求返回 1。任何失败均弃用该候选，不得在原路径重试。`check_v2.verify(package, sha256, database, scratch)` 用旧版独立生成预期，经 A 只读连接及 C 的 `read_sql` 逐键核对，并用 `query` 核验七视图、分页和月度分类预算，另做完整性与外键检查、同包再迁、A 备份恢复和重导字节比较。业务行按主键排序。工具仅输出成功计数或脱敏错误，退出码非零即未放行。
+`migrate_v2.migrate(package, sha256, destination)` 校验后将全列字典、初始观察和迁移回执交给 `write.load_initial`，要求返回 1。任何失败均弃用该候选，不得在原路径重试。`check_v2.verify(package, sha256, database, scratch)` 用旧版独立生成预期，经 A 只读连接及 C 的 `read_fixed_sql` 完整读取后逐键核对，并用 `query` 核验七视图、分页和月度分类预算，另做完整性与外键检查、同包再迁、A 备份恢复和重导字节比较。业务行按主键排序。工具仅输出成功计数或脱敏错误，退出码非零即未放行。
 
 ## 输入与确认
 

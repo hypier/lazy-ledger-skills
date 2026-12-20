@@ -25,13 +25,15 @@ The stock views use all movements before end. In accounts/reconcile member_id
 selects the owner. In flow views it selects allocations, never ownership.
 """
 from collections import Counter, defaultdict
+from contextlib import closing, contextmanager
 from datetime import date, timedelta
 import json
 import re
 import sqlite3
 import sys
+from time import monotonic
 
-from . import funds
+from . import db, funds
 from .errors import sqlite_failure
 
 
@@ -397,20 +399,31 @@ def _read(conn, f):
                 by_income_member={k: v["income"] for k, v in summary["members"].items()})
 
 
-def query(conn, filters):
-    """Pin the revision and all result sets to the same read transaction."""
-    f = _filters(filters)
+@contextmanager
+def _snapshot(conn):
+    """Pin the reader (including a cold-to-WAL handoff) before installing callbacks."""
     own = not conn.in_transaction
     try:
         if own:
             conn.execute("BEGIN")
-        revision = conn.execute("SELECT COALESCE(MAX(revision),0) FROM operations").fetchone()[0]
-        return {"revision": revision, "data": _read(conn, f)}
+        yield
     except sqlite3.Error as error:
         raise ValueError(sqlite_failure(error), {}) from None
     finally:
         if own and conn.in_transaction:
             conn.execute("ROLLBACK")
+
+
+def query(conn, filters):
+    """Pin the revision and all result sets to the same read transaction."""
+    f = _filters(filters)
+    with _snapshot(conn):
+        return {"revision": db.revision(conn), "data": _read(conn, f)}
+
+
+SQL_MAX_ROWS = 10_000
+SQL_MAX_BYTES = 5_000_000
+SQL_TIMEOUT = 5.0
 
 
 _TABLES = {"accounts", "transactions", "allocations", "meta", "budgets", "source_refs",
@@ -434,8 +447,9 @@ def _idle_reader(action, name, value, database, source):
     return sqlite3.SQLITE_DENY
 
 
-def read_sql(conn, sql, params=()):
-    """Run a single SELECT on the dedicated mode=ro connection supplied by db.
+@contextmanager
+def _authorized(conn, sql):
+    """Authorize a single SELECT on the dedicated mode=ro connection supplied by db.
 
     Python sqlite3 does not expose sqlite3_db_readonly. URI opening and access
     to the database directory are the kernel's responsibility. Independently
@@ -467,11 +481,7 @@ def read_sql(conn, sql, params=()):
             raise ValueError("read_only", {})
         conn.set_authorizer(authorize)
         try:
-            cursor = conn.execute(sql, params)
-            names = [column[0] for column in cursor.description]
-            if len(set(names)) != len(names):
-                raise ValueError("invalid_request", {})
-            return [dict(zip(names, row)) for row in cursor]
+            yield
         finally:
             conn.set_authorizer(None if sys.version_info >= (3, 11) else _idle_reader)
     except (sqlite3.Error, sqlite3.Warning, OverflowError, TypeError) as error:
@@ -482,3 +492,79 @@ def read_sql(conn, sql, params=()):
                 or (str(error).startswith("no such function: ") and unknown not in _FUNCTIONS)):
             raise ValueError("read_only", {}) from None
         raise ValueError("invalid_request", {}) from None
+
+
+@contextmanager
+def _sql_rows(conn, sql, params=()):
+    with closing(conn.execute(sql, params)) as cursor:
+        names = [column[0] for column in cursor.description]
+        if len(set(names)) != len(names):
+            raise ValueError("invalid_request", {})
+        yield (dict(zip(names, row)) for row in cursor)
+
+
+def read_fixed_sql(conn, sql):
+    """Internal, program-defined reads that require complete results (e.g. migration)."""
+    with _snapshot(conn), _authorized(conn, sql), _sql_rows(conn, sql) as rows:
+        return list(rows)
+
+
+@contextmanager
+def _sql_budget(conn):
+    deadline = monotonic() + SQL_TIMEOUT
+    timed_out = False
+
+    def expired():
+        nonlocal timed_out
+        timed_out = monotonic() >= deadline
+        return timed_out
+
+    # Bound individual SQLite values before converting them to Python where
+    # supported. Never raise a stricter host limit, even temporarily.
+    previous = None
+    if hasattr(conn, "setlimit"):
+        previous = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, min(previous, SQL_MAX_BYTES))
+    try:
+        conn.set_progress_handler(expired, 1000)
+        yield expired
+    except sqlite3.Error as error:
+        if timed_out:
+            raise ValueError("query_timeout", {}) from None
+        if previous is not None and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_TOOBIG:
+            raise ValueError("query_byte_limit", {}) from None
+        raise
+    finally:
+        conn.set_progress_handler(None, 0)
+        if previous is not None:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous)
+
+
+def _json_size(value):
+    try:
+        return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    except (ValueError, TypeError):
+        raise ValueError("invalid_request", {}) from None
+
+
+def read_sql(conn, sql, params=(), *, with_revision=False):
+    """Return complete rows or reject the entire ad hoc query. Never truncate."""
+    with _snapshot(conn), _authorized(conn, sql), _sql_budget(conn) as expired:
+        rows = []
+        result = {"revision": db.revision(conn), "data": rows} if with_revision else rows
+        size = _json_size(result)  # Include brackets and the optional revision envelope.
+        if size > SQL_MAX_BYTES:
+            raise ValueError("query_byte_limit", {})
+        with _sql_rows(conn, sql, params) as source:
+            for row in source:
+                if expired():
+                    raise ValueError("query_timeout", {})
+                if len(rows) >= SQL_MAX_ROWS:
+                    raise ValueError("query_row_limit", {})
+                size += _json_size(row) + (2 if rows else 0)  # json.dumps separates rows with ", ".
+                if size > SQL_MAX_BYTES:
+                    raise ValueError("query_byte_limit", {})
+                rows.append(row)
+        if expired():
+            raise ValueError("query_timeout", {})
+        return result

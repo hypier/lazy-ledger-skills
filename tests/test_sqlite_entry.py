@@ -124,6 +124,22 @@ class Entry(unittest.TestCase):
         for sql in (b"DELETE FROM transactions", b"ATTACH ':memory:' AS scratch", b"SELECT 1; SELECT 2"):
             self.assertEqual(self.cli(["sql", "--stdin"], sql, 2)["conflicts"][0]["code"], "read_only")
 
+    def test_sql_optional_revision_includes_empty_results(self):
+        args = ["sql", "--stdin", "--with-revision"]
+        revision = self.cli(["query", "--view", "summary"], b"")["revision"]
+        self.assertEqual(self.cli(args, b"SELECT book_id FROM meta"),
+                         {"revision": revision, "data": [{"book_id": "demo"}]})
+        self.assertEqual(self.cli(args, b"SELECT id FROM transactions"), {"revision": revision, "data": []})
+        self.assertEqual(self.cli(args, b"DELETE FROM accounts", 2)["conflicts"], [{"code": "read_only"}])
+
+    def test_sql_row_limit_never_returns_partial_data(self):
+        sql = (b"WITH d(n) AS (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) "
+               b"SELECT a.n+b.n+c.n+e.n+f.n AS n FROM d a, d b, d c, d e, d f LIMIT 10001")
+        for options in ([], ["--with-revision"]):
+            with self.subTest(options=options):
+                self.assertEqual(self.cli(["sql", "--stdin", *options], sql, 2),
+                                 dict(saved=False, replayed=False, conflicts=[dict(code="query_row_limit")]))
+
     def test_modes(self):
         self.assertEqual(self.http(DIRECT, expected=400)["conflicts"][0]["code"], "invalid_mode")
         for req, direct, code in [
