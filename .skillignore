@@ -18,6 +18,7 @@ htmlcov/
 *-runtime/
 
 # Runtime data — a ledger, backup, or report must never enter the package
+book/
 data/
 backups/
 reports/

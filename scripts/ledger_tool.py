@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit scratch-only CLI. Body data never chooses a file or capability."""
+"""Local SQLite CLI. Body data never chooses a file or capability."""
 from __future__ import annotations
 
 import argparse
@@ -25,11 +25,12 @@ class Parser(argparse.ArgumentParser):
 
 
 def build_parser():
-    parser = Parser(description="Lazy Ledger · isolated SQLite only")
+    parser = Parser(description="Lazy Ledger · local SQLite")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("init", "query", "sql", "parse", "write", "serve", "backup", "restore"):
         cmd = sub.add_parser(name)
-        cmd.add_argument("--db", required=True, help="absolute path in a private scratch directory")
+        cmd.add_argument("--db", required=name in ("init", "restore"),
+                         help="explicit private scratch path, otherwise use the book beside this skill")
         if name in ("write", "parse", "sql", "restore"):
             cmd.add_argument("--stdin", required=True, action="store_true")
         if name == "init":
@@ -52,6 +53,7 @@ def build_parser():
             cmd.add_argument("--format", choices=("csv", "tsv"), required=True)
         elif name == "serve":
             cmd.add_argument("--port", type=int, default=8765)
+    sub.add_parser("which").set_defaults(db=None)
     return parser
 
 
@@ -72,6 +74,12 @@ def output_dir(path, name):
 def execute(args, stdin):
     name = args.command
     path = commands.isolated_db(args.db, new=name in ("init", "restore"))
+    if name == "which":
+        meta, = commands.read_sql(path, """
+            SELECT book_id, currency, tz, COALESCE((SELECT MAX(revision) FROM operations), 0) AS revision
+            FROM meta
+        """)
+        return dict(meta, db=str(path), skill_dir=str(commands.SKILL_DIR), python=sys.executable)
     if name == "query":
         filters = {k: v for k, v in vars(args).items() if k in ("view", *commands.FILTERS) and v is not None}
         result = commands.query_request(path, filters)

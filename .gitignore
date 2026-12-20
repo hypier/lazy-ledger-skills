@@ -1,6 +1,7 @@
 *-runtime/
 
-# Runtime data — real ledgers, backups, and generated reports stay out of git
+# Runtime data — the daily book lives in the private book/ submodule.
+# Sidecar files stay local; backups and generated reports stay out of git.
 data/
 backups/
 reports/

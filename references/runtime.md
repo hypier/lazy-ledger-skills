@@ -1,9 +1,11 @@
 # 本机运行边界
 
-使用工作树内的 `scripts/ledger`。可信主机显式绑定 `--db`，仅支持系统临时目录
-`/tmp` 或 macOS 临时区内当前用户独占的私有目录，后缀为 .sqlite、.sqlite3 或 .db。
-拒绝相对路径、链接、日常数据目录和已有恢复目标。禁止探测个人文件、热拷数据库、
-使用环境回退、联网同步或把数据库写权限交给 AI。
+使用本技能目录内的 `scripts/ledger which` 核对库路径、编号和修订。日常命令省略
+`--db`。程序打开技能目录下子模块 `book/book.sqlite`。`book` 目录和账本文件限本人访问。
+仅打开已有库，拒绝链接、其他路径和环境变量回退。账本与代码放在同一目录，升级代码时保留 `book` 子模块。
+
+隔离测试用 `--db` 指定系统临时区内的私有绝对路径，后缀为 .sqlite、.sqlite3 或 .db。
+初始化和恢复仅允许全新隔离目标。禁止探测个人文件、热拷数据库、联网同步或把数据库写权限交给 AI。
 
 只读查询使用 `query --view`，可选 `--start`、`--end`、`--account-id`、`--member-id`、
 `--category`、`--offset`、`--limit`。日期含起日、不含止日。`--db` 放在子命令之后。
@@ -13,7 +15,7 @@
 scripts/ledger query --db "$db" --view transactions --start 2032-12-01 --end 2032-12-11 --basis expense --exact-category 餐饮 --limit 20
 ```
 
-复杂分析用 `scripts/ledger sql --db "$db" --stdin --with-revision`，从标准输入传入
+复杂分析用 `scripts/ledger sql --stdin --with-revision`，从标准输入传入
 单条受限 SELECT。联表时给同名列加不同的 `AS` 别名。返回的 `revision` 与 `data`
 行数组来自同一只读快照，空结果也有版本。省略 `--with-revision` 时仍只返回行数组。
 跨查询或翻页时核对每次 `query` 和 `sql` 的版本，同一账本的版本不同就重读参与比较的结果。

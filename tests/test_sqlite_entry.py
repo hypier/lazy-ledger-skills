@@ -40,7 +40,7 @@ class Entry(unittest.TestCase):
     def start_book(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.folder = Path(directory.name)
+        self.folder = Path(directory.name).resolve()
         self.db = self.folder / "scratch.sqlite"
         db.initialize(self.db, book_id="demo")
         self.today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
@@ -382,6 +382,52 @@ class Entry(unittest.TestCase):
         observation = self.http(path="/api/query?view=reconcile", method="GET")
         self.assertEqual(observation["data"]["rows"][0]["latest"]["cents"], 17)
 
+    def test_private_colocated_book(self):
+        skill = self.folder / "lazy-ledger"
+        book = skill / "book"
+        skill.mkdir(mode=0o700)
+        book.mkdir(mode=0o700)
+        skill.chmod(0o700)
+        book.chmod(0o700)
+        target = book / "book.sqlite"
+        with patch.object(commands, "SKILL_DIR", skill), \
+                patch.dict(os.environ, HOME="/ignored", LAZY_LEDGER_FILE=str(self.db)):
+            def denied(path=None, **kwargs):
+                with self.assertRaisesRegex(ValueError, "unsafe_path"):
+                    commands.isolated_db(path, **kwargs)
+
+            denied()
+            denied(target, new=True)
+            db.initialize(target, book_id="colocated")
+            target.chmod(0o600)
+            self.assertEqual(commands.isolated_db(None), target)
+            self.assertEqual(commands.isolated_db(str(target)), target)
+            self.assertEqual(ledger_tool.execute(ledger_tool.build_parser().parse_args(["which"]), None)
+                             ["book_id"], "colocated")
+            self.assertEqual(commands.query_request(None, {"view": "accounts"})["revision"], 0)
+            denied(book / "other.sqlite")
+            denied(book / "../book/book.sqlite")
+            denied(skill.parent / "other" / "book" / "book.sqlite")
+            for node in (book, target):
+                original = node.stat().st_mode
+                node.chmod(original | 0o040)
+                denied()
+                node.chmod(original)
+            for suffix in ("-wal", "-shm", "-journal"):
+                linked = Path(str(target) + suffix)
+                linked.symlink_to(self.db)
+                denied()
+                linked.unlink()
+            for node in (target, book):
+                moved = node.with_name(node.name + ".saved")
+                node.rename(moved)
+                node.symlink_to(moved)
+                denied()
+                node.unlink()
+                moved.rename(node)
+            os.link(target, book / "second")
+            denied()
+
     def test_wrapper_and_isolation(self):
         # Apple SQLite can retain its own WAL and shared-memory index after
         # the fixture writer closes. Invalid commands must touch none of them.
@@ -394,8 +440,8 @@ class Entry(unittest.TestCase):
         argv = str(ROOT / "scripts" / "ledger")
         env = dict(PATH=os.environ["PATH"], HOME=str(self.folder), TMPDIR=str(self.folder),
                    LAZY_LEDGER_FILE=str(self.folder / "ignored.json"), LAZY_LEDGER_HOME=str(self.folder))
-        for args in (["write", "--stdin"], ["write", "--stdin", "--db", "relative.sqlite"],
-                     ["write", "--stdin", "--dire", "--db", str(self.db)], ["request"], ["which"], ["profile", "apply"]):
+        for args in (["write", "--stdin", "--db", str(self.db)], ["write", "--stdin", "--db", "relative.sqlite"],
+                     ["write", "--stdin", "--dire", "--db", str(self.db)], ["request"], ["profile", "apply"]):
             proc = subprocess.run([argv, *args], cwd=self.folder, env=env, capture_output=True, timeout=5)
             self.assertEqual(proc.returncode, 2)
             self.assertEqual(json.loads(proc.stderr)["saved"], False)

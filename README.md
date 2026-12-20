@@ -1,12 +1,15 @@
-# Lazy Ledger · SQLite 隔离开发版
+# Lazy Ledger · SQLite
 
-当前入口只用于本机合成验收。CLI、同源网页和技能共用 SQLite 读写接口。
-旧版迁移和性能验收使用[离线合成工具](tools/migration_v2.md)，不随技能包分发。
+CLI、同源网页和技能共用 SQLite 读写接口。日常账本放在子模块 `book/` 的 `book.sqlite`，
+与代码同一目录，并由独立私有仓库管理。旧版迁移和性能验收使用[离线合成工具](tools/migration_v2.md)，不随技能包分发。
+
+克隆本仓库后执行 `git submodule update --init`，再把 `book` 目录权限收成仅本人可访问。
 
 ## 启动
 
-在仓库根目录使用受信任的本机终端。以下示例只创建一个新空库。所有命令都显式指定
-位于私有临时目录下的数据库，不读取环境中的账本位置。请勿传入个人数据。
+日常使用省略 `--db`，先运行 `scripts/ledger which` 核对库路径、编号和修订。
+合成验收仍在仓库根目录使用受信任的本机终端。以下示例只创建一个新空库。隔离命令都显式指定
+位于私有临时目录下的数据库，不读取环境中的账本位置。请勿把个人数据传入隔离验收。
 
 ```sh
 scratch=$(mktemp -d /tmp/ledger-demo.XXXXXXXX)
@@ -58,5 +61,4 @@ python3 -IB -m unittest discover -s tests -p 'test_sqlite_entry.py' -k same_prev
 `assets/openui/build.json`，可直接运行和打包。使用锁定版本的依赖，在
 `frontend/openui` 运行 `node build.mjs` 可重建全部资源。旧版渲染器的
 `renderer.js`、`renderer.css` 和 `validate.cjs` 仅在本地生成，不随工作台分发。
-请将构建产物与同版本的 Python 查询接口一起验收。日用包另有实例选择和 `which`，
-不能直接用隔离版覆盖。发布前可在隔离实例核对选库、身份和版本。
+请将构建产物与同版本的 Python 查询接口一起验收。发布前核对本机 `which` 的选库、身份和版本。

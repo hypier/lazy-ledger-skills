@@ -1,6 +1,6 @@
 # 备份与恢复
 
-仅受信任的本机操作者按授权执行。使用 `scripts/ledger backup --db "$db"`，
+仅受信任的本机操作者按授权执行。日常使用 `scripts/ledger backup`，
 内核把一致性 JSON 写到库旁专用 backups 目录并返回新文件名。禁止覆盖、复制打开的主库、
 自动同步或上传。只在已确认来源和隔离目标后运行
 `scripts/ledger restore --db "$scratch/new.sqlite" --stdin < "$verified_backup"`。

@@ -1,0 +1,3 @@
+[submodule "book"]
+	path = book
+	url = https://github.com/hypier/lazy-ledger-private-backup.git

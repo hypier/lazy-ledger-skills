@@ -13,6 +13,7 @@ from ..errors import conflict
 from ..write import ACTIONS
 
 MAX_BODY_BYTES = 5_000_000
+SKILL_DIR = Path(__file__).resolve().parents[3]
 VIEWS = ("transactions", "summary", "accounts", "members", "work_funds", "budget", "reconcile")
 FILTERS = ("start", "end", "account_id", "account_ids", "member_id", "category", "exact_category", "basis", "offset", "limit")
 
@@ -54,8 +55,34 @@ def scratch_file(path, suffixes):
     return target
 
 
+def daily_book():
+    return SKILL_DIR / "book" / "book.sqlite"
+
+
+def _check_daily_dir(book):
+    """Only this checkout may open its own existing, private book."""
+    if SKILL_DIR.name != "lazy-ledger":
+        reject("unsafe_path")
+    try:
+        for folder in (SKILL_DIR, book):
+            info = folder.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or folder.resolve(strict=True) != folder):
+                reject("unsafe_path")
+        if book.stat().st_mode & 0o077 or SKILL_DIR.stat().st_mode & 0o022:
+            reject("unsafe_path")
+    except OSError:
+        reject("unsafe_path")
+
+
 def isolated_db(path, *, new=False):
-    db = scratch_file(path, (".db", ".sqlite", ".sqlite3"))
+    # No environment lookup. Creation and restore remain explicit and scratch-only.
+    db = daily_book()
+    daily = not new and (path is None or str(path) == str(db))
+    if daily:
+        _check_daily_dir(db.parent)
+    else:
+        db = scratch_file(path, (".db", ".sqlite", ".sqlite3"))
     try:
         for suffix in ("", "-wal", "-shm", "-journal"):
             try:
@@ -64,7 +91,8 @@ def isolated_db(path, *, new=False):
                 if not new and not suffix:
                     reject("unsafe_path")
                 continue
-            if new or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            if (new or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                    or (daily and info.st_mode & 0o077)):
                 reject("unsafe_path")
     except OSError:
         reject("unsafe_path")

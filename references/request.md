@@ -1,6 +1,6 @@
 # 统一请求与回执
 
-CLI 用 `scripts/ledger write --db "$db" --stdin`。同源网页把同一个 JSON 对象发给
+CLI 用 `scripts/ledger write --stdin`。同源网页把同一个 JSON 对象发给
 `POST /api/write`。AI 只用受控预览与确认接口。账本编号由可信主机提供，版本取当前查询值。
 操作编号按新操作生成，下面仅为虚构样例。
 
