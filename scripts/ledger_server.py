@@ -109,7 +109,7 @@ def make_handler(ledger_path):
                                      csp=WORKBENCH_POLICY)
                     if path in WORKBENCH_ASSETS:
                         asset, mime = WORKBENCH_ASSETS[path]
-                        data = (SKILL_DIR / "assets" / "openui" / asset).read_bytes()
+                        data = (SKILL_DIR / "assets" / asset).read_bytes()
                         return _send(self, 200, body=data, content_type=mime)
                 if self.command == "POST":
                     if path == "/api/write" and not url.query:

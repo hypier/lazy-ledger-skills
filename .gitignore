@@ -31,5 +31,5 @@ htmlcov/
 .venv/
 .workbuddy/
 node_modules/
-frontend/openui/test-results/
+web/test-results/
 

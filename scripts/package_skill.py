@@ -39,7 +39,7 @@ REQUIRED = {
         "image-batch-import", "ledger-schema", "present", "proactive-review",
         "reconcile-imports", "record", "request", "runtime",
     )),
-    *("assets/openui/" + name for name in (*WORKBENCH, "build.json", "THIRD_PARTY_LICENSES.txt")),
+    *("assets/" + name for name in (*WORKBENCH, "build.json", "THIRD_PARTY_LICENSES.txt")),
 }
 
 
@@ -106,7 +106,7 @@ def _source(root: Path, rel: str) -> Path:
 def _manifest(skill_dir: Path) -> dict:
     """The packaged manifest keeps only the workbench files the skill serves."""
     try:
-        root = skill_dir / "assets/openui"
+        root = skill_dir / "assets"
         manifest = json.loads((root / "build.json").read_text(encoding="utf-8"))
         hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in WORKBENCH}
         for name, digest in hashes.items():
@@ -115,7 +115,7 @@ def _manifest(skill_dir: Path) -> dict:
         dependencies = {k: manifest["dependencies"][k] for k in ("react", "react-dom", "scheduler")}
         return {"dependencies": dependencies, "sha256": hashes}
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        raise ValidationError("OpenUI assets need rebuilding: " + str(exc)) from exc
+        raise ValidationError("Workbench assets need rebuilding: " + str(exc)) from exc
 
 
 def validate(skill_dir: Path) -> tuple[str, list[str]]:
@@ -171,7 +171,7 @@ def package(skill_dir: Path, output_dir: Path) -> tuple[Path, list[str]]:
         raise ValidationError("refusing to replace an existing package target")
     with zipfile.ZipFile(target, "x", zipfile.ZIP_DEFLATED) as archive:
         for rel in included:
-            if rel == "assets/openui/build.json":
+            if rel == "assets/build.json":
                 archive.writestr(f"{name}/{rel}", json.dumps(_manifest(skill_dir), indent=2) + "\n")
             else:
                 archive.write(_source(skill_dir, rel), f"{name}/{rel}")

@@ -49,14 +49,14 @@ scripts/ledger serve --db "$db" --port 0
 
 ```sh
 python3 -IB -m unittest discover -s tests -p 'test_sqlite_entry.py' -k same_preview_confirm_and_query
-(cd frontend/openui && npm test)
+(cd web && npm test)
 ```
 
 需要核对桌面和手机的实际操作与落盘回执时，在装有 Swift 的 macOS 上运行
 `RUN_ENTRY_WEBKIT=1 python3 -IB -m unittest discover -s tests -p 'test_sqlite_entry.py' -k webkit`。
 发布时另查 `python3 -IB scripts/package_skill.py --validate-only` 和 `tests/test_installed_skill.py`。
 
-页面源码位于 `frontend/openui/src`。仓库保留工作台的 JS、CSS 和完整构建摘要
-`assets/openui/build.json`，可直接运行和打包。使用锁定版本的依赖，在
-`frontend/openui` 运行 `node build.mjs` 可重建工作台资源。
+页面源码位于 `web/src`。仓库保留工作台的 JS、CSS 和完整构建摘要
+`assets/build.json`，可直接运行和打包。使用锁定版本的依赖，在
+`web` 运行 `node build.mjs` 可重建工作台资源。
 请将构建产物与同版本的 Python 查询接口一起验收。发布前核对本机 `which` 的选库、身份和版本。

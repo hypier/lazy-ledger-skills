@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { allocationLabel, configSummary, editTime, formPayload, importOptions, manualDefault, normalizeShanghaiTime, splitMode, toShanghaiDateTimeLocal } from '../frontend/openui/src/v5/entries/fields.mjs';
-import { previewRequest, confirmation, decide, setWorkReceipt, write } from '../frontend/openui/src/workbench-api.mjs';
+import { allocationLabel, configSummary, editTime, formPayload, importOptions, manualDefault, normalizeShanghaiTime, splitMode, toShanghaiDateTimeLocal } from '../web/src/v5/entries/fields.mjs';
+import { previewRequest, confirmation, decide, setWorkReceipt, write } from '../web/src/workbench-api.mjs';
 
 const form = fields => {
   const data = new FormData();

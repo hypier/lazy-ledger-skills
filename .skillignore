@@ -38,5 +38,5 @@ lazy-ledger*.csv
 .gitignore
 README.md
 tests/
-frontend/
+web/
 node_modules/

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { workbench } from '../frontend/openui/src/workbench-api.mjs';
-import { incomeForMonth, monthlyTrend, repaymentPlan } from '../frontend/openui/src/workbench-view.mjs';
+import { workbench } from '../web/src/workbench-api.mjs';
+import { incomeForMonth, monthlyTrend, repaymentPlan } from '../web/src/workbench-view.mjs';
 
 function api(t, accounts = [], reads = [], settings = {}, movements) {
   const requests = [];

@@ -5,10 +5,9 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
-const out = path.resolve(root, '../../assets/openui');
+const out = path.resolve(root, '../assets');
 const production = {
   'process.env.NODE_ENV': '"production"',
-  'process.env.OPENUI_TELEMETRY_DISABLED': '"1"',
   'process.env.DO_NOT_TRACK': '"1"'
 };
 await build({ absWorkingDir: root, entryPoints: ['src/workbench.jsx'], outfile: `${out}/workbench.js`,

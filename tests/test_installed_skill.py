@@ -64,7 +64,7 @@ class InstalledSkillTest(ScratchCase):
                         self.assertEqual(json.loads(response.read())["data"], self.query(view))
                     conn.request("GET", "/app")
                     page = conn.getresponse().read()
-                    root = self.scripts.parent / "assets/openui"
+                    root = self.scripts.parent / "assets"
                     for name, digest in json.loads((root / "build.json").read_bytes())["sha256"].items():
                         path = "/app/" + name
                         self.assertIn(path.encode(), page)
@@ -106,7 +106,7 @@ class InstalledSkillTest(ScratchCase):
     def test_packaging_rejects_filtered_required_runtime_resource(self):
         root = self.source()
         for resource in ("scripts/ledger_core/schema.sql", "scripts/ledger_server.py",
-                         "scripts/ledger_core/adapters/commands.py", "assets/openui/workbench.*"):
+                         "scripts/ledger_core/adapters/commands.py", "assets/workbench.*"):
             with self.subTest(path=resource):
                 (root / ".skillignore").write_text("\n" + resource + "\n")
                 with self.assertRaisesRegex(ValidationError, "filtered"):
@@ -118,7 +118,7 @@ class InstalledSkillTest(ScratchCase):
                     "data/profile.md", "references/local.md", "scripts/ledger_core/private.py",
                     "scripts/ledger_core/adapters/runtime_cli.py", "scripts/ledger_audit.py",
                     "scripts/migrate.py", "migration.zip", "migration/manifest.json", "backup.json",
-                    "assets/openui/renderer.js", "assets/openui/test.sqlite3"):
+                    "assets/renderer.js", "assets/test.sqlite3"):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_text("PRIVATE_SENTINEL")
         archive, included = package(root, self.root / "dist")
@@ -126,7 +126,7 @@ class InstalledSkillTest(ScratchCase):
         with zipfile.ZipFile(archive) as bundle:
             for path in bundle.namelist():
                 self.assertNotIn(b"PRIVATE_SENTINEL", bundle.read(path))
-            prefix = "lazy-ledger/assets/openui/"
+            prefix = "lazy-ledger/assets/"
             manifest = json.loads(bundle.read(prefix + "build.json"))
             self.assertEqual(set(manifest["sha256"]), {"workbench.js", "workbench.css"})
             for name, digest in manifest["sha256"].items():
@@ -167,6 +167,6 @@ class InstalledSkillTest(ScratchCase):
         with self.assertRaisesRegex(ValidationError, "missing references"):
             validate(root)
         shutil.copy2(ROOT / "SKILL.md", guide)
-        (root / "assets/openui/workbench.js").write_text("changed")
+        (root / "assets/workbench.js").write_text("changed")
         with self.assertRaisesRegex(ValidationError, "workbench.js"):
             validate(root)
