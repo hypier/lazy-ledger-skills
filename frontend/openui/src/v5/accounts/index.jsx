@@ -88,6 +88,7 @@ function FinancePage({ accounts, funds, month, filters, navigate, privateMode, h
         </div>}
       </> : accounts ? <>
         <AccountBalances key={accountId} accountId={accountId} {...controls}
+          editArchived={row => open('account', row, data)}
           assets={view.assets} assetError={view.assetError} retry={retry} />
         {!privateMode && <section aria-label="账户管理">
           <div className="fa-inline">
@@ -96,10 +97,14 @@ function FinancePage({ accounts, funds, month, filters, navigate, privateMode, h
             <button type="button" className="fa-action" onClick={() => open('reconcile', null, data)}>确认余额</button>
             <button type="button" onClick={() => navigate('work_funds')}>工作资金</button>
           </div>
-          {data.accounts.map(a => <div key={a.id} className="fa-line">
-            <span>{a.name} · {a.id} · {a.owner_id || '持有人未确认'}</span>
-            <button type="button" onClick={() => open('account', a, data)}>编辑账户</button>
-          </div>)}
+          {data.account_balance_groups.filter(g => g.accounts.length).map(group =>
+            <div key={group.id} role="group" aria-label={group.label}>
+              <h3 className="fa-management-group">{group.label}</h3>
+              {group.accounts.map(a => <div key={a.id} className="fa-line fa-managed-account">
+                <span>{a.name}<small>{a.id} · {a.owner_id || '持有人未确认'}</small></span>
+                <button type="button" onClick={() => open('account', a, data)}>编辑账户</button>
+              </div>)}
+            </div>)}
           <details><summary>核对记录与合核范围</summary>
             {data.observations.map((o, i) => <p key={i}>{o.observed_on} · {o.scope_key} · 确认 {amountText(o.cents / 100)} · 当日账面 {amountText(o.balance / 100)} · 差额 {amountText(o.difference / 100)}</p>)}
           </details>

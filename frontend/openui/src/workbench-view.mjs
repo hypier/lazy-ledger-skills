@@ -12,23 +12,51 @@ const period = month => {
   return { start: month + '-01', end: new Date(Date.UTC(year, index, 1)).toISOString().slice(0, 10) };
 };
 
+// The legacy merge left an empty, archived account without a merge flag.
+// Keep other zero-balance accounts and show this one again if it has activity.
+function mergedPlaceholder(row) {
+  return row.id === 'acc_cmb_zhaozhaobao' && row.archived && row.role === 'household' &&
+    row.balance === 0 && row.inflow === 0 && row.outflow === 0 && !row.confirmed && !row.opening_confirmed;
+}
+
+function balanceTotals(accounts) {
+  let assets = 0, liabilities = 0;
+  for (const { balance_cents: cents } of accounts) {
+    if (!Number.isSafeInteger(cents)) return null;
+    if (cents > 0) assets += cents;
+    else liabilities -= cents;
+  }
+  if (!Number.isSafeInteger(assets) || !Number.isSafeInteger(liabilities)) return null;
+  return { assets: major(assets), liabilities: major(liabilities), net_assets: major(assets - liabilities) };
+}
+
 function accountView(data) {
-  const accounts = data.rows.map(row => {
+  const accounts = data.rows.filter(row => !mergedPlaceholder(row)).map(row => {
     const obs = row.confirmed;
-    return { ...row, balance: metric(row, 'balance'), observed: obs && {
+    return { ...row, archived: !!row.archived, balance_cents: row.balance ?? row.balance_cents,
+      balance: metric(row, 'balance'), observed: obs && {
       date: obs.observed_on, amount: major(obs.cents), scope_confirmed: true,
       book_balance_at_observation: major(obs.balance), book_difference: metric(obs, 'difference'),
     } };
   });
+  const active = accounts.filter(a => !a.archived);
+  // One account list drives both the displayed subtotal and the report queries.
+  // Allocation members are independent of the account that received or paid the money.
+  const household = active.filter(a => a.role === 'household');
+  const memberAccountId = 'acc_family_baobao';
+  const group = (id, label, rows) => ({ id, label, accounts: rows, account_ids: rows.map(a => a.id) });
+  const personal = group('other', '本人账户', household.filter(a => a.id !== memberAccountId));
+  const family = group('family', '家庭成员账户', household.filter(a => a.id === memberAccountId));
+  const personalTotals = balanceTotals(personal.accounts);
+  personal.book_total = personalTotals?.net_assets;
   const totals = data.totals;
   return {
-    accounts, account_balance_groups: ['household', 'work'].map(role => ({
-      id: role === 'work' ? 'work' : 'other', label: role === 'work' ? '工作账户' : '主账户',
-      account_ids: accounts.filter(a => a.role === role).map(a => a.id),
-    })),
+    accounts, personal_totals: personalTotals,
+    personal_unknown_openings: personal.accounts.filter(a => !a.opening_confirmed).map(a => a.id),
+    account_balance_groups: [personal, family, group('work', '工作账户', active.filter(a => a.role === 'work'))],
     totals: { assets: metric(totals, 'assets'), liabilities: metric(totals, 'liabilities'),
       net_assets: major(totals.net_assets) },
-    unknown_openings: accounts.filter(a => !a.opening_confirmed).map(a => a.id),
+    unknown_openings: active.filter(a => !a.opening_confirmed).map(a => a.id),
     unknown_count: data.unknown_count,
   };
 }
@@ -73,6 +101,8 @@ async function entries(params, read, filters, accounts) {
   const keys = { account: 'account_id', account_scope: 'account_id', member: 'member_id', category: 'category' };
   const where = { ...filters };
   for (const [name, key] of Object.entries(keys)) if (params.get(name)) where[key] = params.get(name);
+  // Explicit account history and linked originals can be outside the default scope.
+  if (where.account_id || params.has('id') || params.get('all_accounts') === '1') delete where.account_ids;
   const search = (params.get('query') || '').toLowerCase();
   const basis = params.get('basis');
   const report = ['income', 'expense', 'refund', 'net', 'net_expense'].includes(basis);
@@ -125,29 +155,38 @@ export async function workbench(params, signal) {
   const read = (name, filters) => query(name, filters, meta, signal);
   const today = new Intl.DateTimeFormat('sv-SE', { timeZone: meta.tz }).format(new Date());
   const month = params.get('month') || today.slice(0, 7);
-  const filters = period(month);
+  const dates = period(month);
   const page = params.get('screen') || (params.has('page') ? 'entries' : 'overview');
   const chart = month !== 'all' && ['overview', 'stats'].includes(page);
-  const [summary, accountData, funds, budget, members, reconcile] = await Promise.all([
-    read('summary', filters), read('accounts', {}),
-    ['overview', 'accounts', 'work_funds'].includes(page) ? read('work_funds', filters) : null,
+  const accountData = await read('accounts', {});
+  const assets = accountView(accountData);
+  const { accounts, account_balance_groups } = assets;
+  const [personal, family] = account_balance_groups;
+  const filters = { ...dates, account_ids: JSON.stringify(personal.account_ids) };
+  const [summary, funds, budget, familySummary, reconcile] = await Promise.all([
+    read('summary', filters),
+    ['overview', 'work_funds'].includes(page) ? read('work_funds', filters) : null,
     month !== 'all' && (chart || page === 'budget') ? read('budget', filters) : null,
-    page === 'stats' ? read('members', filters) : null,
+    page === 'accounts' && family.accounts.length
+      ? read('summary', { ...dates, account_ids: JSON.stringify(family.account_ids) }) : null,
     page === 'accounts' ? read('reconcile', {}) : null,
   ]);
   const totals = mapAmounts(summary.totals);
   if (!['income','expense','refund','net'].every(k => Number.isFinite(totals[k]))) throw new Error('汇总数据不完整。');
   const observations = (reconcile?.rows || []).flatMap(scope =>
     scope.history.map(obs => ({ ...obs, scope_key: scope.scope_key ?? obs.scope_key })));
-  const assets = accountView(accountData);
-  const { accounts, account_balance_groups } = assets;
-  const membership = summary.members || Object.fromEntries((members?.rows || []).map(
-    m => [m.member_id, m.totals || m]));
+  const membership = summary.members || {};
   const by_income_member = Object.fromEntries(Object.entries(membership).map(([id, m]) => [id, major(m.income)]));
-  const transactions = page === 'entries' ? await entries(params, read, filters, accounts) : undefined;
+  const transactions = page === 'entries' ? await entries(params, read, filters, accountData.rows) : undefined;
   const categories = [...new Set([...Object.keys(meta.settings?.categories || {}),
     ...Object.values(summary.budgets || {}).flatMap(month => Object.keys(month).filter(Boolean))])];
-  const options = { accounts, categories, sources: summary.sources || [], methods: summary.channels || [] };
+  const selected = params.get('account') || params.get('account_scope');
+  // A saved history link must keep its original account filter visible.
+  const choices = page === 'entries' && params.get('all_accounts') !== '1'
+    ? accounts.filter(a => personal.account_ids.includes(a.id) || a.id === selected) : [...accounts];
+  const options = { accounts: choices, categories, sources: summary.sources || [], methods: summary.channels || [] };
+  const merged = selected && accountData.rows.find(a => a.id === selected && mergedPlaceholder(a));
+  if (merged) options.accounts.push({ id: merged.id, name: merged.name + '（已合并）' });
   const by_day = chart ? Object.entries(summary.daily).map(([date, { counts, totals }]) => ({
     date, counts, count: counts.income + counts.expense + counts.refund, ...mapAmounts(totals),
   })).sort((a, b) => a.date.localeCompare(b.date)) : [];
@@ -158,6 +197,7 @@ export async function workbench(params, signal) {
     by_type: Object.keys(kinds).map(id => ({ id, label: kinds[id], count: summary.counts[id], amount: totals[id] })),
   };
   return { ...meta, screen: page, today, month, months: monthsInBook(meta, month), assets, accounts, account_balance_groups,
+    family_income: metric(familySummary?.totals, 'income'),
     observations, members: membership, by_income_member, options, totals, transactions, monthly_report,
     by_day: Object.fromEntries(by_day.map(row => [row.date, row.expense])), by_category,
     work_funds: funds && fundsView(funds, accounts, filters.end), budgets: budget ? budgetView(budget) : [],

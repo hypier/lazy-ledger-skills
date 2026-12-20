@@ -3,8 +3,8 @@ import { displayMoney } from '../../money-display.mjs';
 
 export const ReportContext = createContext(null);
 export const useReport = () => useContext(ReportContext);
-export const metrics = { income: '家庭收入', expense: '支出', refund: '退款' };
-export const types = { ...metrics, income: '收入', transfer: '转账', balance_adjustment: '余额调整' };
+export const metrics = { income: '收入', expense: '支出', refund: '退款' };
+export const types = { ...metrics, transfer: '转账', balance_adjustment: '余额调整' };
 export const palette = ['#49b398', '#748fff', '#ffb287', '#b79aee', '#77b5fa', '#e79ea1', '#f3cc77', '#90a9c9'];
 export const range = period => typeof period === 'string' ? period :
   period?.start && period.end ? period.start + ' 至 ' + period.end : period?.label || period?.month;

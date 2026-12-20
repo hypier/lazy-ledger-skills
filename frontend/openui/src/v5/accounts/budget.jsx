@@ -80,7 +80,7 @@ export function BudgetProgress({ data, amount, amountText, privateMode, privacy,
     </section>
     <section aria-label="预算">
       <div className="fa-line"><h2>分类预算</h2>{editor}</div>
-      <p className="fa-note">按计入预算的支出统计，退款不抵扣已用金额。分类预算与总预算分别设置。</p>
+      <p className="fa-note">只统计本人账户的预算支出，退款不抵扣已用金额。分类预算与总预算分别设置。</p>
       {!categories.length ? <p className="fa-empty">{total ? '该月尚未设置分类预算。' : '该月尚未设置预算。'}</p> :
         <ul className="fa-list">
           {categories.map(row => <li key={row.id}>

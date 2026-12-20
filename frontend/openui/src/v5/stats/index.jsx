@@ -6,17 +6,20 @@ import './stats.css';
 
 function Members() {
   const { data, money, open, hidden } = useReport();
-  return <div className="ls-columns">
-    {Object.entries({ ...metrics, net: '结余' }).map(([basis, title]) =>
-      <Section key={basis} title={'成员' + title}>
-        {Object.entries(data.members).map(([id, member]) => <button key={id} type="button" className="ls-pair"
-          onClick={() => open({ member: id, basis })}>
-          <span>{hidden ? '成员' : ({ untagged: '未标注', unassigned: '未分配' })[id] || id}</span>
-          <strong>{money(member[basis] == null ? null : member[basis] / 100)}</strong>
-        </button>)}
-        {!Object.keys(data.members).length && <p className="ls-note">本期暂无成员数据。</p>}
-      </Section>)}
-  </div>;
+  return <>
+    <p className="ls-note">仅统计本人账户的流水，按每笔收支的成员分摊展示。</p>
+    <div className="ls-columns">
+      {Object.entries({ ...metrics, net: '结余' }).map(([basis, title]) =>
+        <Section key={basis} title={'成员' + title}>
+          {Object.entries(data.members).map(([id, member]) => <button key={id} type="button" className="ls-pair"
+            onClick={() => open({ member: id, basis })}>
+            <span>{hidden ? '成员' : ({ untagged: '未标注', unassigned: '未分配' })[id] || id}</span>
+            <strong>{money(member[basis] == null ? null : member[basis] / 100)}</strong>
+          </button>)}
+          {!Object.keys(data.members).length && <p className="ls-note">本期暂无成员数据。</p>}
+        </Section>)}
+    </div>
+  </>;
 }
 
 const dimensions = [
@@ -54,7 +57,7 @@ function Totals({ monthly }) {
   const { month, last_recorded: last, totals, count } = report;
   const counts = Object.fromEntries(report.by_type.map(row => [row.id, row.count]));
   const target = monthly ? 'stats' : 'monthly';
-  return <section aria-label="本月收支摘要">
+  return <section aria-label="本人账户本月收支摘要">
     <div className="ls-head ls-period">
       <span>{month.slice(0, 4)} 年 {Number(month.slice(5))} 月　{count == null ? '' : '已记录 ' + count + ' 笔'}
         {last && <span>记录至 {Number(last.slice(8))} 日</span>}</span>
@@ -63,8 +66,8 @@ function Totals({ monthly }) {
       </button>
     </div>
     <div className="ls-hero">
-      <div className="ls-net">本月结余<strong>{money(totals.net)}</strong>
-        <small>家庭收入 ＋ 退款 − 支出</small></div>
+      <div className="ls-net">本月个人结余<strong>{money(totals.net)}</strong>
+        <small>本人账户收入 ＋ 退款 − 支出</small></div>
       <div className="ls-metrics">{Object.entries(metrics).map(([basis, label]) =>
         <button type="button" key={basis} onClick={() => open({ basis })} aria-label={'查看本月' + label + '流水'}
           aria-description={money(totals[basis]) + ' · ' + (counts[basis] ?? '—') + ' 笔'}>
@@ -72,7 +75,7 @@ function Totals({ monthly }) {
           <strong>{money(totals[basis])}</strong><small>{counts[basis] ?? '—'} 笔</small>
         </button>)}</div>
     </div>
-    {count === 0 && <p className="ls-note">该月没有已记录的流水。空白月份不能视为零消费。</p>}
+    {count === 0 && <p className="ls-note">该月本人账户没有已记录的收支。空白月份不能视为零消费。</p>}
   </section>;
 }
 

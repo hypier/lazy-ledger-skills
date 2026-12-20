@@ -12,16 +12,15 @@ export function workAccountIds(data) {
 // can refer to a historical month. Neither net figure is a cash balance.
 export function FundsOverview({ view, privateMode, open }) {
   const funds = view.work_funds;
-  if (!funds || !(funds.work_accounts.length || funds.custody.length || funds.by_income_member.length)) return null;
+  if (!funds || !(funds.pending || funds.income || funds.work_accounts.some(a => !a.archived))) return null;
   const format = value => privateMode ? '••••••' : money(value, view.currency);
-  return <section className="wf-overview" aria-label="家庭自有资金">
+  return <section className="wf-overview" aria-label="本人自有资金">
     <div className="wf-line">
-      <strong>家庭自有净额 <b>{format(funds.available)}</b></strong>
-      <span>家庭账面净资产 <b>{format(funds.household_balance)}</b></span>
+      <strong>本人自有净额 <b>{format(funds.available)}</b></strong>
       <span>代管待转 <b>{format(funds.pending)}</b></span>
       <button type="button" onClick={() => open('work_funds')}>工作资金<Icon name="arrow" /></button>
     </div>
-    <small>截至 {funds.as_of}，自有净额已扣除家庭账户中仍待转出的代管款。</small>
+    <small>截至 {funds.as_of}，自有净额已扣除待转代管款。</small>
   </section>;
 }
 
@@ -75,14 +74,21 @@ export function FundsPanel({ data, navigate, amount, privacy, privateMode }) {
   if (!funds) return <p role="alert" className="fa-error">当前账本服务未提供工作资金明细。</p>;
   const { month } = data;
   const entries = filters => navigate('entries', { month, filters: { basis: 'work', ...filters } });
+  const active = funds.work_accounts.filter(a => !a.archived);
+  const archived = funds.work_accounts.filter(a => a.archived);
+  const accountRow = account => <button type="button" key={account.id} className="wf-row"
+    onClick={() => navigate('accounts', { month, filters: { account: account.id } })}>
+    <span>{privateMode ? '工作账户' : account.name}</span>
+    <span>{amount(account.balance)}<Icon name="arrow" /></span>
+  </button>;
   return <>
     <section className="fa-hero wf-hero" aria-label="工作资金余额">
       <dl className="fa-totals">
         <div className="fa-net"><dt>代管待转 {privacy}</dt><dd>{amount(funds.pending)}</dd></div>
-        <div><dt>家庭账面净资产</dt><dd>{amount(funds.household_balance)}</dd></div>
-        <div><dt>家庭自有净额</dt><dd>{amount(funds.available)}</dd></div>
+        <div><dt>本人账面净资产</dt><dd>{amount(funds.household_balance)}</dd></div>
+        <div><dt>本人自有净额</dt><dd>{amount(funds.available)}</dd></div>
       </dl>
-      <p className="fa-note">截至 {funds.as_of}，家庭自有净额已扣除家庭账户中仍待转出的代管款。工作账户单列。</p>
+      <p className="fa-note">截至 {funds.as_of}，本人自有净额为本人账面净资产减去待转代管款。工作账户单列。</p>
     </section>
     <div className="wf-split">
       <section aria-label="工作所得">
@@ -103,13 +109,12 @@ export function FundsPanel({ data, navigate, amount, privacy, privateMode }) {
           <h2>工作账户</h2>
           <button type="button" onClick={() => navigate('accounts', { month })}>管理账户<Icon name="arrow" /></button>
         </div>
-        {!funds.work_accounts.length && <p className="fa-empty">尚未指定工作账户。</p>}
-        {funds.work_accounts.map(account =>
-          <button type="button" key={account.id} className="wf-row"
-            onClick={() => navigate('accounts', { month, filters: { account: account.id } })}>
-            <span>{privateMode ? '工作账户' : account.name}{account.archived && ' · 已归档'}</span>
-            <span>{amount(account.balance)}<Icon name="arrow" /></span>
-          </button>)}
+        {!active.length && <p className="fa-empty">暂无在用的工作账户。</p>}
+        {active.map(accountRow)}
+        {archived.length > 0 && <details>
+          <summary>归档账户 · {archived.length} 个</summary>
+          {archived.map(accountRow)}
+        </details>}
         {!!funds.work_accounts.length && <p className="fa-note">工作账户列当前账面余额。选择账户可核对当前实账。</p>}
       </section>
     </div>

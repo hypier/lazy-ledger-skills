@@ -65,6 +65,11 @@
   & .fa-totals dd { font-size: clamp(23px, 2.2vw, 32px); letter-spacing: -.03em; }
   & .fa-net { order: -1; padding-right: 20px; border-right: 1px solid #d5e1ea; }
   & .fa-net dd, & .fa-available { display: block; font-size: clamp(34px, 3.6vw, 52px); line-height: 1.2; letter-spacing: -.035em; margin: 8px 0; }
+  & .fa-household { margin-top: 14px; padding-top: 8px; border-top: 1px solid #d5e1ea; color: var(--fa-muted); font-size: 14px; }
+  & .fa-household summary { color: inherit; }
+  & .fa-household strong { color: var(--fa-ink); }
+  & .fa-household p { margin-top: 4px; }
+  & .fa-group th small { display: inline-block; margin-left: 12px; }
   & .fa-credit { margin-top: 6px; font-size: 15px; }
   & .fa-credit .fa-line { border-bottom: 1px solid var(--fa-line); padding: 6px 0; }
   & .fa-credit .fa-line > span { color: var(--fa-muted); margin-right: auto; }
@@ -76,8 +81,16 @@
   & th { font-weight: 500; }
   & thead th { font-size: 14px; color: var(--fa-muted); }
   & .fa-group { background: #f5f8fb; color: var(--fa-muted); }
+  & .fa-management-group { margin: 16px 0 4px; padding: 8px 12px; background: #f5f8fb; font-size: 15px; font-weight: 600; }
+  & .fa-managed-account { padding: 8px 0; border-bottom: 1px solid var(--fa-line); }
+  & .fa-managed-account > span { flex: 1; min-width: 0; }
   & .fa-group strong, & .fa-group th { color: var(--fa-ink); font-weight: 600; }
   & .fa-group strong { margin-left: 8px; }
+  & .fa-archive th { padding-block: 4px; background: #f5f8fb; grid-column: 1 / -1; }
+  & .fa-archive button { width: 100%; justify-content: flex-start; color: var(--fa-muted); font-size: 15px; }
+  & .fa-archive button[aria-expanded="true"] svg { transform: rotate(90deg); }
+  & .fa-archive span { padding: 0 8px; border-radius: 12px; background: var(--fa-line); font-size: 13px; }
+  & .fa-account .fa-archived-meta button { min-height: 32px; margin-left: 12px; color: var(--fa-green); }
   & .fa-account[aria-current="true"] { background: var(--fa-soft); }
   & .fa-target { margin-top: 8px; color: var(--fa-green); font-weight: 500; }
   & .fa-account button, & .fa-category { padding-left: 0; color: var(--fa-ink); text-align: left; justify-content: flex-start; gap: 12px; }

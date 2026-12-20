@@ -170,7 +170,7 @@ export function Fields({ action, data, row = {}, month, target }) {
       </select></label>
       <label>持有人编号<input name="owner_id" list="members" defaultValue={row.owner_id} /></label>
       <label>核对组<input name="recon_group" defaultValue={row.recon_group} /></label>
-      <label>主账户设置<select name="default"><option value="">保留现有默认户</option>
+      <label>默认账户设置<select name="default"><option value="">保留现有默认户</option>
         <option value="yes">设为默认户</option></select></label>
       <label>期初余额<input name="opening" required defaultValue={decimal(row.opening_cents ?? 0)} /></label>
       <label>期初状态<select name="opening_confirmed" defaultValue={row.opening_confirmed ?? 0}>
@@ -182,14 +182,28 @@ export function Fields({ action, data, row = {}, month, target }) {
       <label>分类（留空为总额）<input name="category" defaultValue={row.category} /></label>
       <label>额度<input name="amount" inputMode="decimal" required defaultValue={decimal(row.cents ?? row.limit_cents)} /></label>
     </>;
-    case 'reconcile': return <>
-      <p className="ve-wide">仅记录确认事实。合核请勾选所有相关账户，账面金额保持不变。</p>
-      {data.accounts.map(a => <div className="ve-answer" key={a.id}>
-        <label><input name="accounts" value={a.id} type="checkbox" />{a.name} · {a.id}</label>
-      </div>)}
-      <label>核对日期<input name="observed_on" type="date" required defaultValue={data.today} /></label>
-      <label>确认余额<input name="amount" required /></label>
-    </>;
+    case 'reconcile': {
+      const archived = data.accounts.filter(a => a.archived);
+      const choice = a => <div className="ve-answer" key={a.id}>
+        <label><input name="accounts" value={a.id} type="checkbox" />{a.name}
+          {data.accounts.some(other => other.id !== a.id && other.name === a.name) && ' · ' + a.id}
+        </label>
+      </div>;
+      return <>
+        <p className="ve-wide">仅记录确认事实。合核请勾选所有相关账户，账面金额保持不变。</p>
+        {data.account_balance_groups.filter(g => g.accounts.length).map(group =>
+          <fieldset key={group.id} className="ve-wide ve-account-group">
+            <legend>{group.label}</legend>
+            <div className="ve-grid">{group.accounts.map(choice)}</div>
+          </fieldset>)}
+        {archived.length > 0 && <details className="ve-wide ve-original">
+          <summary>归档账户 · {archived.length} 个</summary>
+          {archived.map(choice)}
+        </details>}
+        <label>核对日期<input name="observed_on" type="date" required defaultValue={data.today} /></label>
+        <label>确认余额<input name="amount" required /></label>
+      </>;
+    }
     default: return <Transaction {...{ action, data, row }} />;
   }
 }

@@ -5,14 +5,14 @@ import { FundsOverview } from '../accounts/index.jsx';
 import './shell.css';
 
 const pages = {
-  overview: ['总览', '家庭财务总览', 'overview'],
+  overview: ['总览', '个人财务总览', 'overview'],
   entries: ['流水', '流水明细', 'transactions'],
   accounts: ['账户', '资金账户', 'accounts'],
   work_funds: ['工作资金', '工作资金', 'work_funds'],
-  budget: ['预算', '家庭预算', 'budget'],
-  stats: ['统计', '统计分析', 'reports'],
+  budget: ['预算', '个人预算', 'budget'],
+  stats: ['统计', '个人统计', 'reports'],
   more: ['更多', '更多', 'more'],
-  monthly: ['月报', '月度报表', 'monthly'],
+  monthly: ['月报', '个人月报', 'monthly'],
   checkup: ['体检', '账目体检与核对', 'reconcile'],
   review: ['待核对', '待核对', 'review'],
 };
@@ -403,15 +403,14 @@ function HeroAmount({ value, currency, privateMode }) {
 function FlowDetails({ view, money, privateMode, drill, close }) {
   const { work, transfers, transactions, by_income_member: members = {} } = view;
   const figure = (label, value) => <span className="v5-detail-value">{label} {money(value)}</span>;
-  return <Dialog title="本月结余明细" close={close}>
-    <p>家庭收入 ＋ 退款 − 支出</p>
-    <h3>成员收入</h3>
+  return <Dialog title="本月个人结余明细" close={close}>
+    <p>本人账户收入 ＋ 退款 − 支出</p>
+    <h3>本人账户收入按成员分配</h3>
     {Object.entries(members).map(([member, amount]) =>
       <button type="button" className="v5-detail" key={member} onClick={() => drill({ basis: 'income', member })}>
-        {{ unassigned: '未分配', untagged: '未标注' }[member] || member}<b>{money(amount)}</b>
+        {privateMode ? '成员' : { unassigned: '未分配', untagged: '未标注' }[member] || member}<b>{money(amount)}</b>
       </button>)}
     {!Object.keys(members).length && <p>暂无可列示的成员收入。</p>}
-    <p>家庭收入按分配统计，成员归属与账户持有人分开。</p>
     {transfers && <>
       <button type="button" className="v5-detail" onClick={() => drill({ basis: 'transfer' })}>
         转账 {transfers.count} 笔<b>{money(transfers.total)}</b>
@@ -430,38 +429,41 @@ function FlowDetails({ view, money, privateMode, drill, close }) {
         <span>{row.occurred_at.slice(5, 10)} · {privateMode ? '流水' : row.merchant || row.note || row.category || '未分类'}</span>
         <b>{money(row.amount)}</b>
       </button>)}
-    <button type="button" className="v5-detail" onClick={() => drill({})}>全部流水<Icon name="next" /></button>
+    <button type="button" className="v5-detail" onClick={() => drill({})}>查看本人账户流水<Icon name="next" /></button>
   </Dialog>;
 }
 
 function Summary({ view, accounts, accountError, comparison, open, drill, money, privateMode, onPrivacyChange }) {
   const [details, setDetails] = useState(false);
-  const assets = accounts?.totals;
-  const unknown = accounts?.unknown_openings?.length;
+  const assets = accounts?.personal_totals;
+  const unknown = accounts?.personal_unknown_openings?.length;
   const netChange = comparison?.net_change_pct;
   const samePeriod = comparison?.totals?.net == null || comparison.totals.net === view.totals.net;
-  const assetNote = view.month !== today().slice(0, 7) || unknown ? '当前账面' : '';
-  return <section className="v5-summary" aria-label="家庭资产与本月收支">
+  const assetNote = [
+    view.month !== today().slice(0, 7) && '当前账面',
+    unknown > 0 && unknown + ' 户期初未确认',
+    accounts?.unknown_count > 0 && accounts.unknown_count + ' 笔未指定账户，未计入',
+  ].filter(Boolean).join(' · ');
+  return <section className="v5-summary" aria-label="本人账户资产与本月收支">
     <div className="v5-panel">
       <div className="v5-caption">
-        <h2><button type="button" onClick={() => open('accounts')}>家庭净资产</button></h2>
+        <h2><button type="button" onClick={() => open('accounts')}>本人账户小计</button></h2>
         <Privacy {...{ privateMode, onPrivacyChange }} />
-        <small>{assetNote}{unknown > 0 && ' · ' + unknown + ' 户期初未确认'}
-          {accounts?.unknown_count > 0 && ' · ' + accounts.unknown_count + ' 笔未指定账户'}</small>
+        {assetNote && <small>{assetNote}</small>}
       </div>
-      <button type="button" className="v5-hero" aria-label={'查看账户，当前账面净资产 ' + money(assets?.net_assets)} onClick={() => open('accounts')}>
-        {!assets && !accountError ? <small role="status">读取资产中…</small> :
+      <button type="button" className="v5-hero" aria-label={'查看账户，本人当前账面净资产 ' + money(assets?.net_assets)} onClick={() => open('accounts')}>
+        {!accounts && !accountError ? <small role="status">读取资产中…</small> :
           <HeroAmount value={assets?.net_assets} currency={view.currency} privateMode={privateMode} />}
       </button>
       <div className="v5-assets">
         {['assets', 'liabilities'].map((key, index) =>
           <button key={key} type="button" onClick={() => open('accounts')}>
-            <span>{index ? '总负债' : '总资产'}</span><b>{money(assets?.[key])}</b>
+            <span>{index ? '本人负债' : '本人资产'}</span><b>{money(assets?.[key])}</b>
           </button>)}
       </div>
     </div>
     <div className="v5-panel v5-cash">
-      <h2><button type="button" aria-haspopup="dialog" onClick={() => setDetails(true)}>本月结余<Icon name="next" /></button></h2>
+      <h2><button type="button" aria-haspopup="dialog" onClick={() => setDetails(true)}>本月个人结余<Icon name="next" /></button></h2>
       <div className="v5-net">
         <button type="button" className="v5-hero" aria-haspopup="dialog" onClick={() => setDetails(true)}>
           <HeroAmount value={view.totals.net} currency={view.currency} privateMode={privateMode} />
@@ -657,7 +659,7 @@ function Budget({ view, money, privateMode, open }) {
 }
 
 function Pending({ view, open }) {
-  const unknown = view.assets?.unknown_openings?.length;
+  const unknown = view.assets?.personal_unknown_openings?.length;
   return <button type="button" className="v5-pending" onClick={() => open('accounts')}>
     <strong><Icon name="bell" />余额核对<Icon name="next" /></strong>
     <span>{unknown ? unknown + ' 户期初未确认' : '查看账面、确认余额及同日差额'}</span>

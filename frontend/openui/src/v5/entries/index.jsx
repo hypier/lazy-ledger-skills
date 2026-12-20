@@ -5,9 +5,9 @@ import { Icon, Select, dateLabel, money, named, types, typeOptions } from './ui.
 import { labels, decimal } from './fields.mjs';
 import './entries.css';
 
-const fields = ['id', 'account', 'account_scope', 'category', 'type', 'source', 'method', 'basis', 'income_group', 'member', 'day'];
+const fields = ['id', 'account', 'account_scope', 'all_accounts', 'category', 'type', 'source', 'method', 'basis', 'income_group', 'member', 'day'];
 const basisNames = {
-  ...types, income: '家庭收入', work: '工作结算依据', net: '结余', net_expense: '净支出（支出减退款）',
+  ...types, work: '工作结算依据', net: '结余', net_expense: '净支出（支出减退款）',
   non_budget: '不计收支', non_budget_transfer: '不计收支转账', passthrough: '走账与代付（不计收支）',
 };
 
@@ -45,18 +45,20 @@ function Filters({ filters, update, options, privateMode, reset, loading, period
   const query = filters.q ?? filters.query ?? '';
   const [expanded, setExpanded] = useState(false);
   const controls = [
-    ['account', '账户', options?.accounts.map(a => ({ id: a.id, label: a.name })) || []],
+    ['account', '账户', options?.accounts.map(a => ({ id: a.id, label: a.archived ? a.name + '（已归档）' : a.name })) || []],
     ['category', '分类', named(options?.categories || [])],
     ['type', '性质', typeOptions], ['source', '来源', options?.sources || []], ['method', '方式', options?.methods || []],
   ];
   const active = controls.filter(([key]) => filters[key]).length;
   const scope = [
-    filters.id && '指定流水', filters.day, filters.account_scope &&
-      (options?.accounts.find(a => a.id === filters.account_scope)?.name || '未指定账户'),
+    filters.id && '指定流水', filters.day, filters.all_accounts && '全部账户',
+    (filters.account_scope || filters.account) &&
+      (options?.accounts.find(a => a.id === (filters.account_scope || filters.account))?.name || '未指定账户'),
     filters.basis === 'net_expense' && filters.type === 'expense' ? '支出' : basisNames[filters.basis],
     filters.income_group, privateMode && filters.member ? '成员' : filters.member,
   ].filter(Boolean).join(' · ');
-  const visibleScope = [period === 'all' && '全部月份', scope].filter(Boolean).join(' · ');
+  const personal = !filters.account && !filters.account_scope && !filters.id && !filters.all_accounts;
+  const visibleScope = [period === 'all' && '全部月份', personal && '本人账户', scope].filter(Boolean).join(' · ');
 
   function search(input) {
     if (!privateMode) return setText(input.value);
@@ -84,11 +86,14 @@ function Filters({ filters, update, options, privateMode, reset, loading, period
     </div>
     <div className={'ve-selects' + (expanded ? ' ve-expanded' : '')}>
       {controls.map(([key, label, items]) => <Select key={key} label={label} value={filters[key]} options={items}
-        change={value => update({ [key]: value, q: text, ...(key === 'account' ? { account_scope: '' } : {}) })} />)}
+        blank={key === 'account' && !filters.all_accounts ? '本人账户' : '全部'}
+        change={value => update({ [key]: value, q: text, ...(key === 'account' ? { account_scope: '', all_accounts: '' } : {}) })} />)}
     </div>
     <div className="ve-tools">
       <strong aria-live="polite">{loading ? '正在载入…' : total != null ? total + ' 笔' : '流水'}</strong>
       {visibleScope && <span className="ve-scope">{visibleScope}</span>}
+      {!filters.basis && (personal || filters.all_accounts) && <button type="button" className="ve-link"
+        onClick={() => update({ all_accounts: personal ? '1' : '' })}>{personal ? '查看全部账户' : '只看本人账户'}</button>}
       <button className="ve-link" type="button" onClick={() => update({ month: period === 'all' ? '' : 'all', day: '', q: text })}>
         {period === 'all' ? '返回单月' : '查看全部月份'}
       </button>
@@ -151,7 +156,7 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
           <small>原单 {privateMode ? '••••' : sign + money(row.amount, currency)}</small>
         </> : <><strong>{privateMode ? '••••' : sign + money(row.amount, currency)}</strong>
           {split ? <small>原单总额</small> : linked ? <small>已关联原单</small> :
-            row.excluded_from_totals && <small>排除在收支之外</small>}
+            !!row.excluded_from_totals && <small>排除在收支之外</small>}
         </>}
         </td>
         <td><button type="button" className="ve-link" aria-description={name} disabled={disabled}
@@ -198,7 +203,8 @@ export function Entries(props) {
     start.current.scrollIntoView({ block: 'start' });
   }
   return <section className="ve-entries" aria-label="流水" ref={start} tabIndex={-1}>
-    {props.renderSummary?.(loading || error ? undefined : view, loading)}
+    {!filters.account && !filters.account_scope && !filters.id && !filters.all_accounts &&
+      props.renderSummary?.(loading || error ? undefined : view, loading)}
     <Filters filters={filters} text={text} setText={setText} options={view?.options} period={period} privateMode={privateMode}
       loading={loading} total={transactions?.total} refresh={refresh} reset={() => go({})}
       update={patch => go({ ...filters, q: query, ...patch })} />

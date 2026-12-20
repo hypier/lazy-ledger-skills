@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './icons.jsx';
-import { FundsOverview, workAccountIds } from './funds.jsx';
+import { workAccountIds } from './funds.jsx';
 
 function dateLabel(value) {
   const time = value?.slice(11, 19);
@@ -11,12 +11,13 @@ function balanceGroups(data, workIds) {
   // Older balance groups can mix separately configured accounts and work
   // accounts. Never reuse a mixed subtotal or calculate a replacement here.
   const groups = data.account_balance_groups;
-  if (!workIds.size || groups.some(group => group.id === 'work')) return groups;
+  if (groups.some(group => group.id === 'work')) return groups;
+  const active = new Set(data.accounts.filter(a => !a.archived).map(a => a.id));
   const household = groups.map(group => {
-    const ids = group.account_ids.filter(id => !workIds.has(id));
+    const ids = group.account_ids.filter(id => active.has(id) && !workIds.has(id));
     return ids.length === group.account_ids.length ? group : { id: group.id, label: group.label, account_ids: ids };
   });
-  return [...household, { id: 'work', label: '工作账户', account_ids: [...workIds] }];
+  return [...household, { id: 'work', label: '工作账户', account_ids: [...workIds].filter(id => active.has(id)) }];
 }
 
 function Evidence({ evidence: e, amount, targeted }) {
@@ -44,7 +45,7 @@ function Evidence({ evidence: e, amount, targeted }) {
   </details>;
 }
 
-function BalanceRow({ account, open, amount, privateMode, entries, targetRef }) {
+function BalanceRow({ account, open, amount, privateMode, entries, targetRef, editArchived }) {
   const { observed, cash_balance: cash, balance, name, type } = account;
   const shown = cash ?? balance;
   const different = observed?.amount != null && observed.amount !== shown;
@@ -61,7 +62,10 @@ function BalanceRow({ account, open, amount, privateMode, entries, targetRef }) 
         {name}<Icon name="arrow" />
       </button>
       {targetRef && <small id="fa-target" className="fa-target">当前核对账户</small>}
-      {account.archived && <small>已归档</small>}
+      {account.archived && <small className="fa-archived-meta">
+        {account.role === 'work' ? '工作账户' : '家庭账户'}
+        {!privateMode && editArchived && <button type="button" onClick={() => editArchived(account)}>编辑账户</button>}
+      </small>}
     </th>
     <td data-label={cash != null ? '现金余额' : '账面余额'}>
       <strong>{amount(shown)}</strong>
@@ -89,11 +93,12 @@ function BalanceRow({ account, open, amount, privateMode, entries, targetRef }) 
   </tr>;
 }
 
-export function AccountBalances({ data, accountId, assets, assetError, retry, amount, privateMode, privacy, editor, navigate, editRole }) {
+export function AccountBalances({ data, accountId, assets, assetError, retry, amount, privateMode, privacy, editor, navigate, editRole, editArchived }) {
   const accounts = new Map(data.accounts.map(account => [account.id, account]));
   const target = accountId && accounts.get(accountId);
   const targetRef = useRef(null);
   const [open, setOpen] = useState(!!target);
+  const [showArchived, setShowArchived] = useState(!!target?.archived);
   // Remount on a new target or fresh snapshot. Later totals and privacy
   // changes must not steal focus or undo a manual collapse.
   useLayoutEffect(() => {
@@ -104,31 +109,41 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
   }, []);
   const workIds = workAccountIds(data);
   const groups = balanceGroups(data, workIds);
-  const unknown = new Set(assets?.unknown_openings ?? data.accounts.filter(a => !a.opening_confirmed).map(a => a.id));
-  const credit = data.accounts.filter(a => ['credit', 'credit_card'].includes(a.type) && !a.archived && !workIds.has(a.id));
+  const archived = data.accounts.filter(a => a.archived);
+  const unknown = new Set(assets?.unknown_openings ?? data.accounts.filter(a => !a.archived && !a.opening_confirmed).map(a => a.id));
   const hasCash = data.accounts.some(account => account.cash_balance != null);
   const entries = account => navigate('entries', { month: 'all', filters: { account: account.id } });
-  const totals = assets?.totals;
+  const accountRow = account => <BalanceRow key={account.id} {...{ account, open, amount, privateMode, entries, editArchived }}
+    targetRef={target?.id === account.id ? targetRef : undefined} />;
+  const totals = assets?.personal_totals;
   const main = groups.find(group => group.id === 'other');
+  const family = groups.find(group => group.id === 'family');
+  const credit = data.accounts.filter(a => ['credit', 'credit_card'].includes(a.type) && main?.account_ids.includes(a.id));
+  const archivedHousehold = archived.some(a => a.role === 'household');
   return <>
     <section aria-label="当前资产负债">
       <div className="fa-hero">
         <dl className="fa-totals">
-          <div><dt>总资产</dt><dd>{amount(totals?.assets)}</dd></div>
-          <div><dt>总负债</dt><dd>{amount(totals?.liabilities)}</dd></div>
-          <div className="fa-net"><dt>{data.work_funds ? '家庭账面净资产' : '家庭净资产'} {privacy}</dt><dd>{amount(totals?.net_assets)}</dd></div>
+          <div><dt>本人资产</dt><dd>{amount(totals?.assets)}</dd></div>
+          <div><dt>本人负债</dt><dd>{amount(totals?.liabilities)}</dd></div>
+          <div className="fa-net"><dt>本人账户小计 {privacy}</dt><dd>{amount(totals?.net_assets)}</dd></div>
         </dl>
+        {assets?.totals && (!!family?.account_ids.length || archivedHousehold) &&
+          <details className="fa-household">
+            <summary>家庭净资产（参考） <strong>{amount(assets.totals.net_assets)}</strong></summary>
+            <div className="fa-inline">
+              <span>家庭总资产 {amount(assets.totals.assets)}</span>
+              <span>家庭总负债 {amount(assets.totals.liabilities)}</span>
+            </div>
+            <p>含本人和家庭成员账户{archivedHousehold && '，包括已归档的家庭账户'}。家庭成员支出可能未记全。</p>
+          </details>}
       </div>
-      {!totals && (assetError ? <p className="fa-error" role="alert">
-        {main?.book_total != null && <>主账户合计 {amount(main.display_total ?? main.book_total)}。 </>}
+      {!assets && (assetError ? <p className="fa-error" role="alert">
         {privateMode ? '暂时无法读取资产负债。' : assetError.message}
         <button type="button" onClick={retry}>重试</button>
       </p> : <p role="status">正在读取资产负债…</p>)}
-      {assets?.work_funds && <FundsOverview view={{ ...assets, currency: data.currency }} privateMode={privateMode}
-        open={page => navigate(page, { month: data.month })} />}
-      <p className="fa-note">按全部{data.work_funds ? '家庭' : ''}账户当前账面余额汇总，与所选月份无关。
-        {!!workIds.size && '工作账户单列，不计入家庭资产、负债和净资产。'}
-        {unknown.size > 0 && '有 ' + unknown.size + ' 个账户期初未确认，账面值可能不完整。'}</p>
+      <p className="fa-note">本人小计为在用本人账户的当前账面余额之和，已扣除信用卡欠款。
+        {unknown.size > 0 && '有 ' + unknown.size + ' 个在用账户期初未确认，账面值可能不完整。'}</p>
       {assets?.unknown_count > 0 && <p className="fa-note" role="status">
         有 {assets.unknown_count} 笔流水未指定账户，尚未计入账户余额。</p>}
       {credit.length > 0 && <details className="fa-credit" open={target?.type === 'credit'}>
@@ -160,16 +175,26 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
         {groups.filter(group => group.account_ids.length).map(group =>
           <tbody key={group.id} aria-label={group.label}>
             <tr className="fa-group">
-              <th scope="rowgroup" colSpan={group.book_total == null ? (open ? 4 : 3) : 1}>{group.label}</th>
+              <th scope="rowgroup" colSpan={group.book_total == null ? (open ? 4 : 3) : 1}>
+                {group.label}
+                {group.id === 'family' && data.family_income != null &&
+                  <small>{data.month === 'all' ? '全期' : data.month} 已记收入 {amount(data.family_income)}</small>}
+              </th>
               {group.book_total != null && <>
-                <td>合计 <strong>{amount(group.display_total ?? group.book_total)}</strong></td>
+                <td>小计 <strong>{amount(group.display_total ?? group.book_total)}</strong></td>
                 <td colSpan={open ? 2 : 1} />
               </>}
             </tr>
-            {group.account_ids.map(id => <BalanceRow key={id} account={accounts.get(id)} open={open}
-              targetRef={target?.id === id ? targetRef : undefined}
-              amount={amount} privateMode={privateMode} entries={entries} />)}
+            {group.account_ids.map(id => accountRow(accounts.get(id)))}
           </tbody>)}
+        {archived.length > 0 && <tbody aria-label="归档账户">
+          <tr className="fa-archive"><th scope="rowgroup" colSpan={open ? 4 : 3}>
+            <button type="button" aria-expanded={showArchived} onClick={() => setShowArchived(!showArchived)}>
+              <Icon name="arrow" />归档账户 <span>{archived.length}</span>
+            </button>
+          </th></tr>
+          {showArchived && archived.map(accountRow)}
+        </tbody>}
       </table> : <p className="fa-empty">账本没有账户记录。</p>}
     </section>
     <div className="fa-line fa-foot">
