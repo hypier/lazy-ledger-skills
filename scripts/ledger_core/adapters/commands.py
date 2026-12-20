@@ -14,7 +14,7 @@ from ..write import ACTIONS
 
 MAX_BODY_BYTES = 5_000_000
 VIEWS = ("transactions", "summary", "accounts", "members", "work_funds", "budget", "reconcile")
-FILTERS = ("start", "end", "account_id", "member_id", "category", "exact_category", "basis", "offset", "limit")
+FILTERS = ("start", "end", "account_id", "account_ids", "member_id", "category", "exact_category", "basis", "offset", "limit")
 
 
 def reject(code="invalid_request"):

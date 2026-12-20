@@ -338,6 +338,28 @@ class Queries(unittest.TestCase):
                 self.assertEqual(len(rows), s["category_counts"][kind][category])
         self.assertEqual(self.view("transactions", basis="expense", category="food")["total"], 2)
 
+    def test_account_set_filters_before_paging_and_counts_each_transfer_once(self):
+        data = book()
+        add(data, "A", "transfer", "11-01", part("earned", 400), part("custody", 100),
+            account="W", to_account_id="H")
+        add(data, "B", "transfer", "11-02", part("neutral", 50), work=None, to_account_id="K")
+        add(data, "C", "transfer", "11-03", part("earned", 200), part("custody", 20),
+            account="W", to_account_id="K")
+        add(data, "D", "expense", "11-04", part("expense", 30), account="K", work=None, x=0)
+        add(data, "E", "income", "11-05", part("income", 900), account=None, work=None, x=0)
+        self.load(data)
+        group = ["H", "K"]
+        page = self.view("transactions", account_ids=json.dumps(group), limit=1)
+        self.assertEqual((page["total"], page["rows"][0]["id"]), (4, "D"))
+        self.assertEqual(self.view("summary", account_ids=group)["totals"]["net"], 570)
+        rows = self.view("transactions", account_ids=["H"], basis="income")["rows"]
+        self.assertEqual([r["report_cents"] for r in rows], [400])
+        self.assertEqual(self.view("work_funds", account_ids=["W", "H"]), self.view("work_funds", account_id="H"))
+        self.assertEqual(self.view("summary", account_ids=[])["count"], 0)
+        for bad in ({"account_ids": "H"}, {"account_ids": [None]}, {"account_ids": group, "account_id": "H"}):
+            with self.assertRaisesRegex(ValueError, "invalid_request"):
+                self.view("summary", **bad)
+
     def test_report_drilldown_matches_recognition_and_member_on_the_same_part(self):
         data = book()
         add(data, "A", "expense", "11-01", part("expense", 70, "M1", label="one"),

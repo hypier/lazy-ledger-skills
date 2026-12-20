@@ -2,7 +2,8 @@
 
 query(conn, filters) returns {revision, data}. Lists are data.rows with total
 before offset/limit. Dates are book days in [start, end). With no limit the
-whole result is returned.
+whole result is returned. Use account_id or account_ids (list or JSON array).
+An empty list selects no accounts. A transfer matching both ends counts once.
 
 * transactions: original rows with allocations and refs, dated by cash movement.
   With basis, select by contributing parts and return report_cents and report_days.
@@ -38,7 +39,8 @@ from .errors import sqlite_failure
 
 
 _VIEWS = {"transactions", "summary", "accounts", "members", "work_funds", "budget", "reconcile"}
-_KEYS = {"view", "start", "end", "account_id", "member_id", "category", "exact_category", "basis", "limit", "offset"}
+_KEYS = {"view", "start", "end", "account_id", "account_ids", "member_id", "category", "exact_category",
+         "basis", "limit", "offset"}
 _BASIS = {
     "income": {"income": 1}, "expense": {"expense": 1}, "refund": {"refund": 1},
     "net": {"income": 1, "expense": -1, "refund": 1},
@@ -60,6 +62,19 @@ def _filters(filters):
     for key in ("account_id", "member_id", "category", "exact_category", "basis"):
         if key in f and (not isinstance(f[key], str) or not f[key].strip()):
             raise ValueError("invalid_request", {})
+    if "account_ids" in f:
+        ids = f["account_ids"]
+        if isinstance(ids, str):
+            try:
+                ids = json.loads(ids)
+            except (ValueError, RecursionError):
+                raise ValueError("invalid_request", {}) from None
+        if ("account_id" in f or not isinstance(ids, list)
+                or any(not isinstance(key, str) or not key.strip() for key in ids)):
+            raise ValueError("invalid_request", {})
+        f["account_ids"] = ids
+    elif "account_id" in f:
+        f["account_ids"] = [f.pop("account_id")]
     if "basis" in f and (f["view"] != "transactions" or f["basis"] not in _BASIS):
         raise ValueError("invalid_request", {})
     if "exact_category" in f and ("basis" not in f or "category" in f):
@@ -93,13 +108,15 @@ def _where(f, parents, *, allocations=False):
         if allocations:
             terms.append("(a.recognized_on IS NULL OR a.recognized_on<?)")
             values.append(f["end"])
-    if "account_id" in f:
+    if "account_ids" in f:
+        ids = json.dumps(f["account_ids"])
         if f["view"] == "work_funds":
-            terms.append("COALESCE(t.to_account_id,t.account_id)=?")
-            values.append(f["account_id"])
+            terms.append("COALESCE(t.to_account_id,t.account_id) IN (SELECT value FROM json_each(?))")
+            values.append(ids)
         else:
-            terms.append("(t.account_id=? OR t.to_account_id=?)")
-            values.extend([f["account_id"]] * 2)
+            terms.append("""(t.account_id IN (SELECT value FROM json_each(?))
+                         OR t.to_account_id IN (SELECT value FROM json_each(?)))""")
+            values.extend([ids, ids])
     if "category" in f:
         category = f["category"]
         matches = [category] + [k for k in parents if category in funds.category_path(k, parents)[1:]]
@@ -231,7 +248,7 @@ def _budget(conn, f, spending):
 
 
 def _selected(account, f):
-    return (("account_id" not in f or f["account_id"] == account["id"])
+    return (("account_ids" not in f or account["id"] in f["account_ids"])
             and (f["view"] == "work_funds" or "member_id" not in f or f["member_id"] == account["owner_id"]))
 
 
