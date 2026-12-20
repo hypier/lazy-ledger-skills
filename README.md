@@ -1,7 +1,7 @@
 # Lazy Ledger · SQLite
 
 CLI、同源网页和技能共用 SQLite 读写接口。日常账本放在子模块 `book/` 的 `book.sqlite`，
-与代码同一目录，并由独立私有仓库管理。旧版迁移和性能验收使用[离线合成工具](tools/migration_v2.md)，不随技能包分发。
+与代码同一目录，并由独立私有仓库管理。
 
 克隆本仓库后执行 `git submodule update --init`，再把 `book` 目录权限收成仅本人可访问。
 
@@ -55,10 +55,8 @@ python3 -IB -m unittest discover -s tests -p 'test_sqlite_entry.py' -k same_prev
 需要核对桌面和手机的实际操作与落盘回执时，在装有 Swift 的 macOS 上运行
 `RUN_ENTRY_WEBKIT=1 python3 -IB -m unittest discover -s tests -p 'test_sqlite_entry.py' -k webkit`。
 发布时另查 `python3 -IB scripts/package_skill.py --validate-only` 和 `tests/test_installed_skill.py`。
-迁移测试需要本地固定基线 Git 对象。
 
 页面源码位于 `frontend/openui/src`。仓库保留工作台的 JS、CSS 和完整构建摘要
 `assets/openui/build.json`，可直接运行和打包。使用锁定版本的依赖，在
-`frontend/openui` 运行 `node build.mjs` 可重建全部资源。旧版渲染器的
-`renderer.js`、`renderer.css` 和 `validate.cjs` 仅在本地生成，不随工作台分发。
+`frontend/openui` 运行 `node build.mjs` 可重建工作台资源。
 请将构建产物与同版本的 Python 查询接口一起验收。发布前核对本机 `which` 的选库、身份和版本。

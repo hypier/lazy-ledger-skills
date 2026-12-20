@@ -1,25 +1,12 @@
 {
-  "renderer": "ledger-openui-v4",
   "dependencies": {
     "@fontsource-variable/geist": "5.3.1",
-    "@openuidev/devtools": "0.3.0",
-    "@openuidev/lang-core": "1.0.1",
-    "@openuidev/observability": "0.0.4",
-    "@openuidev/react-lang": "1.0.1",
     "@phosphor-icons/react": "2.1.10",
-    "ci-info": "4.4.0",
-    "lucide-react": "0.575.0",
     "react": "19.2.0",
     "react-dom": "19.2.0",
-    "scheduler": "0.27.0",
-    "zod": "4.1.12"
+    "scheduler": "0.27.0"
   },
   "sha256": {
-    "renderer.js": "a9155d381c5494c415bf43d365a5920955ac5169b4e9d4c1970f73f895399fa8",
-    "renderer.css": "3f6b24d318b8f48dbab93756f96142757d1657abf4f841ad2667f4a626f67d91",
-    "catalog.json": "009f2a8b45176a13d97f0c43266578b4dbd651fe4d9f949b4eb26124cdc9a8b3",
-    "validate.cjs": "39a4884d1bf3116b1f6c042eac0b34b195e58604d5d6aa50056ee6493b4e4d52",
-    "generation.json": "3a06649fbe6bfd1f713069053d5509114dd5a01a8b2a2ae89a0a65bfbba62a02",
     "workbench.js": "efc17ae9c8ba68d6729426a9cf8e343dc0e1ec174420ef82e6a0690f2c5b7a6a",
     "workbench.css": "0c59cd877de431ccc946338b6b56f439a3cff136929be717b9f012e046332f98"
   }

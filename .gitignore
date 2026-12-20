@@ -18,9 +18,6 @@ lazy-ledger*.csv
 
 # Build output
 dist/
-/assets/openui/renderer.css
-/assets/openui/renderer.js
-/assets/openui/validate.cjs
 
 # Caches
 __pycache__/

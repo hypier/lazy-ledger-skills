@@ -1,15 +1,7 @@
 """Work receipts, corrections and settlement limits on explicit SQLite books."""
 from copy import deepcopy
-from pathlib import Path
-import sys
 
 from sqlite_entry_case import LedgerCase, account, purchase
-import test_sqlite_migration_fixture as legacy
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-from ledger_core.domain import merge
-from tools import migrate_v2
 
 
 def incoming(**changes):
@@ -298,37 +290,6 @@ class WorkFundsWrites(LedgerCase):
         self.record(incoming())
         for identity, role in (("acc_bank", "work"), ("work", "household")):
             self.reject(self.request("account", dict(id=identity, role=role)), "dependency_exists")
-
-    def test_merged_source_alias_updates_link_not_split_identity(self):
-        pkg = legacy.package()
-        receipt = legacy.tx("canonical", "transfer", 50000, "11-02", legacy.W, to_account_id="H",
-                            bank_statement_ref="same", splits=[dict(id="pay", kind="income", amount=30000),
-                                                               dict(id="held", kind="custody", amount=20000)])
-        payment = legacy.tx("out", "expense", 123, "11-03",
-                            custody_settlements=[legacy.settlement("original", 123, "held")])
-        books = [{"ledger": {"transactions": rows}} for rows in
-                 ([receipt], [receipt], [dict(receipt, id="original"), payment])]
-        merged = merge.align_source_identities(books)[-1]["ledger"]
-        self.assertEqual(merged["identity_aliases"], {"original": "canonical"})
-        self.assertEqual(merged["transactions"][1]["custody_settlements"],
-                         [legacy.settlement("canonical", 123, "held")])
-        # A historical payment may still point at the superseded ID.
-        pkg["ledger"].update(transactions=[receipt, payment], imports=[], identity_aliases=merged["identity_aliases"])
-        pkg["confirmed"].update(merge={}, issuer_domains={"canonical": {"bank": "demo"}},
-                                rows={k: {"work_source": legacy.W} for k in ("canonical", "out")},
-                                changes=["archive:retired", "role:" + legacy.W])
-        source, target = self.root / "alias.json", self.root / "converted.sqlite"
-        migrate_v2.migrate(source, legacy.seal(source, pkg), target)
-        rows = {r["id"]: r for r in self.query(db=target)["rows"]}
-        self.assertEqual(set(rows), {"canonical", "out"})
-        self.assertEqual(rows["canonical"]["refs"], [dict(namespace="bank/demo", ref="same")])
-        part, = rows["out"]["allocations"]
-        self.assertEqual((part["parent_tx"], part["parent_part"], part["cents"]), ("canonical", "held", 12300))
-        work, = self.query("accounts", "--account-id", legacy.W, db=target)["rows"]
-        self.assertEqual((work["role"], work["outflow"]), ("work", 5000000))
-        funds = self.query("work_funds", db=target)
-        self.assertEqual(funds["by_income_member"], {"unassigned": 3000000})
-        self.assertEqual(funds["totals"]["custody_open"], 1987700)
 
 
 class CustodyGuardTest(LedgerCase):

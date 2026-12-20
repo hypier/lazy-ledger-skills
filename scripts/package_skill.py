@@ -104,7 +104,7 @@ def _source(root: Path, rel: str) -> Path:
 
 
 def _manifest(skill_dir: Path) -> dict:
-    """The source build also describes optional renderers outside this package."""
+    """The packaged manifest keeps only the workbench files the skill serves."""
     try:
         root = skill_dir / "assets/openui"
         manifest = json.loads((root / "build.json").read_text(encoding="utf-8"))

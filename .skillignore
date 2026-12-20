@@ -38,6 +38,5 @@ lazy-ledger*.csv
 .gitignore
 README.md
 tests/
-product-design-audit/
 frontend/
 node_modules/

@@ -1,1 +1,0 @@
-"""Lazy Ledger storage layer."""

@@ -234,17 +234,6 @@ class Entry(unittest.TestCase):
         output, = target.iterdir()
         self.assertEqual(output.stat().st_mode & 0o777, 0o600)
 
-    def test_offline_confirmation_table_cannot_overwrite_a_ledger_or_follow_a_link(self):
-        import bill_screenshot
-        table = self.folder / "rows.tsv"
-        for bad in (self.db, self.folder / "ledger.json", "relative.tsv"):
-            with self.assertRaisesRegex(ValueError, "unsafe_path"):
-                bill_screenshot.write_tsv(bad, [])
-        table.symlink_to(self.db)
-        with self.assertRaisesRegex(ValueError, "unsafe_path"):
-            bill_screenshot.write_tsv(table, [])
-        self.assertEqual(self.revision(), 7)
-
     def test_edit_retains_allocation_and_evidence(self):
         item = dict(ITEM, refs=[dict(namespace="credit/test", ref="0001")],
                     allocations=[dict(kind="expense", part="1", cents=211, member_id="M1"),
