@@ -27,9 +27,30 @@ def _text(v):
     return isinstance(v, str) and bool(v.strip()) and v == v.strip() and "\0" not in v
 
 
+def _pass_through(item, kind, total, *, existing=False):
+    """Expand a cash receipt/payment into reported and non-reporting cents."""
+    require(kind in ("income", "expense") and not item.keys() &
+            {"allocations", "excluded_from_totals", "work_source", "work_receipt", "original_id"},
+            "invalid_allocation")
+    amount = cents(item.pop("pass_through"), allow_zero=existing)
+    require(amount <= total, "invalid_amount")
+    member = item.pop("member_id", None)
+    require(not member or amount < total, "invalid_allocation")
+    parts = []
+    if amount < total:
+        parts.append(dict(part="1", kind=kind, cents=total - amount, member_id=member))
+    if amount:
+        parts.append(dict(part="neutral", kind="neutral", cents=amount))
+    item.update(allocations=parts, excluded_from_totals=int(amount == total))
+
+
 def _work_receipt(item, decision, accounts):
     """Keep statement evidence intact and split only the receiving household leg."""
-    require(isinstance(decision, dict) and decision.keys() <= {"source", "account_id", "earned", "member_id"})
+    require(isinstance(decision, dict) and
+            decision.keys() <= {"source", "account_id", "earned", "member_id", "remainder"})
+    # Previous import requests explicitly used this form to open custody.
+    remainder = decision.get("remainder", "custody")
+    require(remainder in ("custody", "neutral"), "invalid_allocation")
     source = decision.get("source")
     require(_text(source))
     receiver = item.get("to_account_id") if item["kind"] == "transfer" else item.get("account_id")
@@ -49,7 +70,7 @@ def _work_receipt(item, decision, accounts):
     if earned:
         parts.append(dict(part="earned", kind="earned", cents=earned, member_id=member))
     if earned < total:
-        parts.append(dict(part="custody", kind="custody", cents=total - earned))
+        parts.append(dict(part=remainder, kind=remainder, cents=total - earned))
     item.pop("to_account_id", None)
     item.update(kind="income", account_id=account, work_source=source, excluded_from_totals=1, allocations=parts)
 
@@ -736,9 +757,13 @@ class Plan:
     def record(self, item, index):
         importing = self.action == "import"
         work_receipt = "work_receipt" in item
+        passthrough = "pass_through" in item
+        if passthrough:
+            require(not work_receipt, "invalid_allocation")
         if importing:
             require(item.keys() <= TX_FIELDS | {"row", "file_hash", "skip", "source_cancelled",
-                                               "source_type", "provider", "work_receipt_eligible", "work_receipt"})
+                                               "source_type", "provider", "work_receipt_eligible", "work_receipt",
+                                               "pass_through"})
             require(item.get("file_hash", self.req["file_hash"]) == self.req["file_hash"], "control_mismatch")
             item["file_hash"] = self.req["file_hash"]
             if work_receipt:
@@ -751,7 +776,7 @@ class Plan:
             skip = item.pop("skip", False)
             require(type(skip) is bool)
         else:
-            require(item.keys() <= TX_FIELDS)
+            require(item.keys() <= TX_FIELDS | {"pass_through"})
             self.rule(item)
             # Only explicitly manual input opts into household routing. A
             # missing source on legacy requests carries no routing evidence.
@@ -763,6 +788,8 @@ class Plan:
                     item["account_id"] = default["id"]
             skip = False
         item.setdefault("source", "import" if importing else "manual")
+        if passthrough:
+            _pass_through(item, item.get("kind"), cents(item.get("amount")))
         row = self.normalize(item)
         if importing:
             source_kind = item.get("source_type", row.get("source_type", row["kind"]))
@@ -781,10 +808,11 @@ class Plan:
                     self.transfer_sides.setdefault((ns, ref), set()).add(source_kind)
                     self.result.setdefault("transfer_sides", []).append([ns, ref, source_kind])
         if status != "new":
-            if work_receipt:
+            if work_receipt or passthrough:
                 # Linking adds evidence only. Never silently discard a different split.
                 previous = self.fetch(target)
-                require(previous["work_source"] == row["work_source"] and previous["excluded_from_totals"]
+                require(previous["work_source"] == row.get("work_source")
+                        and previous["excluded_from_totals"] == row["excluded_from_totals"]
                         and _receipt_parts(self.parts(target)) == _receipt_parts(row["allocations"]),
                         "source_conflict", candidates=[target])
             return self.merge(target, row, status)
@@ -835,10 +863,18 @@ class Plan:
         require(tx, "tx_not_found", tx_id=identity)
         self.active_accounts(tx)
         if self.action in ("split", "settle"):
-            require(item.keys() <= {"allocations", "excluded_from_totals", "work_source", "original_id",
-                                    "previous_allocations", "evidence", "day_order"})
             self.linked(tx, incoming_only=True)
             parts = self.parts(identity)
+            if self.action == "split" and "pass_through" in item:
+                # A shortcut must never silently discard a prior allocation or link.
+                require(item.keys() == {"pass_through"} and not tx["original_id"] and not tx["work_source"]
+                        and len(parts) == len({a["kind"] for a in parts})
+                        and all(a["kind"] in (tx["kind"], "neutral") and not a["member_id"]
+                                and not a["recognized_on"] and not a["parent_tx"] for a in parts),
+                        "invalid_allocation")
+                _pass_through(item, tx["kind"], tx["cents"], existing=True)
+            require(item.keys() <= {"allocations", "excluded_from_totals", "work_source", "original_id",
+                                    "previous_allocations", "evidence", "day_order"})
             if tx["original_id"] or any(a["parent_tx"] for a in parts):
                 require(self.action == "settle" and self.req["mode"] != "direct", "confirmation_required")
                 previous = item.get("previous_allocations")
@@ -887,11 +923,13 @@ class Plan:
             parts = self.parts(identity)
             require(len(parts) == 1, "invalid_allocation")
             part, = parts
-            if tx["kind"] == "transfer":
-                require(self.before["transactions"][(identity,)]["kind"] == "transfer"
-                        and part["kind"] == "neutral", "invalid_allocation")
+            if part["kind"] == "neutral":
+                require(self.before["transactions"][(identity,)]["kind"] == tx["kind"]
+                        and tx["kind"] in ("income", "expense", "transfer")
+                        and not tx["work_source"] and "member_id" not in item, "invalid_allocation")
             else:
-                require(part["kind"] in ("income", "expense", "refund"), "invalid_allocation")
+                require(tx["kind"] != "transfer" and part["kind"] in ("income", "expense", "refund"),
+                        "invalid_allocation")
                 part["kind"] = tx["kind"]
             tx["cents"] = part["cents"] = row["cents"]
             if "member_id" in item:

@@ -54,6 +54,14 @@ async function save(preview = true, action = '确认保存') {
   await click('完成');
   await wait(() => !dialog(), 'close');
 }
+async function checkPreview(...expected) {
+  await click('预览');
+  await wait(() => button('确认保存'), 'cash preview');
+  const text = dialog().innerText;
+  if (!expected.every(item => text.includes(item)) || text.includes('代管待核')) throw Error(text);
+  layout('cash preview');
+  await click('关闭');
+}
 await wait(() => find('.v5-summary'), 'overview');
 const nav = find('nav');
 if (nav.innerText.replace(/\s/g, '') !== '总览流水账户预算统计更多') throw Error('Navigation changed');
@@ -73,6 +81,24 @@ const choices = find('dialog [name="account_id"]');
 if (choices.querySelector('optgroup[label="日常账户"]')?.children.length !== 2 ||
     choices.querySelector('optgroup[label="借贷项目"] option')?.value !== 'sample_installment_loan' ||
     choices.querySelector('optgroup[label="工作账户"] option')?.value !== 'W') throw Error('Account grouping');
+if (button('添加分项') || find('dialog [name="work_source"]')) throw Error('Advanced fields shown by default');
+fill('kind', 'reimbursement');
+await tick();
+fill('amount', '52.21');
+await checkPreview('报销收入', '普通收入 52.21');
+await click('记一笔');
+fill('amount', '30.00');
+fill('treatment', 'whole');
+await checkPreview('走账 30.00');
+await click('记一笔');
+fill('kind', 'income');
+await tick();
+fill('amount', '50.00');
+fill('treatment', 'partial');
+await tick();
+fill('pass_through', '30.00');
+await checkPreview('走账 30.00', '普通收入 20.00');
+await click('记一笔');
 fill('amount', '3.17');
 fill('account_id', 'H');
 await click('预览');
@@ -108,6 +134,14 @@ async function editUnique(mode, amount = '3.19') {
   action.dispatchEvent(new Event('change', { bubbles: true }));
   await tick();
 }
+await editUnique('split');
+fill('treatment', 'whole');
+await checkPreview('走账 3.19');
+await editUnique('settle');
+for (const field of ['work_source', 'purpose', 'parent_tx', 'parent_part']) {
+  if (!find('dialog [name="' + field + '"]')) throw Error('Missing settlement field ' + field);
+}
+await click('关闭');
 await editUnique('link');
 fill('namespace', 'bank/test');
 fill('ref', '0002');
@@ -121,6 +155,30 @@ await click('撤销操作 / 恢复');
 await save();
 await click('更多');
 layout('more');
+await click('导入账单');
+fill('provider', 'bank');
+fill('issuer', 'sample');
+fill('account_id', 'H');
+const bankFile = new DataTransfer();
+bankFile.items.add(new File([`交易日期,摘要,支出金额,收入金额,流水号
+${target.day},同名转入,,80.00,0004
+`], 'bank.csv', { type: 'text/csv' }));
+find('dialog input[type="file"]').files = bankFile.files;
+await click('预览');
+const workRows = await wait(() => find('dialog [name="work_row"]'), 'optional receipt');
+fill('work_row', workRows.options[1].value);
+await tick();
+if (find('dialog [name="earned"]').value !== '80.00') throw Error('Cash default missing');
+fill('earned', '50');
+await tick();
+if (find('dialog [name="remainder"]').value !== 'neutral') throw Error('Unexpected custody default');
+await click('应用并重新预览');
+await wait(() => button('确认保存'), 'updated receipt');
+const splitText = dialog().innerText;
+if (!splitText.includes('走账 30.00') || !splitText.includes('工作所得 50.00') ||
+    splitText.includes('代管待核')) throw Error(splitText);
+layout('statement pass-through');
+await click('关闭');
 await click('导入账单');
 layout('long import account names');
 fill('provider', 'credit');
@@ -208,6 +266,7 @@ fill('category', 'Deferred');
 const instant = cashDay + 'T18:23:04.123456+08:00';
 fill('occurred_at', instant);
 fill('note', 'before');
+fill('treatment', 'advanced');
 await click('添加分项');
 fill('purpose', 'expense');
 await tick();

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { configSummary, editTime, formPayload, importOptions, manualDefault } from '../frontend/openui/src/v5/entries/fields.mjs';
+import { allocationLabel, configSummary, editTime, formPayload, importOptions, manualDefault, splitMode } from '../frontend/openui/src/v5/entries/fields.mjs';
 import { previewRequest, confirmation, decide, setWorkReceipt, write } from '../frontend/openui/src/workbench-api.mjs';
 
 const form = fields => {
@@ -12,6 +12,43 @@ const form = fields => {
 };
 const payload = { action: 'delete', tx_id: 'T' };
 const sample = { revision: 7, book_id: 'demo' };
+
+test('cash entries support reimbursement and optional pass-through without work allocations', () => {
+  const entry = fields => formPayload('record', form({ account_id: 'H', amount: '5000', ...fields })).items[0];
+  assert.deepEqual(entry({ kind: 'reimbursement' }), {
+    kind: 'income', amount: '5000', category: '报销收入', source: 'manual', account_id: 'H', excluded_from_totals: 0,
+  });
+  for (const kind of ['expense', 'income']) {
+    const base = { kind, account_id: 'H', amount: '5000', source: 'manual' };
+    assert.deepEqual(entry({ kind, treatment: 'cash' }), { ...base, excluded_from_totals: 0 });
+    assert.deepEqual(entry({ kind, treatment: 'whole' }), { ...base, pass_through: '5000' });
+    assert.deepEqual(entry({ kind, treatment: 'partial', pass_through: '3000.01' }), { ...base, pass_through: '3000.01' });
+    for (const pass_through of ['', '-1', '0', '1.123', '5000', '5000.01']) {
+      assert.throws(() => entry({ kind, treatment: 'partial', pass_through }));
+    }
+    assert.equal(allocationLabel(kind, 'neutral'), '走账');
+  }
+  assert.equal(allocationLabel('transfer', 'neutral'), '内部划转 / 还款本金');
+});
+
+test('simple corrections use the original amount and keep linked or deferred rows in advanced mode', () => {
+  const income = { part: '1', kind: 'income', cents: 200000 };
+  const neutral = { part: '2', kind: 'neutral', cents: 300000 };
+  const row = { id: 'T', kind: 'income', cents: 500000, allocations: [income, neutral] };
+  assert.equal(splitMode(row), 'partial');
+  assert.equal(splitMode({ ...row, allocations: [income] }), 'cash');
+  assert.equal(splitMode({ ...row, allocations: [neutral] }), 'whole');
+  for (const change of [{ work_source: 'external' }, { original_id: 'U' }, { kind: 'transfer' },
+    { allocations: [income, income] }, { allocations: [{ ...income, member_id: 'M' }] },
+    { allocations: [{ ...income, parent_tx: 'P' }] },
+    { kind: 'expense', allocations: [{ kind: 'expense', recognized_on: '2032-11-13' }] }]) {
+    assert.equal(splitMode({ ...row, ...change }), 'advanced');
+  }
+  for (const [treatment, expected] of [['cash', '0'], ['whole', '5000.00'], ['partial', '30.50']]) {
+    const fields = form({ tx_id: 'T', treatment, pass_through: '30.50' });
+    assert.deepEqual(formPayload('split', fields, sample, row).items, [{ tx_id: 'T', pass_through: expected }]);
+  }
+});
 
 test('preview, confirmation and network retry retain identity and digest', async t => {
   const preview = previewRequest(sample, payload);

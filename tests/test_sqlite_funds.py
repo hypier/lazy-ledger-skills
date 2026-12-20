@@ -76,8 +76,8 @@ class Validation(unittest.TestCase):
 
     def test_matrix_rejects_every_unlisted_set(self):
         expected = {
-            ("income", 0): ["income"],
-            ("income", 1): ["earned", "custody", "custody earned", "neutral"],
+            ("income", 0): ["income", "income neutral"],
+            ("income", 1): ["earned", "custody", "custody earned", "neutral", "earned neutral"],
             ("expense", 0): ["expense", "expense pay", "expense neutral"],
             ("expense", 1): ["pay", "neutral pay", "deduct", "deduct pay", "return", "neutral"],
             ("transfer", 1): ["earned", "custody", "custody earned", "return", "neutral"],

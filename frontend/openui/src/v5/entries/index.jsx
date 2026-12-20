@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { workbench } from '../../workbench-api.mjs';
 import { CategoryLabel } from '../../category-icons.jsx';
 import { Icon, Select, dateLabel, money, named, types, typeOptions } from './ui.jsx';
-import { labels, decimal } from './fields.mjs';
+import { allocationLabel, decimal } from './fields.mjs';
 import './entries.css';
 
 const fields = ['id', 'account', 'account_scope', 'all_accounts', 'category', 'type', 'source', 'method', 'basis', 'income_group', 'member', 'day'];
@@ -113,6 +113,7 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
       const kind = row.category === '余额调整' ? 'balance_adjustment' : row.type;
       const account = [row.account || '—', row.to_account].filter(Boolean).join(' → ');
       const split = row.allocations?.length > 1;
+      const passThrough = row.kind !== 'transfer' && row.allocations?.some(a => a.kind === 'neutral');
       const linked = row.allocations?.some(a => a.parent_tx);
       const reporting = row.report_cents != null;
       const name = display(row.merchant || row.note) || row.category || types[kind];
@@ -137,7 +138,7 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
                 </span></small>}
               </div>
               {!privateMode && row.allocations?.map(a => <div key={a.part}>
-                <small>分项 {a.part} · {labels[a.kind]} {decimal(a.cents)} {a.member_id}</small>
+                <small>分项 {a.part} · {allocationLabel(row.kind, a.kind)} {decimal(a.cents)} {a.member_id}</small>
                 {a.recognized_on && <small>支出确认日 {a.recognized_on}</small>}
                 {a.parent_tx && <button type="button" className="ve-link" onClick={() => inspect(a.parent_tx)}>
                   原单 {a.parent_tx} · {a.parent_part}</button>}
@@ -145,7 +146,9 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
             </div>
           </details>
         </td>
-        <td><span className={'ve-type ve-' + kind}><Icon name={kind} />{types[kind] || kind}</span></td>
+        <td><span className={'ve-type ve-' + kind}><Icon name={kind} />{types[kind] || kind}</span>
+          {passThrough && <small>{split ? '含走账' : '整笔走账'}</small>}
+        </td>
         <td><CategoryLabel category={row.category} />
           {!split && ['income', 'work'].includes(basis) && row.income_effect != null &&
             <small>{row.income_label} {privateMode ? '••••' : money(row.income_effect, currency)}</small>}

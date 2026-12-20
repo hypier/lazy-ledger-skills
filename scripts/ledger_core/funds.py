@@ -15,8 +15,8 @@ def _choices(*groups):
 
 _RECEIPTS = _choices("earned", "custody", "earned custody")
 _ALLOWED = {
-    ("income", 0): _choices("income"),
-    ("income", 1): _RECEIPTS | _choices("neutral"),
+    ("income", 0): _choices("income", "income neutral"),
+    ("income", 1): _RECEIPTS | _choices("neutral", "earned neutral"),
     ("transfer", 1): _RECEIPTS | _choices("return", "neutral"),
     ("expense", 0): _choices("expense", "expense pay", "expense neutral"),
     ("expense", 1): _choices("pay", "pay neutral", "deduct", "deduct pay", "return", "neutral"),
@@ -93,7 +93,8 @@ def _route(tx, kinds, roles):
         _fail("route_mismatch", key)
     if source and not kinds & _WORK and kind != "income" and not tx.get("original_id"):
         _fail("route_mismatch", key)
-    if kinds == {"neutral"} and (source or tx.get("original_id") is not None):
+    if kinds == {"neutral"} and (tx.get("original_id") is not None or
+                                (source and (kind != "income" or not src or roles[src] != "household"))):
         _fail("invalid_allocation", key)
     if kind == "transfer":
         if not src or not dst or src == dst:

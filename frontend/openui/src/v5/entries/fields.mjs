@@ -10,10 +10,25 @@ export const decimal = n => n == null ? '' :
   (n < 0 ? '-' : '') + Math.floor(Math.abs(n) / 100) + '.' + String(Math.abs(n) % 100).padStart(2, '0');
 
 export const labels = {
-  income: '普通收入', expense: '个人支出', refund: '个人退款', neutral: '内部划转 / 还款本金',
+  income: '普通收入', expense: '个人支出', refund: '个人退款', neutral: '不计收支',
   custody: '代管', earned: '工作所得', deduct: '所得扣减', pay: '代付', return: '退回公司或工作户',
   pay_refund: '代付退款',
 };
+
+export function allocationLabel(kind, purpose) {
+  if (purpose !== 'neutral') return labels[purpose];
+  return kind === 'transfer' ? '内部划转 / 还款本金' : '走账';
+}
+
+export function splitMode(row) {
+  const parts = row.allocations || [];
+  if (!['income', 'expense'].includes(row.kind) || row.original_id || row.work_source ||
+      !parts.length || new Set(parts.map(p => p.kind)).size !== parts.length ||
+      parts.some(p => (p.kind !== row.kind && p.kind !== 'neutral') || p.member_id || p.parent_tx || p.recognized_on)) {
+    return 'advanced';
+  }
+  return parts.length > 1 ? 'partial' : parts[0].kind === 'neutral' ? 'whole' : 'cash';
+}
 
 export function manualDefault(data, kind, workSource) {
   if (data.screen === 'work_funds' || workSource || !['expense', 'income'].includes(kind)) return '';
@@ -87,6 +102,10 @@ export function formPayload(action, form, data, row) {
   if (item.occurred_at) item.date_only = /^\d{4}-\d\d-\d\d$/.test(item.occurred_at);
   if (action === 'record') {
     item.source = 'manual';
+    if (item.kind === 'reimbursement') {
+      item.kind = 'income';
+      item.category = '报销收入';
+    }
     if (form.has('account_id') && !item.account_id) item.account_id = null;
   }
   if (action !== 'edit' && (field('ref') || field('namespace'))) item.refs = [optional('namespace', 'ref')];
@@ -106,6 +125,15 @@ export function formPayload(action, form, data, row) {
         !['tx_id', 'occurred_at', 'date_only'].includes(key) && item[key] === row[key]) delete item[key];
     }
     return one(item);
+  }
+  const treatment = field('treatment');
+  if (treatment === 'whole' || treatment === 'partial' || (action === 'split' && treatment === 'cash')) {
+    const total = action === 'split' ? decimal(row.cents) : item.amount;
+    const amount = treatment === 'whole' ? total : treatment === 'cash' ? '0' : field('pass_through');
+    if (treatment === 'partial' && (cents(amount) <= 0 || cents(amount) >= cents(total))) {
+      throw new Error('部分走账金额须大于零且小于原单金额。');
+    }
+    return one({ ...item, pass_through: amount });
   }
   const dates = form.getAll('recognized_on');
   const parts = form.getAll('part').map((part, i) => {

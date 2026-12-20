@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { cents, decimal, editTime, labels, manualDefault } from './fields.mjs';
+import { allocationLabel, cents, decimal, editTime, labels, manualDefault, splitMode } from './fields.mjs';
 
 function accountOptions(data, value, showIds) {
   const accounts = data.accounts.filter(a => !a.archived || a.id === value);
@@ -38,21 +38,22 @@ function Account({ data, name, label, value, required, onChange, showIds }) {
 export function WorkReceiptForm({ item, accounts, members, apply, cancel, busy }) {
   const work = item.work_receipt;
   const fixed = item.account_id || item.to_account_id;
-  const [amount, setAmount] = useState(work?.earned ?? '');
+  const [amount, setAmount] = useState(work?.earned ?? item.amount);
+  const [track, setTrack] = useState(!!work && work.remainder !== 'neutral');
   const [member, setMember] = useState(item.member_id || work?.member_id || '');
-  let earned, custody, warning;
+  let earned, remainder, warning;
   if (amount.trim()) {
     try {
       earned = cents(amount.trim());
-      custody = cents(item.amount) - earned;
-      if (earned < 0 || custody < 0) warning = '实得金额须在 0 元与本次入账金额之间。';
+      remainder = cents(item.amount) - earned;
+      if (earned < 0 || remainder < 0) warning = '实得金额须在 0 元与本次入账金额之间。';
     } catch (err) { warning = err.message; }
   }
   function submit(event) {
     event.preventDefault();
     if (warning || earned == null || !accounts.length) return;
     const form = new FormData(event.currentTarget);
-    apply({ source: form.get('work_source').trim(), earned: decimal(earned),
+    apply({ source: form.get('work_source').trim(), earned: decimal(earned), remainder: track ? 'custody' : 'neutral',
       account_id: fixed || form.get('work_account'), ...(earned && member && { member_id: member }) });
   }
   return <form onSubmit={submit} autoComplete="off">
@@ -79,9 +80,16 @@ export function WorkReceiptForm({ item, accounts, members, apply, cancel, busy }
             <option key={id} value={id}>{typeof name === 'string' ? name : name.name}</option>)}
         </select>
       </label>
-      <small className="ve-wide" aria-live="polite">{warning || (custody == null
-        ? '仅实得计入收入，余款按代管处理。全部代管请填 0。'
-        : '计入收入 ' + decimal(earned) + ' 元 · 代管 ' + decimal(custody) + ' 元')}</small>
+      {remainder > 0 && !warning && <label className="ve-wide">余款处理
+        <select name="remainder" value={track ? 'custody' : 'neutral'} onChange={e => setTrack(e.target.value === 'custody')}>
+          <option value="neutral">走账，不计收支</option>
+          <option value="custody">代管，跟踪后续核销</option>
+        </select>
+      </label>}
+      <small className="ve-wide" aria-live="polite">{warning || (remainder == null
+        ? '填写计入收入的金额，整笔走账请填 0。'
+        : '计入收入 ' + decimal(earned) + ' 元' + (remainder
+          ? (track ? ' · 代管 ' : ' · 走账 ') + decimal(remainder) + ' 元' : ''))}</small>
     </fieldset> : <small>关联已有流水会保留原分配。可撤销本行工作款后重新核对。</small>}
     <div className="ve-actions">
       {work && <button type="button" className="ve-remove" disabled={busy}
@@ -93,7 +101,7 @@ export function WorkReceiptForm({ item, accounts, members, apply, cancel, busy }
   </form>;
 }
 
-function Parts({ row, required }) {
+function Parts({ row, required, kind }) {
   const [parts, set] = useState(() => row.allocations?.map((a, key) => ({ ...a, key })) || []);
   return <section className="ve-wide ve-split" aria-label="分配">
     <div className="ve-line"><strong>成员与工作款分配</strong>
@@ -111,7 +119,7 @@ function Parts({ row, required }) {
       <label>用途<select name="purpose" required value={a.kind || ''}
         onChange={e => set(parts.map(p => p === a ? { ...p, kind: e.target.value } : p))}>
         <option value="">请选择</option>
-        {Object.entries(labels).map(([k, title]) => <option value={k} key={k}>{title}</option>)}
+        {Object.keys(labels).map(k => <option value={k} key={k}>{allocationLabel(kind, k)}</option>)}
       </select></label>
       <label>分项金额<input name="share" inputMode="decimal" required defaultValue={decimal(a.cents)} /></label>
       <label>成员编号<input name="member_id" list="members" defaultValue={a.member_id} /></label>
@@ -127,16 +135,27 @@ function Parts({ row, required }) {
 
 function Transaction({ action, data, row }) {
   const [kind, change] = useState(row.kind || 'expense');
+  const [category, setCategory] = useState(row.category || '');
+  const reimbursement = kind === 'reimbursement';
+  const recording = action === 'record';
   const partsOnly = ['settle', 'split'].includes(action);
+  const simpleSplit = action === 'split' && splitMode(row) !== 'advanced';
+  const [mode, setMode] = useState(() => recording && data.screen !== 'work_funds' ? 'cash' : splitMode(row));
+  const advanced = action === 'settle' || (mode === 'advanced' && !reimbursement);
   const [retime, setRetime] = useState(!row.id);
   const [work, setWork] = useState(row.work_source || '');
-  const [chosen, setChosen] = useState(action === 'record' ? undefined : row.account_id || '');
-  const account = chosen ?? manualDefault(data, kind, work.trim());
+  const [chosen, setChosen] = useState(recording ? undefined : row.account_id || '');
+  const account = chosen ?? manualDefault(data, reimbursement ? 'income' : kind, advanced && work.trim());
+  const source = <label>工作来源<input name="work_source" value={work} onChange={e => setWork(e.target.value)} /></label>;
   return <>
     {row.id && <label className="ve-wide">流水编号<input name="tx_id" readOnly value={row.id} /></label>}
     {!partsOnly && <>
-      <label>性质<select name="kind" value={kind} onChange={e => change(e.target.value)}>
+      <label>性质<select name="kind" value={kind} onChange={e => {
+        change(e.target.value);
+        if (mode !== 'advanced') setMode('cash');
+      }}>
         <option value="expense">支出</option><option value="income">收入</option>
+        {recording && <option value="reimbursement">报销到账</option>}
         <option value="refund">退款</option><option value="transfer">转账</option>
       </select></label>
       <label>金额<input name="amount" inputMode="decimal" required defaultValue={decimal(row.cents)} /></label>
@@ -147,21 +166,43 @@ function Transaction({ action, data, row }) {
         value={account} onChange={e => setChosen(e.target.value)} required={kind === 'transfer'} />
       {kind === 'transfer' && <Account {...{ data }} label="转入账户" name="to_account_id" value={row.to_account_id} required />}
       {!account && kind !== 'transfer' && <p className="ve-wide ve-alert" role="status">未指定账户。这笔流水不会计入任何账户的账面余额。</p>}
-      <label>分类<input name="category" defaultValue={row.category} /></label>
+      <label>分类<input name="category" readOnly={reimbursement} value={reimbursement ? '报销收入' : category}
+        onChange={e => setCategory(e.target.value)} /></label>
       <label>商户<input name="merchant" defaultValue={row.merchant} /></label>
-      <label>备注<input name="note" defaultValue={row.note} /></label>
-      <label>渠道<input name="channel" defaultValue={row.channel} /></label>
-      <label>同日顺序<input name="day_order" type="number" min="1" defaultValue={row.day_order} /></label>
-      {action === 'record' && <>
-        <label>凭证域<input name="namespace" /></label><label>凭证号<input name="ref" /></label>
-      </>}
-      {kind === 'refund' && action === 'record' && <label>原出款编号<input name="original_id" defaultValue={row.original_id} /></label>}
+      <label className="ve-wide">备注<input name="note" defaultValue={row.note} /></label>
+      {kind === 'refund' && recording && <label>原出款编号<input name="original_id" defaultValue={row.original_id} /></label>}
     </>}
-    <label>工作来源<input name="work_source" value={work} onChange={e => setWork(e.target.value)} /></label>
+    {reimbursement && <small className="ve-wide">按到账日计入报销收入，无需关联原支出。</small>}
+    {(simpleSplit || (recording && !reimbursement)) && <>
+      <label className={mode === 'partial' ? '' : 've-wide'}>记账方式{simpleSplit && ' · 原单 ' + decimal(row.cents) + ' 元'}
+        <select name="treatment" value={mode} onChange={e => setMode(e.target.value)}>
+          <option value="cash">按实际收付</option>
+          {['income', 'expense'].includes(kind) && <>
+            <option value="whole">整笔走账</option>
+            <option value="partial">部分走账</option>
+          </>}
+          <option value="advanced">高级分配</option>
+        </select>
+      </label>
+      {mode === 'partial' && <label>走账金额（元）<input name="pass_through" inputMode="decimal" required
+        defaultValue={decimal(row.allocations?.find(a => a.kind === 'neutral')?.cents)} /></label>}
+      {['partial', 'whole'].includes(mode) && <small className="ve-wide">走账金额只影响账户余额，不计入收支，无需核销。</small>}
+    </>}
+    {!partsOnly && <details className="ve-wide ve-original" open={advanced}>
+      <summary>{recording ? '渠道、同日顺序与凭证' : '渠道、同日顺序与工作来源'}</summary>
+      <div className="ve-grid">
+        <label>渠道<input name="channel" defaultValue={row.channel} /></label>
+        <label>同日顺序<input name="day_order" type="number" min="1" defaultValue={row.day_order} /></label>
+        {recording ? <>
+          <label>凭证域<input name="namespace" /></label><label>凭证号<input name="ref" /></label>
+        </> : source}
+      </div>
+    </details>}
+    {advanced && action !== 'edit' && source}
     {action === 'settle' && <label className="ve-wide">更正旧链接的依据（新增核销留空）
       <input name="evidence" placeholder="保留实际现金，只更正有证据的关联" />
     </label>}
-    {action !== 'edit' && <Parts row={row} required={partsOnly} />}
+    {advanced && action !== 'edit' && <Parts row={row} required={partsOnly} kind={kind} />}
   </>;
 }
 

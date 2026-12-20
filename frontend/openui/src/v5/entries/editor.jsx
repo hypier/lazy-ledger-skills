@@ -1,20 +1,20 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import { messages, previewRequest, confirmation, decide, duplicateOptions, missingTransfer, parseStatement,
   setWorkReceipt, workReceiptAccounts, write } from '../../workbench-api.mjs';
-import { configSummary, formPayload, decimal, labels, importOptions } from './fields.mjs';
+import { allocationLabel, configSummary, formPayload, decimal, labels, importOptions } from './fields.mjs';
 import { Fields, WorkReceiptForm } from './forms.jsx';
 import { Icon } from './ui.jsx';
 
 const titles = { record: '记一笔', edit: '编辑流水', link: '补充凭证', delete: '删除流水', undo: '撤销操作 / 恢复',
   import: '导入账单', account: '设置账户', settings: '设置成员', budget: '设置预算', reconcile: '确认余额',
-  split: '分配原单', settle: '核销原单' };
+  split: '走账与分项', settle: '核销原单' };
 const stats = { income: '收入', expense: '支出', refund: '退款', net: '结余', custody_open: '代管待核', owned: '家庭自有' };
 const controls = ['count', 'income_cents', 'expense_cents', 'refund_cents', 'transfer_cents'];
 const disposition = { new: '新增', existing: '已存在', link: '补证', skipped: '确认跳过', cancelled: '源端取消', pending: '待核' };
 
 function Changes({ title, values, names = {} }) {
   return <div><strong>{title}</strong>
-    {Object.entries(values || {}).map(([key, n]) => Number.isSafeInteger(n) &&
+    {Object.entries(values || {}).map(([key, n]) => Number.isSafeInteger(n) && (key !== 'custody_open' || n !== 0) &&
       <small key={key}>{Object.hasOwn(names, key) ? names[key] : key}　{n > 0 ? '+' : ''}{decimal(n)}</small>)}</div>;
 }
 
@@ -67,8 +67,10 @@ function WorkReceipts({ payload, receipt, data, row, select, apply, busy }) {
         </option>)}
       </select>
     </label>
-    {items.filter(item => item.work_receipt).map(({ row, work_receipt: work }) =>
-      <small key={row}>第 {row} 行 · {work.source} · 实得 {work.earned} 元</small>)}
+    {items.filter(item => item.work_receipt).map(({ row, amount, work_receipt: work }) =>
+      <small key={row}>第 {row} 行 · {work.source} · 实得 {work.earned} 元
+        {Number(work.earned) < Number(amount) &&
+          (work.remainder === 'neutral' ? ' · 余款走账' : ' · 余款代管')}</small>)}
     {selected && <WorkReceiptForm item={selected} accounts={workReceiptAccounts(selected, data.accounts)}
       members={data.settings?.members} busy={busy} apply={apply} cancel={() => select(null)} />}
   </section>;
@@ -122,12 +124,13 @@ function Receipt({ receipt, payload, accounts, onDecision, busy }) {
     })}
     <ConfigChanges changes={receipt.config_changes} />
     <ul className="ve-review">{rows?.map((r, i) => <li key={i}>
-      <div><strong>{r.merchant || r.note || r.name || titles[payload.action]}</strong>
+      <div><strong>{r.merchant || r.note || r.name || r.category || titles[payload.action]}</strong>
+        {r.category && (r.merchant || r.note) && <small>分类 · {r.category}</small>}
         <small>{r.occurred_at || r.day} {r.id} {r.account_id} {r.to_account_id}</small>
         {r.work_source && <small>工作来源 · {r.work_source}</small>}
         {r.day && r.kind !== 'transfer' && !r.account_id && ['record', 'edit', 'import'].includes(payload.action) &&
           <small className="ve-alert">未指定账户，这笔流水不计入账户余额。</small>}
-        {r.allocations?.map(p => <small key={p.part}>{p.part} · {labels[p.kind]} {decimal(p.cents)} {p.member_id}
+        {r.allocations?.map(p => <small key={p.part}>{p.part} · {allocationLabel(r.kind, p.kind)} {decimal(p.cents)} {p.member_id}
           {p.recognized_on && ' · 支出确认日 ' + p.recognized_on}
           {p.parent_tx && ' ← ' + p.parent_tx + ' / ' + p.parent_part}</small>)}
         {r.refs?.map((ref, i) => <small key={i}>{ref.namespace} · {ref.ref}</small>)}</div>
@@ -210,7 +213,8 @@ export function EntryDialog({ edit, month, onClose, onChanged, privateMode, load
     {privateMode ? <p>请先显示金额再核对操作。</p> : <>
       {error && <p className="ve-alert" role="alert">{error}</p>}
       {!trial && edit.action === 'edit' && <label>操作<select value={action} disabled={busy} onChange={e => choose(e.target.value)}>
-        {['edit', 'link', 'split', 'settle', 'delete'].map(k => <option key={k} value={k}>{titles[k]}</option>)}
+        {['edit', 'split', 'link', 'delete'].map(k => <option key={k} value={k}>{titles[k]}</option>)}
+        <optgroup label="高级"><option value="settle">{titles.settle}</option></optgroup>
       </select></label>}
       <form onSubmit={preview} autoComplete="off" hidden={!!trial}>
         <fieldset disabled={busy || !!trial} className="ve-grid">
