@@ -1,13 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { workbench } from '../frontend/openui/src/workbench-api.mjs';
+import { repaymentPlan } from '../frontend/openui/src/workbench-view.mjs';
 
-function api(t, accounts = [], reads = []) {
+function api(t, accounts = [], reads = [], settings = {}, movements) {
   const requests = [];
   t.mock.method(globalThis, 'fetch', async url => {
     const { pathname, searchParams } = new URL(url, 'http://localhost');
     if (pathname === '/api/session') return Response.json({
-      book_id: 'synthetic', revision: 3, tz: 'Asia/Shanghai', settings: {}, default_account_id: 'H',
+      book_id: 'synthetic', revision: 3, tz: 'Asia/Shanghai', settings, default_account_id: 'H',
     });
     const { view, ...params } = Object.fromEntries(searchParams);
     reads.push([view, params.account_ids]);
@@ -23,7 +24,7 @@ function api(t, accounts = [], reads = []) {
         categories: { expense: { meal: 1000 }, income: { salary: 2500 } },
         category_counts: { expense: { meal: 1 }, income: { salary: 1 } },
       },
-      transactions: { total: 1, rows: [{ id: 'A', kind: 'expense', day: '2032-11-01', cents: 1500,
+      transactions: movements || { total: 1, rows: [{ id: 'A', kind: 'expense', day: '2032-11-01', cents: 1500,
         report_days: ['2032-12-02'], report_cents: 1000, allocations: [{ kind: 'expense' }] }] },
       budget: { rows: [] }, work_funds: { rows: [], totals: {} },
     })[view];
@@ -70,6 +71,137 @@ test('personal and family accounts stay separate from work, archives and the emp
   assert.equal(history.account_balance_groups[0].book_total, 0);
   assert.ok(history.accounts.some(a => a.id === merged.id));
   assert.ok(!history.account_balance_groups.some(g => g.account_ids.includes(member.id)));
+});
+
+test('separate loans from daily accounts without dropping debt or loan-funded purchases', async t => {
+  const reads = [];
+  const item = (id, balance, type = 'credit') => ({ id, balance, type, role: 'household', opening_confirmed: 1 });
+  const rows = [
+    item('bank', 10000, 'bank'), item('instalments', -1600), item('card', -2000),
+    item('wallet', 1300, 'wechat'), item('cash', 700, 'alipay'), item('acc_family_baobao', 800, 'other'),
+    item('loan', -400), { ...item('payLater', 0), opening_confirmed: 0 },
+    { ...item('closed', -300), archived: 1 }, { ...item('business', 500), role: 'work' },
+  ];
+  const display = { loan_account_ids: ['loan', 'payLater', 'instalments', 'loan', 'closed', 'business', 'missing'] };
+  const requests = api(t, rows, reads, { display });
+  const view = await workbench(new URLSearchParams({ screen: 'accounts' }));
+  assert.deepEqual(view.account_balance_groups.map(g => [g.id, g.account_ids]), [
+    ['other', ['bank', 'card', 'wallet', 'cash']], ['family', ['acc_family_baobao']],
+    ['loans', ['instalments', 'loan', 'payLater']], ['work', ['business']],
+  ]);
+  assert.equal(view.account_balance_groups[0].book_total, 100);
+  assert.equal(view.account_balance_groups[2].book_total, -20);
+  assert.deepEqual(view.assets.personal_totals, { assets: 120, liabilities: 40, net_assets: 80 });
+  assert.deepEqual(view.assets.personal_unknown_openings, ['payLater']);
+  reads.length = 0;
+  const ids = ['bank', 'instalments', 'card', 'wallet', 'cash', 'loan', 'payLater'];
+  for (const screen of ['overview', 'stats', 'budget', 'entries']) {
+    const page = await workbench(new URLSearchParams({ screen, month: '2032-12' }));
+    if (screen === 'entries') assert.deepEqual(page.options.accounts.map(a => a.id), ids);
+  }
+  for (const [name, scope] of reads) if (name !== 'accounts') assert.deepEqual(JSON.parse(scope), ids, name);
+  await workbench(new URLSearchParams({ screen: 'entries', account: 'payLater' }));
+  assert.equal(requests.at(-1).account_id, 'payLater');
+  assert.equal(requests.at(-1).account_ids, undefined);
+});
+
+test('cash excludes credit balances, and only actual cash transfers repay debt in the selected month', async t => {
+  const account = (id, type, balance) => ({ id, type, balance, name: id, role: 'household', opening_confirmed: 1 });
+  const rows = [account('wallet', 'alipay', 10000), account('card', 'credit', -1900),
+    account('loan', 'credit', -3100), account('overpaid', 'credit', 900), account('acc_family_baobao', 'other', 4000)];
+  const transfer = (account_id, to_account_id, cents, kind = 'neutral') => ({
+    account_id, to_account_id, kind: 'transfer', cents, allocations: [{ kind, cents }],
+  });
+  const transactions = [
+    transfer('wallet', 'card', 550), transfer('wallet', 'loan', 400), transfer('loan', 'wallet', 610),
+    transfer('loan', 'card', 900), transfer('wallet', 'loan', 700, 'return'),
+    { kind: 'refund', account_id: 'card', cents: 310 }, { kind: 'expense', account_id: 'card', cents: 220 },
+    transfer('acc_family_baobao', 'wallet', 1700),
+  ];
+  const display = { loan_account_ids: ['loan'], card_statements: [
+    { account_id: 'card', issued_on: '2020-09-02', due_on: '2020-09-20', amount_cents: 2470 },
+    { account_id: 'card', issued_on: '2020-10-02', due_on: '2020-10-20', amount_cents: 1220 },
+  ] };
+  const requests = api(t, rows, [], { display }, { rows: transactions, total: transactions.length });
+  const report = await workbench(new URLSearchParams({ screen: 'stats', month: '2020-10' }));
+  assert.equal(report.assets.cash_balance, 100);
+  assert.equal(report.assets.personal_totals.liabilities, 50);
+  assert.equal(report.assets.personal_totals.net_assets, 59);
+  assert.deepEqual(report.assets.position_groups.map(g => g.account_ids), [['wallet'], ['card', 'loan', 'overpaid']]);
+  assert.deepEqual(report.repayments.map(r => [r.id, r.paid, r.received, r.balance]),
+    [['card', 5.5, 0, -19], ['loan', 4, 6.1, -31], ['overpaid', 0, 0, 9]]);
+  assert.deepEqual(report.repayments[0].statement, { issued_on: '2020-10-02', due_on: '2020-10-20', amount: 12.2 });
+  assert.equal(report.repayments[1].statement, null);
+  assert.deepEqual(requests[0], { start: '2020-10-01', end: '2020-11-01', account_ids: '["card","loan","overpaid"]' });
+});
+
+test('repayment plan uses the due month, sums instalments in cents, and keeps unknowns distinct from zero', () => {
+  const display = {
+    loan_account_ids: ['first', 'second'],
+    loan_installments: [
+      { account_id: 'first', due_on: '2032-12-18', amount_cents: 101 },
+      { account_id: 'first', due_on: '2032-12-28', amount_cents: 102 },
+      { account_id: 'second', due_month: '2032-12', amount_cents: 335 },
+      { account_id: 'first', due_on: '2033-01-12', amount_cents: 0 },
+      { account_id: 'second', due_on: '2033-01-12', amount_cents: 217 },
+      { account_id: 'second', due_on: '2033-02-30', amount_cents: 123 },
+      { account_id: 'first', due_month: '2033-02', amount_cents: 1.2 },
+      { account_id: 'second', due_month: '2033-04', amount_cents: 310 },
+      { account_id: 'card', due_on: '2032-12-28', amount_cents: 999 },
+    ],
+    card_statements: [
+      { account_id: 'card', issued_on: '2032-11-29', due_on: '2032-12-20', amount_cents: 319 },
+      { account_id: 'card', issued_on: '2032-12-11', due_on: '2033-01-20', amount_cents: 1900 },
+      { account_id: 'closed', issued_on: '2032-11-29', due_on: '2032-12-20', amount_cents: 999 },
+    ],
+  };
+  const plan = repaymentPlan(['card', 'first', 'second'], display, '2032-12-10', '2032-12');
+  assert.deepEqual(plan.upcoming.map(r => [r.month, r.amounts, r.total, r.complete]), [
+    ['2032-12', [3.19, 2.03, 3.35], 8.57, true],
+    ['2033-01', [null, 0, 2.17], 2.17, false],
+    ['2033-02', [null, null, null], null, false],
+    ['2033-03', [null, null, null], null, false],
+    ['2033-04', [null, null, 3.1], 3.1, false],
+  ]);
+  assert.deepEqual(plan.selected[1].items.map(i => i.due_on), ['2032-12-18', '2032-12-28']);
+  const january = repaymentPlan(['card', 'first', 'second'], display, '2032-12-11', '2033-01');
+  assert.equal(january.selected[0].amount, 19);
+  assert.equal(january.upcoming[1].total, 21.17);
+  assert.equal(january.upcoming[1].complete, true);
+});
+
+test('replacement bills override estimates without changing payments, debt or past periods', async t => {
+  const rows = ['card', 'loan'].map(id => ({ id, name: id, type: 'credit', role: 'household', balance: -500 }));
+  rows.push({ id: 'bank', name: 'bank', role: 'household', type: 'bank', balance: 2000 });
+  const display = {
+    loan_account_ids: ['loan'],
+    repayment_estimates: { as_of: '2020-11-01', items: [
+      { account_id: 'card', due_month: '2020-12', amount_cents: 500 },
+      { account_id: 'loan', due_month: '2020-12', amount_cents: 210 },
+      { account_id: 'card', due_month: '2021-01', amount_cents: 310 },
+      { account_id: 'loan', due_month: '2021-01', amount_cents: 290 },
+      { account_id: 'loan', due_month: '2021-02', amount_cents: 0 },
+    ] },
+    card_statements: [{ account_id: 'card', issued_on: '2020-12-10', due_on: '2020-12-28', amount_cents: 400 }],
+    loan_installments: [{ account_id: 'loan', due_on: '2021-01-15', amount_cents: 199 }],
+  };
+  const plan = repaymentPlan(['card', 'loan'], display, '2020-12-10', '2020-12');
+  assert.deepEqual(plan.upcoming.map(r => [r.month, r.amounts, r.estimated, r.total, r.complete]), [
+    ['2020-12', [4, 2.1], [false, true], 6.1, true],
+    ['2021-01', [3.1, 1.99], [true, false], 5.09, true],
+    ['2021-02', [null, 0], [false, true], 0, false],
+  ]);
+  assert.equal(repaymentPlan(['card'], display, '2020-10-20', '2020-12').selected[0], null);
+  api(t, rows, [], { display }, { rows: [{ kind: 'transfer', account_id: 'bank', to_account_id: 'loan',
+    cents: 100, allocations: [{ kind: 'neutral' }] }], total: 1 });
+  const result = await workbench(new URLSearchParams({ screen: 'stats', month: '2020-12' }));
+  assert.equal(result.repayment_plan.upcoming[0].month, result.today.slice(0, 7));
+  assert.deepEqual(result.repayments.map(r => [r.statement, r.paid, r.balance]), [
+    [{ issued_on: '2020-12-10', due_on: '2020-12-28', amount: 4 }, 0, -5],
+    [{ estimated: true, amount: 2.1 }, 1, -5],
+  ]);
+  assert.equal(result.assets.cash_balance, 20);
+  assert.equal(result.assets.personal_totals.liabilities, 10);
 });
 
 test('reports use direct categories and preserve missing-account coverage', async t => {

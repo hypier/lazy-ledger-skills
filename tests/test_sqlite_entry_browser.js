@@ -68,6 +68,11 @@ const paid = initial.find(t => t.allocations[0].part === 'pay1');
 const refund = initial.find(t => t.allocations[0].part === 'refund1');
 await click('记一笔');
 if (find('dialog [name="account_id"]').value !== 'H') throw Error('Default account missing');
+layout('grouped accounts');
+const choices = find('dialog [name="account_id"]');
+if (choices.querySelector('optgroup[label="日常账户"]')?.children.length !== 2 ||
+    choices.querySelector('optgroup[label="借贷项目"] option')?.value !== 'sample_installment_loan' ||
+    choices.querySelector('optgroup[label="工作账户"] option')?.value !== 'W') throw Error('Account grouping');
 fill('amount', '3.17');
 fill('account_id', 'H');
 await click('预览');
@@ -117,6 +122,7 @@ await save();
 await click('更多');
 layout('more');
 await click('导入账单');
+layout('long import account names');
 fill('provider', 'credit');
 const transfer = new DataTransfer();
 transfer.items.add(new File([`消费日期,交易说明,入账金额,交易性质,交易号,当前状态
@@ -210,6 +216,14 @@ fill('recognized_on', target.day);
 fill('excluded_from_totals', '0');
 await save();
 await click('统计');
+const plan = await wait(() => find('.ls-dues'), 'repayment plan');
+if (!plan.innerText.includes('43.21') || !plan.innerText.includes('预计合计') ||
+    !plan.innerText.includes('待确认') || plan.querySelectorAll('tbody tr').length < 3) throw Error(plan.innerText);
+layout('future payments');
+await click('隐藏金额');
+await wait(() => find('.ls-private .ls-dues'), 'hide plan');
+if (/43\.21|示例银行|预计合计/.test(plan.outerHTML)) throw Error('Unmasked plan');
+await click('显示金额');
 await click('查看Deferred支出构成流水');
 const detail = await wait(() => find('.ve-table'), 'deferred expense');
 if (location.href.includes('Deferred') || JSON.stringify(history.state).includes('Deferred')) {

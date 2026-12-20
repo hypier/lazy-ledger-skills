@@ -108,7 +108,10 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
     button.scrollIntoView({ block: 'center', inline: 'nearest' });
   }, []);
   const workIds = workAccountIds(data);
-  const groups = balanceGroups(data, workIds);
+  const paymentGroups = balanceGroups(data, workIds);
+  const groups = assets?.position_groups
+    ? [...assets.position_groups, ...paymentGroups.filter(g => g.id === 'family' || g.id === 'work')]
+    : paymentGroups;
   const archived = data.accounts.filter(a => a.archived);
   const unknown = new Set(assets?.unknown_openings ?? data.accounts.filter(a => !a.archived && !a.opening_confirmed).map(a => a.id));
   const hasCash = data.accounts.some(account => account.cash_balance != null);
@@ -116,7 +119,7 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
   const accountRow = account => <BalanceRow key={account.id} {...{ account, open, amount, privateMode, entries, editArchived }}
     targetRef={target?.id === account.id ? targetRef : undefined} />;
   const totals = assets?.personal_totals;
-  const main = groups.find(group => group.id === 'other');
+  const main = paymentGroups.find(group => group.id === 'other');
   const family = groups.find(group => group.id === 'family');
   const credit = data.accounts.filter(a => ['credit', 'credit_card'].includes(a.type) && main?.account_ids.includes(a.id));
   const archivedHousehold = archived.some(a => a.role === 'household');
@@ -124,9 +127,9 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
     <section aria-label="当前资产负债">
       <div className="fa-hero">
         <dl className="fa-totals">
-          <div><dt>本人资产</dt><dd>{amount(totals?.assets)}</dd></div>
-          <div><dt>本人负债</dt><dd>{amount(totals?.liabilities)}</dd></div>
-          <div className="fa-net"><dt>本人账户小计 {privacy}</dt><dd>{amount(totals?.net_assets)}</dd></div>
+          <div><dt>当前现金</dt><dd>{amount(assets?.cash_balance)}</dd></div>
+          <div><dt>当前欠款</dt><dd>{amount(totals?.liabilities)}</dd></div>
+          <div className="fa-net"><dt>本人净资产 {privacy}</dt><dd>{amount(totals?.net_assets)}</dd></div>
         </dl>
         {assets?.totals && (!!family?.account_ids.length || archivedHousehold) &&
           <details className="fa-household">
@@ -142,7 +145,7 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
         {privateMode ? '暂时无法读取资产负债。' : assetError.message}
         <button type="button" onClick={retry}>重试</button>
       </p> : <p role="status">正在读取资产负债…</p>)}
-      <p className="fa-note">本人小计为在用本人账户的当前账面余额之和，已扣除信用卡欠款。
+      <p className="fa-note">当前现金只计本人现金、银行卡和支付账户。本人净资产已扣除信用卡和借款欠款。
         {unknown.size > 0 && '有 ' + unknown.size + ' 个在用账户期初未确认，账面值可能不完整。'}</p>
       {assets?.unknown_count > 0 && <p className="fa-note" role="status">
         有 {assets.unknown_count} 笔流水未指定账户，尚未计入账户余额。</p>}
@@ -153,7 +156,7 @@ export function AccountBalances({ data, accountId, assets, assetError, retry, am
           <span>{unknown.has(item.id) ? '期初未确认' : '期初已确认'}</span>
           <strong>{amount(item.balance)}</strong>
         </div>)}
-        <p className="fa-note">负数表示账面欠款。信用卡还款属于账户间转账。</p>
+        <p className="fa-note">负数表示账面欠款。还款时从实际付款账户转入对应信用卡或借款项目。</p>
       </details>}
     </section>
     <section aria-label="账户余额">

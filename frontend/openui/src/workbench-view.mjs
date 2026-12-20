@@ -30,7 +30,7 @@ function balanceTotals(accounts) {
   return { assets: major(assets), liabilities: major(liabilities), net_assets: major(assets - liabilities) };
 }
 
-function accountView(data) {
+function accountView(data, display) {
   const accounts = data.rows.filter(row => !mergedPlaceholder(row)).map(row => {
     const obs = row.confirmed;
     return { ...row, archived: !!row.archived, balance_cents: row.balance ?? row.balance_cents,
@@ -40,25 +40,124 @@ function accountView(data) {
     } };
   });
   const active = accounts.filter(a => !a.archived);
-  // One account list drives both the displayed subtotal and the report queries.
-  // Allocation members are independent of the account that received or paid the money.
+  // Display grouping must not remove loans from personal totals or report queries.
   const household = active.filter(a => a.role === 'household');
   const memberAccountId = 'acc_family_baobao';
   const group = (id, label, rows) => ({ id, label, accounts: rows, account_ids: rows.map(a => a.id) });
-  const personal = group('other', '本人账户', household.filter(a => a.id !== memberAccountId));
+  const personal = household.filter(a => a.id !== memberAccountId);
+  const loanIds = new Set(Array.isArray(display?.loan_account_ids) ? display.loan_account_ids : []);
+  const loans = personal.filter(a => loanIds.has(a.id));
+  const daily = group('other', loans.length ? '本人日常账户' : '本人账户', personal.filter(a => !loanIds.has(a.id)));
   const family = group('family', '家庭成员账户', household.filter(a => a.id === memberAccountId));
-  const personalTotals = balanceTotals(personal.accounts);
-  personal.book_total = personalTotals?.net_assets;
+  const groups = [daily, family];
+  daily.book_total = balanceTotals(daily.accounts)?.net_assets;
+  if (loans.length) groups.push({ ...group('loans', '借贷项目', loans), book_total: balanceTotals(loans)?.net_assets });
+  groups.push(group('work', '工作账户', active.filter(a => a.role === 'work')));
+  // A credit card is a daily payment option, but its credit is never cash.
+  const credit = a => loanIds.has(a.id) || ['credit', 'credit_card'].includes(a.type);
+  const liquid = a => !credit(a) && ['bank', 'alipay', 'wechat', 'cash'].includes(a.type);
+  const cash = group('cash', '现金账户', personal.filter(liquid));
+  const debts = group('debt', '信用卡及借款', personal.filter(credit));
+  cash.book_total = balanceTotals(cash.accounts)?.net_assets;
+  debts.book_total = balanceTotals(debts.accounts)?.net_assets;
+  const positions = [cash, debts];
+  const rest = personal.filter(a => !credit(a) && !liquid(a));
+  if (rest.length) positions.push(group('other', '其他本人账户', rest));
   const totals = data.totals;
   return {
-    accounts, personal_totals: personalTotals,
-    personal_unknown_openings: personal.accounts.filter(a => !a.opening_confirmed).map(a => a.id),
-    account_balance_groups: [personal, family, group('work', '工作账户', active.filter(a => a.role === 'work'))],
+    accounts, personal_totals: balanceTotals(personal), personal_account_ids: personal.map(a => a.id),
+    personal_unknown_openings: personal.filter(a => !a.opening_confirmed).map(a => a.id),
+    account_balance_groups: groups, position_groups: positions, cash_balance: cash.book_total,
     totals: { assets: metric(totals, 'assets'), liabilities: metric(totals, 'liabilities'),
       net_assets: major(totals.net_assets) },
     unknown_openings: active.filter(a => !a.opening_confirmed).map(a => a.id),
     unknown_count: data.unknown_count,
   };
+}
+
+const validDay = day => typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day) &&
+  Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0, 10) === day;
+
+// Plan amounts are original amounts due. A transfer in the same month does not
+// identify which statement was settled. Keep actual transfers independent.
+export function repaymentPlan(ids, display, today, selectedMonth) {
+  const list = value => Array.isArray(value) ? value : [];
+  const loans = new Set(list(display?.loan_account_ids));
+  const estimates = display?.repayment_estimates;
+  const asOf = validDay(estimates?.as_of) && estimates.as_of <= today ? estimates.as_of : null;
+  const byMonth = new Map();
+  function add(item, source) {
+    if (!ids.includes(item?.account_id) || !Number.isSafeInteger(item.amount_cents) || item.amount_cents < 0) return;
+    const { account_id: id, issued_on, due_on, due_month } = item;
+    const estimated = source === 'estimate';
+    if (source === 'card' && (loans.has(id) || !validDay(issued_on) || issued_on > today ||
+        !validDay(due_on) || issued_on > due_on)) return;
+    if (source === 'loan' && !loans.has(id)) return;
+    if (due_on != null && !validDay(due_on)) return;
+    const month = due_on?.slice(0, 7) ?? due_month;
+    if (typeof month !== 'string' || !validDay(month + '-01') || (due_month != null && due_month !== month)) return;
+    if (!byMonth.has(month)) byMonth.set(month, new Map());
+    const entries = byMonth.get(month);
+    // Confirmed bills and instalments are added first and replace the entire
+    // estimate for that account and month, even for a zero balance statement.
+    if (estimated && entries.has(id)) return;
+    const group = entries.get(id) || { cents: 0, items: [], estimated };
+    group.cents += item.amount_cents;
+    if (!Number.isSafeInteger(group.cents)) throw new Error('应还合计超出范围。');
+    group.items.push({ ...(source === 'card' && { issued_on }), ...(due_on && { due_on }),
+      amount: major(item.amount_cents), ...(estimated && { estimated: true }) });
+    entries.set(id, group);
+  }
+  for (const item of list(display?.card_statements)) add(item, 'card');
+  for (const item of list(display?.loan_installments)) add(item, 'loan');
+  if (asOf) for (const item of list(estimates.items)) add(item, 'estimate');
+
+  const selected = ids.map(id => {
+    const group = byMonth.get(selectedMonth)?.get(id);
+    if (!group) return null;
+    return group.items.length === 1 ? group.items[0] : { amount: major(group.cents), items: group.items };
+  });
+  const first = today.slice(0, 7);
+  const months = new Set([...byMonth.keys()].filter(m => m >= first));
+  // Include the next three calendar months even without any recorded activity.
+  const last = [...months].sort().at(-1);
+  let month = first;
+  for (let i = 0; i < 3 || (i < 12 && month <= last); i++) {
+    months.add(month);
+    month = period(month).end.slice(0, 7);
+  }
+  const upcoming = [...months].sort().map(month => {
+    const groups = ids.map(id => byMonth.get(month)?.get(id));
+    const known = groups.filter(Boolean);
+    const cents = known.reduce((sum, g) => sum + g.cents, 0);
+    if (!Number.isSafeInteger(cents)) throw new Error('应还合计超出范围。');
+    return { month, amounts: groups.map(g => major(g?.cents)), estimated: groups.map(g => !!g?.estimated),
+      total: known.length ? major(cents) : null, complete: known.length === ids.length };
+  });
+  return { selected, upcoming, asOf };
+}
+
+async function repaymentView(read, assets, dates, tomorrow, selected) {
+  const [cash, debts] = assets.position_groups;
+  if (!debts.accounts.length) return [];
+  const flows = new Map(debts.account_ids.map(id => [id, { paid: 0, received: 0 }]));
+  if (dates.start < tomorrow) {
+    const movements = await read('transactions', { start: dates.start, end: dates.end < tomorrow ? dates.end : tomorrow,
+      account_ids: JSON.stringify(debts.account_ids) });
+    if (movements.rows.length !== movements.total) throw new Error('还款流水不完整。');
+    for (const tx of movements.rows) {
+      if (tx.kind !== 'transfer' || tx.allocations.length !== 1 || tx.allocations[0].kind !== 'neutral') continue;
+      const from = flows.get(tx.account_id);
+      const to = flows.get(tx.to_account_id);
+      if (to && cash.account_ids.includes(tx.account_id)) to.paid += tx.cents;
+      if (from && cash.account_ids.includes(tx.to_account_id)) from.received += tx.cents;
+    }
+  }
+  return debts.accounts.map(({ id, name, balance }, index) => {
+    const { paid, received } = flows.get(id);
+    if (!Number.isSafeInteger(paid) || !Number.isSafeInteger(received)) throw new Error('还款合计超出范围。');
+    return { id, name, balance, paid: major(paid), received: major(received), statement: selected[index] };
+  });
 }
 
 function fundsView(data, accounts, end) {
@@ -158,18 +257,23 @@ export async function workbench(params, signal) {
   const dates = period(month);
   const page = params.get('screen') || (params.has('page') ? 'entries' : 'overview');
   const chart = month !== 'all' && ['overview', 'stats'].includes(page);
-  const accountData = await read('accounts', {});
-  const assets = accountView(accountData);
-  const { accounts, account_balance_groups } = assets;
-  const [personal, family] = account_balance_groups;
-  const filters = { ...dates, account_ids: JSON.stringify(personal.account_ids) };
-  const [summary, funds, budget, familySummary, reconcile] = await Promise.all([
+  const tomorrow = new Date(Date.parse(today) + 86400000).toISOString().slice(0, 10);
+  const accountData = await read('accounts', { end: tomorrow });
+  const assets = accountView(accountData, meta.settings?.display);
+  const { accounts, account_balance_groups, personal_account_ids } = assets;
+  const family = account_balance_groups.find(group => group.id === 'family');
+  const filters = { ...dates, account_ids: JSON.stringify(personal_account_ids) };
+  const debts = assets.position_groups[1].account_ids;
+  const plan = page === 'stats' && chart && debts.length
+    ? repaymentPlan(debts, meta.settings?.display, today, month) : null;
+  const [summary, funds, budget, familySummary, reconcile, repayments] = await Promise.all([
     read('summary', filters),
     ['overview', 'work_funds'].includes(page) ? read('work_funds', filters) : null,
     month !== 'all' && (chart || page === 'budget') ? read('budget', filters) : null,
     page === 'accounts' && family.accounts.length
       ? read('summary', { ...dates, account_ids: JSON.stringify(family.account_ids) }) : null,
     page === 'accounts' ? read('reconcile', {}) : null,
+    plan ? repaymentView(read, assets, dates, tomorrow, plan.selected) : [],
   ]);
   const totals = mapAmounts(summary.totals);
   if (!['income','expense','refund','net'].every(k => Number.isFinite(totals[k]))) throw new Error('汇总数据不完整。');
@@ -183,7 +287,7 @@ export async function workbench(params, signal) {
   const selected = params.get('account') || params.get('account_scope');
   // A saved history link must keep its original account filter visible.
   const choices = page === 'entries' && params.get('all_accounts') !== '1'
-    ? accounts.filter(a => personal.account_ids.includes(a.id) || a.id === selected) : [...accounts];
+    ? accounts.filter(a => personal_account_ids.includes(a.id) || a.id === selected) : [...accounts];
   const options = { accounts: choices, categories, sources: summary.sources || [], methods: summary.channels || [] };
   const merged = selected && accountData.rows.find(a => a.id === selected && mergedPlaceholder(a));
   if (merged) options.accounts.push({ id: merged.id, name: merged.name + '（已合并）' });
@@ -198,13 +302,14 @@ export async function workbench(params, signal) {
   };
   return { ...meta, screen: page, today, month, months: monthsInBook(meta, month), assets, accounts, account_balance_groups,
     family_income: metric(familySummary?.totals, 'income'),
-    observations, members: membership, by_income_member, options, totals, transactions, monthly_report,
+    observations, members: membership, by_income_member, options, totals, transactions, monthly_report, repayments,
+    repayment_plan: plan && { upcoming: plan.upcoming, asOf: plan.asOf },
     by_day: Object.fromEntries(by_day.map(row => [row.date, row.expense])), by_category,
     work_funds: funds && fundsView(funds, accounts, filters.end), budgets: budget ? budgetView(budget) : [],
     coverage: { total: summary.count } };
 }
 
 export async function projection(name, data, signal) {
-  if (name === 'accounts') return data.assets || accountView(await query('accounts', {}, data, signal));
+  if (name === 'accounts') return data.assets || accountView(await query('accounts', {}, data, signal), data.settings?.display);
   return { totals: data.totals };
 }

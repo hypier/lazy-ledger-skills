@@ -432,7 +432,12 @@ class Entry(unittest.TestCase):
                 self.start_book()
 
     def browser_case(self, runner, width, script):
-        self.seed("categories", "settings", dict(categories={"Lunch": "Food"}))
+        self.seed("loan", "account", dict(id="sample_installment_loan", type="credit",
+                  name="示例银行分期借款（用于检查窄屏账户选择器）", opening_confirmed=True))
+        self.seed("categories", "settings", dict(categories={"Lunch": "Food"},
+                  display={"loan_account_ids": ["sample_installment_loan"],
+                           "repayment_estimates": {"as_of": self.today, "items": [
+                               dict(account_id="sample_installment_loan", due_month=self.today[:7], amount_cents=4321)]}}))
         base = dict(occurred_at=self.today, date_only=True, account_id="H",
                     excluded_from_totals=True, work_source="external")
         root = self.seed("hold", "record", dict(base, day_order=1, kind="income", category="Salary", amount="5.01", allocations=[

@@ -47,13 +47,24 @@ before(async () => {
     import { renderToStaticMarkup } from 'react-dom/server';
     import { RingChart, DayChart, Icon } from './src/charts.jsx';
     import { CategoryLabel, categoryIconName, categoryArtwork } from './src/category-icons.jsx';
+    import { AccountBalances } from './src/v5/accounts/balances.jsx';
     export { categoryIconName, categoryArtwork };
-    export const render = (name, props) => renderToStaticMarkup(React.createElement({RingChart, DayChart, Icon, CategoryLabel}[name], props));
+    export const render = (name, props) => renderToStaticMarkup(React.createElement({RingChart, DayChart, Icon, CategoryLabel, AccountBalances}[name], props));
   `, resolveDir: root, loader: 'jsx' }, bundle: true, platform: 'node', format: 'cjs', outfile,
     define: { 'process.env.NODE_ENV': '"production"' } });
   ({ render, categoryIconName, categoryArtwork } = createRequire(import.meta.url)(outfile));
 });
 after(async () => { if (scratch) await rm(scratch, { recursive: true, force: true }); });
+
+test('balance panel can render before totals arrive and retry a failed read', () => {
+  const props = { data: { accounts: [], account_balance_groups: [] }, amount: value => value ?? '—' };
+  const loading = render('AccountBalances', props);
+  assert.match(loading, /正在读取资产负债/);
+  assert.match(loading, /当前现金<\/dt><dd>—<\/dd>/);
+  const failed = render('AccountBalances', { ...props, assetError: new Error('读取失败') });
+  assert.match(failed, /读取失败/);
+  assert.match(failed, /重试/);
+});
 
 test('ring rendering provides labeled keyboard buttons and escapes source text', () => {
   const html = render('RingChart', { rows: [{ label: '<script>bad()</script>', amount: '12.35' }], currency: 'CNY' });

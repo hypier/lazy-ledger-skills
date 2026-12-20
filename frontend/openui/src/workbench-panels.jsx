@@ -15,8 +15,8 @@ export function Section({ title, children, action, className = '' }) {
 function CurrentBalances({ view, amount, open }) {
   const { personal_totals: totals, personal_unknown_openings: unknown } = view.assets;
   return <div>
-    <button type="button" onClick={open}>本人账户小计 <b>{amount(totals?.net_assets)}</b></button>
-    <small>{amount(totals?.assets, '资产')} · {amount(totals?.liabilities, '负债')}
+    <button type="button" onClick={open}>当前可用现金 <b>{amount(view.assets.cash_balance)}</b></button>
+    <small>{amount(totals?.liabilities, '当前欠款')} · {amount(totals?.net_assets, '本人净资产')}
       {!!unknown.length && ' · ' + unknown.length + ' 户期初未确认'}</small>
   </div>;
 }

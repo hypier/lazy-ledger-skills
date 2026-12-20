@@ -447,18 +447,18 @@ function Summary({ view, accounts, accountError, comparison, open, drill, money,
   return <section className="v5-summary" aria-label="本人账户资产与本月收支">
     <div className="v5-panel">
       <div className="v5-caption">
-        <h2><button type="button" onClick={() => open('accounts')}>本人账户小计</button></h2>
+        <h2><button type="button" onClick={() => open('accounts')}>当前可用现金</button></h2>
         <Privacy {...{ privateMode, onPrivacyChange }} />
         {assetNote && <small>{assetNote}</small>}
       </div>
-      <button type="button" className="v5-hero" aria-label={'查看账户，本人当前账面净资产 ' + money(assets?.net_assets)} onClick={() => open('accounts')}>
+      <button type="button" className="v5-hero" aria-label={'查看账户，本人当前可用现金 ' + money(accounts?.cash_balance)} onClick={() => open('accounts')}>
         {!accounts && !accountError ? <small role="status">读取资产中…</small> :
-          <HeroAmount value={assets?.net_assets} currency={view.currency} privateMode={privateMode} />}
+          <HeroAmount value={accounts?.cash_balance} currency={view.currency} privateMode={privateMode} />}
       </button>
       <div className="v5-assets">
-        {['assets', 'liabilities'].map((key, index) =>
+        {['liabilities', 'net_assets'].map((key, index) =>
           <button key={key} type="button" onClick={() => open('accounts')}>
-            <span>{index ? '本人负债' : '本人资产'}</span><b>{money(assets?.[key])}</b>
+            <span>{index ? '本人净资产' : '当前欠款'}</span><b>{money(assets?.[key])}</b>
           </button>)}
       </div>
     </div>

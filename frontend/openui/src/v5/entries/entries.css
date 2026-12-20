@@ -129,6 +129,8 @@
 .ll-v5 .ve-dialog .ve-quick + fieldset { margin-top: 6px; }
 .ll-v5 .ve-dialog .ve-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
 .ll-v5 .ve-dialog .ve-wide { grid-column: 1 / -1; }
+.ll-v5 .ve-dialog .ve-account-select { grid-template-columns: minmax(0, 1fr); }
+.ll-v5 .ve-dialog .ve-account-select select { text-overflow: ellipsis; }
 .ll-v5 .ve-dialog .ve-account-group { min-width: 0; }
 .ll-v5 .ve-dialog .ve-account-group legend { padding: 0; font-weight: 600; }
 .ll-v5 .ve-dialog .ve-account-group .ve-grid { margin-top: 0; row-gap: 0; }
@@ -294,6 +296,7 @@
   .ll-v5 dialog.ve-dialog { padding: 16px; max-height: 92dvh; }
   .ll-v5 .ve-dialog .ve-actions button { padding: 8px 10px; font-size: 14px; }
   .ll-v5 .ve-dialog .ve-grid { gap: 10px; }
+  .ll-v5 .ve-dialog .ve-account-select { grid-column: 1 / -1; }
   .ll-v5 .ve-dialog .ve-split { padding: 10px; }
   .ll-v5 .ve-dialog .ve-part-edit input { padding-inline: 6px; }
   .ll-v5 .ve-dialog .ve-split .ve-link { font-size: 14px; }

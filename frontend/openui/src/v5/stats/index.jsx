@@ -79,6 +79,89 @@ function Totals({ monthly }) {
   </section>;
 }
 
+function MonthlyDues() {
+  const { data, money, hidden } = useReport();
+  const { repayments, repayment_plan: plan } = data;
+  if (!plan) return null;
+  const names = repayments.map((row, i) => hidden ? '账户 ' + (i + 1) : row.name);
+  const hasEstimates = plan.upcoming.some(row => row.estimated.some(Boolean));
+  return <section className="ls-dues" aria-label="每月应还">
+    <div className="ls-head">
+      <h3>每月应还</h3>
+      <small>从本月起按到期月列示，含当月已还部分</small>
+    </div>
+    <table aria-label="每月应还明细">
+      <thead><tr><th scope="col">月份</th>
+        {names.map((name, i) => <th key={repayments[i].id} scope="col">{name}</th>)}
+        <th scope="col">合计</th>
+      </tr></thead>
+      <tbody>{plan.upcoming.map(({ month, amounts, estimated, total, complete }) =>
+        <tr key={month}>
+          <th scope="row">{month}</th>
+          {amounts.map((value, i) => <td key={repayments[i].id} data-label={names[i]}>
+            {!hidden && estimated[i] && <small>估 </small>}
+            {!hidden && value == null ? <small>待确认</small> : money(value)}
+          </td>)}
+          <td>
+            {!hidden && total != null && (!complete || estimated.some(Boolean)) &&
+              <small>{complete ? '预计合计' : '已知小计'} </small>}
+            {!hidden && total == null ? <small>待确认</small> : <strong>{money(total)}</strong>}
+          </td>
+        </tr>)}</tbody>
+    </table>
+    {!hidden && hasEstimates && <p className="ls-note">标“估”的金额按 {plan.asOf} 的欠款试算，不含后续新增消费。录入正式账单后以账单为准。</p>}
+    {!hidden && plan.upcoming.some(row => !row.complete) && <small>待确认项未计入小计，不能视为零元。</small>}
+  </section>;
+}
+
+function DueAmount({ statement }) {
+  const { money, hidden } = useReport();
+  if (hidden) return money(null);
+  if (!statement) return <small>待确认</small>;
+  const { issued_on, due_on, estimated, amount, items } = statement;
+  return <>
+    <span>应还 </span>{estimated && <small>预计 </small>}{money(amount)}
+    {due_on && <small>{issued_on && issued_on + ' 出账 · '}{due_on} 到期</small>}
+    {items?.map((item, i) => <small key={i}>{item.due_on || '当月'} · {money(item.amount)}</small>)}
+  </>;
+}
+
+function BalancesAndRepayments() {
+  const { data, report, money, hidden, open } = useReport();
+  const { assets, repayments = [] } = data;
+  if (!assets) return null;
+  const totals = assets.personal_totals;
+  return <section className="ls-balances" aria-label="当前余额与还款">
+    <dl className="ls-snapshot">
+      <div><dt>当前现金</dt><dd>{money(assets.cash_balance)}</dd></div>
+      <div><dt>当前欠款</dt><dd>{money(totals?.liabilities)}</dd></div>
+      <div><dt>本人净资产</dt><dd>{money(totals?.net_assets)}</dd></div>
+    </dl>
+    {!!repayments.length && <div>
+      <table className="ls-repayments" aria-label={report.month + ' 还款明细'}>
+        <thead><tr>
+          <th scope="col">{report.month} 还款</th><th scope="col">当前欠款</th>
+          <th scope="col">当月已还</th><th scope="col">当月应还 · 到期日</th>
+        </tr></thead>
+        <tbody>{repayments.map(({ id, name, balance, paid, received, statement }, i) => {
+          const label = hidden ? '账户 ' + (i + 1) : name;
+          return <tr key={id}>
+            <th scope="row"><button type="button" className="ls-link" onClick={() => open({ account: id })}
+              aria-label={'查看' + label + '当月流水'}>{label}<Icon name="next" /></button></th>
+            <td>{money(balance == null ? null : Math.max(0, -balance))}
+              {!hidden && balance > 0 && <small>溢缴 {money(balance)}</small>}</td>
+            <td>{money(paid)}
+              {!hidden && received > 0 && <small>转回现金 {money(received)}</small>}</td>
+            <td className="ls-statement"><DueAmount statement={statement} /></td>
+          </tr>;
+        })}</tbody>
+      </table>
+      <small>已还按当月实际转入统计，还款本金不计入支出。</small>
+    </div>}
+    <MonthlyDues />
+  </section>;
+}
+
 function Budget() {
   const { data, navigate, money, hidden } = useReport();
   const go = () => navigate('budget', { month: data.month });
@@ -103,6 +186,7 @@ function Report({ data, monthly, navigate, privateMode: hidden, refresh }) {
 
   return <ReportContext.Provider value={value}>
     <Totals monthly={monthly} />
+    <BalancesAndRepayments />
     {monthly ? <><Daily /><Members /></> : <Board />}
     <Budget />
   </ReportContext.Provider>;

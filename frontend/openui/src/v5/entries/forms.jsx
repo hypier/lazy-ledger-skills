@@ -1,12 +1,37 @@
 import React, { useState } from 'react';
 import { cents, decimal, editTime, labels, manualDefault } from './fields.mjs';
 
-function Account({ data, name, label, value, required, onChange }) {
+function accountOptions(data, value, showIds) {
+  const accounts = data.accounts.filter(a => !a.archived || a.id === value);
+  const groups = data.account_balance_groups;
+  const grouped = groups?.some(g => g.id === 'loans' && g.account_ids.length);
+  const option = a => <option key={a.id} value={a.id}>{a.name}
+    {(!grouped || showIds || accounts.some(b => b.id !== a.id && b.name === a.name)) && ' · ' + a.id}</option>;
+  if (!grouped) return accounts.map(option);
+
+  const remaining = new Map(accounts.map(a => [a.id, a]));
+  const sections = new Map();
+  for (const group of groups) {
+    const label = ['other', 'family'].includes(group.id) ? '日常账户' : group.label;
+    const rows = sections.get(label) || [];
+    for (const id of group.account_ids) {
+      if (remaining.has(id)) rows.push(remaining.get(id));
+      remaining.delete(id);
+    }
+    if (rows.length) sections.set(label, rows);
+  }
+  // A previously selected archived account is outside the active balance groups.
+  return <>
+    {Array.from(sections, ([label, rows]) => <optgroup key={label} label={label}>{rows.map(option)}</optgroup>)}
+    {Array.from(remaining.values(), option)}
+  </>;
+}
+
+function Account({ data, name, label, value, required, onChange, showIds }) {
   const selection = onChange ? { value, onChange } : { defaultValue: value || '' };
-  return <label>{label}<select name={name} {...selection} required={required}>
+  return <label className="ve-account-select">{label}<select name={name} {...selection} required={required}>
     <option value="">未指定</option>
-    {data.accounts.filter(a => !a.archived || a.id === value).map(a =>
-      <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}
+    {accountOptions(data, value, showIds)}
   </select></label>;
 }
 
@@ -152,7 +177,7 @@ export function Fields({ action, data, row = {}, month, target }) {
     case 'import': return <>
       <label className="ve-wide">来源标识<input name="provider" required placeholder="如 wechat" /></label>
       <label>发卡方标识<input name="issuer" placeholder="银行或卡流水号必填" /></label>
-      <Account data={data} name="account_id" label="来源账户" />
+      <Account data={data} name="account_id" label="来源账户" showIds />
       <label className="ve-wide">来源时区<input name="source_tz" placeholder="如 Asia/Shanghai" /></label>
       <label className="ve-wide">账户映射（每行填账单名称=账户编号）<textarea name="accounts" /></label>
       <label className="ve-wide">本机账单<input type="file" name="file" required accept=".tsv,.csv" /></label>
