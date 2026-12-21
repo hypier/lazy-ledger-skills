@@ -128,6 +128,17 @@
   background: var(--flow-bg, var(--v5-wash)); color: var(--flow, var(--v5-secondary));
 }
 .ll-v5 .ve-table .ve-transfer svg { color: var(--ve-green); background: var(--ve-soft); }
+.ll-v5 .ve-table .ve-transfer-path em {
+  font-style: normal;
+  color: var(--ve-muted);
+  font-size: 12px;
+  line-height: 16px;
+  margin-right: 4px;
+}
+.ll-v5 .ve-table .ve-dir-in { color: var(--v5-income); }
+.ll-v5 .ve-table .ve-dir-out { color: var(--v5-expense); }
+.ll-v5 .ve-table .ve-number strong.ve-dir-in { color: var(--v5-income); }
+.ll-v5 .ve-table .ve-number strong.ve-dir-out { color: var(--v5-expense); }
 .ll-v5 .ve-pager { justify-content: center; gap: 16px; padding: 24px 0; }
 .ll-v5 .ve-empty { display: grid; justify-items: center; padding: 48px 12px 64px; text-align: center; }
 .ll-v5 .ve-entries .ve-empty > svg { width: 2rem; height: 2rem; color: var(--ve-muted); margin-bottom: 12px; }

@@ -4,6 +4,7 @@ import { CategoryLabel } from '../../category-icons.jsx';
 import { Loading } from '../loading.jsx';
 import { Icon, Select, dateLabel, money, named, types, typeOptions } from './ui.jsx';
 import { allocationLabel, decimal } from './fields.mjs';
+import { transferFlow, transferPath, transferViewpoint } from './transfer-flow.mjs';
 import './entries.css';
 
 const fields = ['id', 'account', 'account_scope', 'all_accounts', 'category', 'type', 'source', 'method', 'basis', 'income_group', 'member', 'day'];
@@ -110,20 +111,31 @@ function Filters({ filters, update, options, privateMode, reset, loading, period
   </section>;
 }
 
-function Rows({ view, disabled, privateMode, basis, open, inspect }) {
+function TransferPath({ row }) {
+  const path = transferPath(row);
+  if (!path) return [row.account || '—', row.to_account].filter(Boolean).join(' → ');
+  return <span className="ve-transfer-path">
+    <span><em>转出</em>{path.from}</span>
+    <span aria-hidden="true"> → </span>
+    <span><em>转入</em>{path.to}</span>
+  </span>;
+}
+
+function Rows({ view, disabled, privateMode, basis, open, inspect, viewpoint }) {
   const { transactions, currency, options } = view;
   const display = value => privateText(value, privateMode);
   return <table className="ve-table" aria-label="流水明细">
     <thead><tr>{['日期 / 对方', '性质', '分类', '账户', '金额', '操作'].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
     <tbody>{transactions.rows.map(row => {
       const kind = row.category === '余额调整' ? 'balance_adjustment' : row.type;
-      const account = [row.account || '—', row.to_account].filter(Boolean).join(' → ');
+      const flow = transferFlow(row, viewpoint);
       const split = row.allocations?.length > 1;
       const passThrough = row.kind !== 'transfer' && row.allocations?.some(a => a.kind === 'neutral');
       const linked = row.allocations?.some(a => a.parent_tx);
       const reporting = row.report_cents != null;
       const name = display(row.merchant || row.note) || row.category || types[kind];
-      const sign = kind === 'expense' ? '−' : ['income', 'refund'].includes(kind) ? '+' : '';
+      const sign = kind === 'expense' ? '−' : ['income', 'refund'].includes(kind) ? '+' : flow?.sign || '';
+      const amountClass = flow?.side === 'in' ? 've-dir-in' : flow?.side === 'out' ? 've-dir-out' : undefined;
       return <tr key={row.id} data-flow={kind} className={split || linked ? 've-detailed' : undefined}>
         <td>
           <div className="ve-name">
@@ -156,17 +168,18 @@ function Rows({ view, disabled, privateMode, basis, open, inspect }) {
           </details>
         </td>
         <td><span className={'ve-type ve-' + kind}><Icon name={kind} />{types[kind] || kind}</span>
+          {flow?.label && <small className={amountClass}>{flow.label}</small>}
           {passThrough && <small>{split ? '含走账' : '整笔走账'}</small>}
         </td>
         <td><CategoryLabel category={row.category} />
           {!split && ['income', 'work'].includes(basis) && row.income_effect != null &&
             <small>{row.income_label} {privateMode ? '••••' : money(row.income_effect, currency)}</small>}
         </td>
-        <td>{account}</td>
+        <td><TransferPath row={row} /></td>
         <td className="ve-number">{reporting ? <>
           <strong>{privateMode ? '••••' : money(row.report_cents / 100, currency)}</strong>
           <small>原单 {privateMode ? '••••' : sign + money(row.amount, currency)}</small>
-        </> : <><strong>{privateMode ? '••••' : sign + money(row.amount, currency)}</strong>
+        </> : <><strong className={amountClass}>{privateMode ? '••••' : sign + money(row.amount, currency)}</strong>
           {split ? <small>原单总额</small> : linked ? <small>已关联原单</small> :
             !!row.excluded_from_totals && <small>排除在收支之外</small>}
         </>}
@@ -233,6 +246,7 @@ export function Entries(props) {
     {transactions && <div aria-busy={loading}>
       {transactions.rows.length > 0 ? <>
         <Rows view={view} open={({ row }) => props.open('edit', row, view)} disabled={loading} privateMode={privateMode} basis={filters.basis}
+          viewpoint={transferViewpoint(filters, view.assets?.personal_account_ids)}
           inspect={id => navigate('entries', { month: 'all', filters: { id } })} />
         <nav className="ve-pager" aria-label="流水翻页">
           <button type="button" disabled={loading || transactions.page <= 1} onClick={() => pageTo(transactions.page - 1)}><Icon name="left" />上一页</button>

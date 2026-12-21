@@ -153,7 +153,9 @@ export function Review({ rows, currency, label }) {
     {rows.map((row, i) => <li key={row.id || i}>
       <div>
         <strong>{[row.advance ? '垫付' : types[row.type], row.merchant || row.note || row.category].filter(Boolean).join(' · ')}</strong>
-        <small>{[dateLabel(row.occurred_at), row.category, row.account || '未指定账户', row.to_account].filter(Boolean).join(' · ')}</small>
+        <small>{[dateLabel(row.occurred_at), row.category,
+          row.to_account ? '转出 ' + (row.account || '未指定账户') + ' → 转入 ' + row.to_account
+            : (row.account || '未指定账户')].filter(Boolean).join(' · ')}</small>
         {row.account_reason && <small>{row.account_reason}</small>}
         {row.id && <small>{row.id}</small>}
       </div>

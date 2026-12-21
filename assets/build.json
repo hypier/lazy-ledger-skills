@@ -7,7 +7,7 @@
     "scheduler": "0.27.0"
   },
   "sha256": {
-    "workbench.js": "efc17ae9c8ba68d6729426a9cf8e343dc0e1ec174420ef82e6a0690f2c5b7a6a",
-    "workbench.css": "0c59cd877de431ccc946338b6b56f439a3cff136929be717b9f012e046332f98"
+    "workbench.js": "33e071f2478eb1dd935d8bb2b17122507913fa03929823f6e2c6bdbc2cecf6f9",
+    "workbench.css": "133bb4ccd78edd06e7d2a7aadf54d1211b7db04366b1b6a33304e662677f114f"
   }
 }
